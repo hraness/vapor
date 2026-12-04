@@ -1,6 +1,6 @@
 //! Local best-effort usage prober for `vapord` (`POST /v1/probe`).
 //!
-//! - For [`ProviderKind::Antigravity`]: runs `agy usage --json` with a 5-second timeout
+//! - For [`ProviderKind::Antigravity`]: runs `agy usage --json` with a 10-second timeout
 //!   and `AGY_CLI_DISABLE_AUTO_UPDATE=true`, parsing output via
 //!   [`vapor_providers::antigravity::parse_agy_usage_json`].
 //! - For [`ProviderKind::Claude`]: runs native zero-turn `/usage` probing via
@@ -24,7 +24,7 @@ use vapor_providers::antigravity::{
 use vapor_providers::claude_usage::probe_claude_usage_sync;
 use vapor_providers::codex_rpc::probe_codex_usage_sync;
 
-const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const NATIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Probes local usage for enrolled accounts and returns only the accounts whose usage

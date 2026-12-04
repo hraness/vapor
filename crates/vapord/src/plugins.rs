@@ -52,9 +52,9 @@ impl PluginManifest {
                 "manifest field 'command' must be a non-empty array of strings".to_string(),
             );
         }
-        if self.mode != "hook" && self.mode != "worker" {
+        if self.mode != "hook" && self.mode != "worker" && self.mode != "mcp" {
             return Err(format!(
-                "manifest field 'mode' must be \"hook\" or \"worker\", got {:?}",
+                "manifest field 'mode' must be \"hook\", \"worker\", or \"mcp\", got {:?}",
                 self.mode
             ));
         }
@@ -1084,6 +1084,30 @@ command = ["tokscale-hook"]
         assert_eq!(manifest.timeout_secs, DEFAULT_TIMEOUT_SECS);
         assert_eq!(manifest.max_concurrency, DEFAULT_MAX_CONCURRENCY);
         assert!(manifest.enabled);
+    }
+
+    #[test]
+    fn parse_toml_accepts_mcp_mode_manifest() {
+        let raw = r#"
+name = "browser"
+mode = "mcp"
+command = ["/Users/bg/.local/bin/vapor-browser", "mcp"]
+description = "Shared multi-profile macOS WKWebView browser daemon"
+"#;
+        let path = PathBuf::from("/tmp/browser/plugin.toml");
+        let manifest = parse_plugin_toml(raw, path.clone()).expect("valid mcp manifest");
+        assert_eq!(manifest.name, "browser");
+        assert_eq!(manifest.mode, "mcp");
+        assert_eq!(
+            manifest.command,
+            vec!["/Users/bg/.local/bin/vapor-browser", "mcp"]
+        );
+        assert!(manifest.enabled);
+        assert_eq!(manifest.manifest_path, path);
+
+        let info = manifest.to_info();
+        assert_eq!(info.name, "browser");
+        assert_eq!(info.mode, "mcp");
     }
 
     #[test]
