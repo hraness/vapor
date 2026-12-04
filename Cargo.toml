@@ -39,3 +39,9 @@ rand_chacha = "0.9"
 [profile.dev]
 # Faster local incremental link times on macOS/Linux while preserving full backtraces.
 debug = "line-tables-only"
+
+[profile.release]
+# Shrink shipped vapor / vapord binaries (~35-50% smaller) with fast thin LTO.
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
