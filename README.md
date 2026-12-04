@@ -3,21 +3,28 @@
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="https://vapor.town/brand/vapor-mark-dark.svg" />
       <source media="(prefers-color-scheme: light)" srcset="https://vapor.town/brand/vapor-mark-light.svg" />
-      <img alt="Vapor" src="https://vapor.town/brand/vapor-mark-dark.svg" width="72" height="72" />
+      <img alt="Vapor" src="https://vapor.town/brand/vapor-mark-dark.svg" width="80" height="80" />
     </picture>
   </a>
 </p>
 
 <h1 align="center">Vapor</h1>
 
-Self-organizing **[Rex](https://superlogical.com)** task dispatcher and in-place subscription router for **Claude Code**, **Codex**, and **Antigravity**. Throw a prompt at `vapor dispatch` to route it into the right Rex session, window bucket, and calm 2-pane split—or run Vapor standalone in any terminal to pool local accounts and swap sessions in place when a quota cap hits.
-
-[![CI](https://github.com/hraness/vapor/actions/workflows/ci.yml/badge.svg)](https://github.com/hraness/vapor/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-&nbsp;·&nbsp; [vapor.town](https://vapor.town)
-&nbsp;·&nbsp; [vapor-mac](https://github.com/hraness/vapor-mac)
-&nbsp;·&nbsp; [vapor-browser](https://github.com/hraness/vapor-browser)
-&nbsp;·&nbsp; [vapor-plugin-claude-reset](https://github.com/hraness/vapor-plugin-claude-reset)
+<p align="center">
+  The calm, continuous layer for coding agents.
+  <br />
+  Self-organizing <a href="https://www.superlogical.com/rex">Rex</a> task dispatcher and in-place subscription router for Claude Code, Codex, and Antigravity.
+  <br />
+  <a href="#about">About</a>
+  ·
+  <a href="https://vapor.town/download">Download</a>
+  ·
+  <a href="https://vapor.town/docs/getting-started">Documentation</a>
+  ·
+  <a href="https://vapor.town/updates">Updates</a>
+  ·
+  <a href="https://vapor.town/vision">Vision</a>
+</p>
 
 <p align="center">
   <picture>
@@ -26,6 +33,14 @@ Self-organizing **[Rex](https://superlogical.com)** task dispatcher and in-place
     <img alt="Vapor Architecture" src="docs/diagrams/architecture-dark.svg" width="100%" />
   </picture>
 </p>
+
+## About
+
+Vapor pools your local **Claude Code**, **Codex**, and **Antigravity** accounts behind a single terminal wrapper and daemon (`vapor` + `vapord`). When an account hits a 5-hour or weekly quota cap mid-task, Vapor stages your transcript and queued input, verifies the original process has not recovered (`NoStaleOriginalStop`), and swaps the replacement child process inside the exact same pane—keeping your scrollback, split layout, and mobile view intact.
+
+Paired with [Rex](https://www.superlogical.com/rex), `vapor dispatch` routes prompts into the right repository, window bucket (`ci`, `ui`, `auth`, `main`), and calm 2-pane splits while publishing live `OSC 7501` status. Subscription routing stays completely loosely coupled so `vapor claude`, `vapor codex`, `vapor agy`, the Pool TUI (`vapor`), and [`Vapor.app`](https://github.com/hraness/vapor-mac) work in Ghostty, Kitty, iTerm2, or any POSIX terminal.
+
+Your credentials never leave their native local directories (`~/.claude`, `~/.codex`, `~/.gemini/antigravity-cli`, or `~/.config/vapor/profiles/*`). Vapor is free, MIT-licensed, requires no account, and collects zero telemetry.
 
 ## Why Vapor
 
