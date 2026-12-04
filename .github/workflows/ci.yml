@@ -3,10 +3,18 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
   pull_request:
+    paths-ignore:
+      - "docs/**"
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -30,6 +38,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Cache tla2tools.jar
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/share/tla2tools.jar
+          key: tla2tools-latest-v1
       - name: Check TLA+ specs
         run: |
           if [ -f specs/check.sh ]; then
@@ -43,10 +56,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Cache Lean toolchain and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            proofs/.lake
+            ~/.elan
+          key: ${{ runner.os }}-lean-${{ hashFiles('proofs/lean-toolchain', 'proofs/lakefile.*') }}
+          restore-keys: |
+            ${{ runner.os }}-lean-
       - name: Install elan and verify proofs
         run: |
           if [ -f proofs/lakefile.toml ] || [ -f proofs/lakefile.lean ]; then
-            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain stable
+            if [ ! -x "$HOME/.elan/bin/lake" ]; then
+              curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain stable
+            fi
             export PATH="$HOME/.elan/bin:$PATH"
             cd proofs && lake build
           else
@@ -60,11 +84,23 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Cache Kani verifier & CBMC
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.kani
+            ~/.cargo/bin/cargo-kani
+            ~/.cargo/bin/kani
+          key: ${{ runner.os }}-kani-v1
       - name: Run Kani on vapor-vt
         run: |
           if grep -q "kani::proof" crates/vapor-vt/src/*.rs 2>/dev/null; then
-            cargo install --locked kani-verifier
-            cargo kani setup
+            if ! command -v cargo-kani >/dev/null 2>&1; then
+              cargo install --locked kani-verifier
+            fi
+            if [ ! -d "$HOME/.kani" ]; then
+              cargo kani setup
+            fi
             cargo kani -p vapor-vt
           else
             echo "Kani harnesses pending"
