@@ -14,10 +14,11 @@ use tokio::net::TcpStream;
 use vapor_core::contracts::{PoolTransport, RoutingPolicy};
 use vapor_core::lease::{PoolLedger, RemoveAccountError};
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, ClaimResetResponse,
-    ClaimResetStatus, EmitEventRequest, HandoffReceipt, HealthResponse, HoldAccountRequest,
-    ImportAccountsResponse, Lease, LeaseToken, PluginInfo, PoolEvent, PoolSnapshot, ProviderKind,
-    RemoveAccountConflict, RemoveAccountResponse,
+    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AttachTaskRequest,
+    ClaimResetResponse, ClaimResetStatus, DispatchRequest, DispatchResponse, EmitEventRequest,
+    HandoffReceipt, HealthResponse, HoldAccountRequest, ImportAccountsResponse, Lease, LeaseToken,
+    PluginInfo, PoolEvent, PoolSnapshot, ProviderKind, RemoveAccountConflict,
+    RemoveAccountResponse, TaskRecord,
 };
 use vapor_providers::discover_local_accounts;
 
@@ -947,6 +948,84 @@ impl VaporClient {
             serde_json::to_string_pretty(&val)
                 .map_err(|e| format!("failed to format plugin test response: {e}"))
         }
+    }
+
+    /// Dispatches a prompt to Rex via `vapord` (`POST /v1/dispatch`).
+    pub async fn dispatch_task(&self, req: &DispatchRequest) -> Result<DispatchResponse, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .ok_or_else(|| "vapord daemon not configured".to_string())?;
+        let body = serde_json::to_vec(req)
+            .map_err(|e| format!("failed to serialize dispatch request: {e}"))?;
+        let resp = http_request_async(ep, "POST", "/v1/dispatch", Some(&body)).await?;
+        if !(200..300).contains(&resp.status) {
+            let detail = String::from_utf8_lossy(&resp.body);
+            let detail = detail.trim();
+            return if detail.is_empty() {
+                Err(format!("vapord /v1/dispatch returned HTTP {}", resp.status))
+            } else {
+                Err(format!(
+                    "vapord /v1/dispatch returned HTTP {}: {detail}",
+                    resp.status
+                ))
+            };
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("invalid dispatch JSON from vapord: {e}"))
+    }
+
+    /// Lists tracked Rex tasks (`GET /v1/tasks`).
+    pub async fn list_tasks(&self) -> Result<Vec<TaskRecord>, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .ok_or_else(|| "vapord daemon not configured".to_string())?;
+        let resp = http_request_async(ep, "GET", "/v1/tasks", None).await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(format!("vapord /v1/tasks returned HTTP {}", resp.status));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("invalid tasks JSON from vapord: {e}"))
+    }
+
+    /// Fetches a single tracked task by ID (`GET /v1/tasks/{id}`).
+    pub async fn get_task(&self, id: &str) -> Result<TaskRecord, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .ok_or_else(|| "vapord daemon not configured".to_string())?;
+        let path = format!("/v1/tasks/{}", encode_path_segment(id));
+        let resp = http_request_async(ep, "GET", &path, None).await?;
+        if resp.status == 404 {
+            return Err(format!("task `{id}` not found"));
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(format!("vapord {path} returned HTTP {}", resp.status));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("invalid task JSON from vapord: {e}"))
+    }
+
+    /// Attaches a live PTY process/session/account to a tracked task (`POST /v1/tasks/{id}/attach`).
+    pub async fn attach_task(
+        &self,
+        id: &str,
+        req: &AttachTaskRequest,
+    ) -> Result<TaskRecord, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .ok_or_else(|| "vapord daemon not configured".to_string())?;
+        let path = format!("/v1/tasks/{}/attach", encode_path_segment(id));
+        let body = serde_json::to_vec(req)
+            .map_err(|e| format!("failed to serialize attach request: {e}"))?;
+        let resp = http_request_async(ep, "POST", &path, Some(&body)).await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(format!("vapord {path} returned HTTP {}", resp.status));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("invalid attach task JSON from vapord: {e}"))
     }
 
     /// Publishes a lifecycle `PoolEvent` to `vapord` (`POST /v1/events/emit`).

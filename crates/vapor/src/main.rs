@@ -10,7 +10,8 @@ use vapor::daemon::{
 use vapor::rex::{RexEnv, open_url_via_rex, rex_status_summary};
 use vapor::swap::{PtySessionRunner, RunnerConfig};
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, ClaimResetStatus, HostId, PluginInfo, ProviderKind,
+    AccountId, AccountReadiness, AccountRecord, AttachTaskRequest, ClaimResetStatus,
+    DispatchRequest, HostId, PluginInfo, ProviderKind, TaskState,
 };
 use vapor_tui::{TuiAction, TuiConfig, run_tui};
 
@@ -61,6 +62,13 @@ enum Command {
         name: String,
     },
     RexStatus,
+    Dispatch {
+        project: Option<String>,
+        cwd: Option<String>,
+        provider: Option<ProviderKind>,
+        prompt: String,
+    },
+    Tasks,
 }
 
 fn parse_args<I>(args: I) -> Result<Command, String>
@@ -94,6 +102,16 @@ where
         "daemon" => parse_daemon_args(iter),
         "plugin" | "plugins" => parse_plugin_args(iter),
         "rex" => parse_rex_args(iter),
+        "dispatch" => parse_dispatch_args(iter),
+        "tasks" => {
+            if let Some(flag) = iter.next() {
+                if matches!(flag.as_str(), "-h" | "--help") {
+                    return Ok(Command::Help);
+                }
+                return Err(format!("unexpected argument `{flag}` for `vapor tasks`"));
+            }
+            Ok(Command::Tasks)
+        }
         other => Err(format!(
             "unknown subcommand `{other}` (run `vapor --help` for usage)"
         )),
@@ -355,6 +373,86 @@ where
     }
 }
 
+fn parse_dispatch_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut project: Option<String> = None;
+    let mut cwd: Option<String> = None;
+    let mut provider: Option<ProviderKind> = None;
+    let mut prompt_parts: Vec<String> = Vec::new();
+    let mut parsing_flags = true;
+
+    while let Some(arg) = iter.next() {
+        if parsing_flags {
+            match arg.as_str() {
+                "-h" | "--help" if prompt_parts.is_empty() => return Ok(Command::Help),
+                "--" => {
+                    parsing_flags = false;
+                    continue;
+                }
+                "--project" | "-p" => {
+                    project = Some(next_flag_value(&mut iter, "--project")?);
+                    continue;
+                }
+                "--cwd" => {
+                    cwd = Some(next_flag_value(&mut iter, "--cwd")?);
+                    continue;
+                }
+                "--provider" => {
+                    let raw = next_flag_value(&mut iter, "--provider")?;
+                    provider = Some(parse_provider(&raw)?);
+                    continue;
+                }
+                other if other.starts_with('-') && prompt_parts.is_empty() => {
+                    return Err(format!("unknown flag `{other}` for `vapor dispatch`"));
+                }
+                _ => {
+                    parsing_flags = false;
+                }
+            }
+        }
+        prompt_parts.push(arg);
+    }
+
+    let prompt = prompt_parts.join(" ").trim().to_string();
+    if prompt.is_empty() {
+        return Err("missing `<prompt...>` for `vapor dispatch`".to_string());
+    }
+
+    Ok(Command::Dispatch {
+        project,
+        cwd,
+        provider,
+        prompt,
+    })
+}
+
+/// Strips `--task <id>` (or `--task=<id>`) from provider args, returning `Ok(Some(task_id))` if present.
+fn extract_task_flag(args: &mut Vec<String>) -> Result<Option<String>, String> {
+    let mut task_id: Option<String> = None;
+    let mut kept = Vec::with_capacity(args.len());
+    let mut iter = std::mem::take(args).into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--task" {
+            let val = iter
+                .next()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| "flag `--task` requires a `<task-id>` value".to_string())?;
+            task_id = Some(val);
+        } else if let Some(val) = arg.strip_prefix("--task=") {
+            if val.is_empty() {
+                return Err("flag `--task` requires a `<task-id>` value".to_string());
+            }
+            task_id = Some(val.to_string());
+        } else {
+            kept.push(arg);
+        }
+    }
+    *args = kept;
+    Ok(task_id)
+}
+
 fn next_flag_value<I>(iter: &mut I, flag: &str) -> Result<String, String>
 where
     I: Iterator<Item = String>,
@@ -383,9 +481,11 @@ vapor {VERSION} — Subscription router and in-place PTY swap wrapper
 USAGE:
   vapor                                   Launch interactive pool TUI
   vapor tui [--no-graphics | --graphics]  Launch interactive TUI with graphics override
-  vapor claude [args...]
-  vapor codex [args...]
-  vapor agy [args...]
+  vapor claude [--task <id>] [args...]
+  vapor codex [--task <id>] [args...]
+  vapor agy [--task <id>] [args...]
+  vapor dispatch [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
+  vapor tasks
   vapor pool ls
   vapor pool add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>]
   vapor pool import
@@ -728,25 +828,84 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("{output}");
             Ok(0)
         }
+        Command::Dispatch {
+            project,
+            cwd,
+            provider,
+            prompt,
+        } => {
+            let client = VaporClient::from_env()?;
+            let req = DispatchRequest {
+                prompt,
+                project,
+                cwd,
+                provider,
+            };
+            let resp = client.dispatch_task(&req).await?;
+            let task = resp.task;
+            let window = task.rex_window.as_deref().unwrap_or("-");
+            let block = task.rex_block.as_deref().unwrap_or("-");
+            println!(
+                "Dispatched `{}` -> {} / {} / {} ({})",
+                task.id, task.project, window, block, task.title
+            );
+            Ok(0)
+        }
+        Command::Tasks => {
+            let client = VaporClient::from_env()?;
+            let tasks = client.list_tasks().await?;
+            if tasks.is_empty() {
+                println!("No tasks tracked. Run `vapor dispatch <prompt...>` to launch one.");
+                return Ok(0);
+            }
+            println!(
+                "{:<20} {:<10} {:<14} {:<10} {:<24} HEADLINE",
+                "ID", "STATE", "PROJECT", "PROVIDER", "TITLE"
+            );
+            for t in &tasks {
+                println!(
+                    "{:<20} {:<10} {:<14} {:<10} {:<24} {}",
+                    t.id,
+                    format_task_state(t.state),
+                    t.project,
+                    t.provider.as_str(),
+                    t.title,
+                    t.headline
+                );
+            }
+            Ok(0)
+        }
         Command::RunProvider {
             provider,
-            extra_args,
+            mut extra_args,
         } => {
             let client = VaporClient::from_env()?;
             let handle = tokio::runtime::Handle::current();
+            let task_id = extract_task_flag(&mut extra_args)?;
+
+            let mut initial_prompt: Option<String> = None;
+            if let Some(ref tid) = task_id {
+                let task = client.get_task(tid).await?;
+                initial_prompt = Some(task.prompt);
+            }
+
             let cwd = env::current_dir()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| ".".to_string());
             let mut config = RunnerConfig::new(provider, cwd);
             config.extra_args = extra_args;
+            config.initial_prompt = initial_prompt;
 
             let event_client = client.clone();
             let event_handle = handle.clone();
             let reset_client = client.clone();
             let reset_handle = handle.clone();
+            let attach_client = client.clone();
+            let attach_handle = handle.clone();
+            let attach_task_id = task_id.clone();
 
             let outcome = tokio::task::spawn_blocking(move || {
-                let runner = PtySessionRunner::new(config, client)
+                let mut runner = PtySessionRunner::new(config, client)
                     .with_event_callback(move |event| {
                         let _ = event_handle.block_on(event_client.emit_event(&event));
                     })
@@ -755,6 +914,21 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                             .block_on(reset_client.claim_reset(&account.id))
                             .ok()
                     });
+                if let Some(tid) = attach_task_id {
+                    runner = runner.with_spawn_callback(move |pid, session_id, account_id| {
+                        let req = AttachTaskRequest {
+                            pid,
+                            session_id: session_id.clone(),
+                            account_id: account_id.clone(),
+                            rex_block: env::var("REX_BLOCK").ok(),
+                        };
+                        if let Err(err) =
+                            attach_handle.block_on(attach_client.attach_task(&tid, &req))
+                        {
+                            eprintln!("vapor: warning: failed to attach task `{tid}`: {err}");
+                        }
+                    });
+                }
                 runner.run_interactive()
             })
             .await
@@ -781,6 +955,17 @@ fn format_claim_reset_status(status: ClaimResetStatus) -> &'static str {
         ClaimResetStatus::NotClaimed => "not_claimed",
         ClaimResetStatus::NotOffered => "not_offered",
         ClaimResetStatus::Unavailable => "unavailable",
+    }
+}
+
+fn format_task_state(state: TaskState) -> &'static str {
+    match state {
+        TaskState::Launching => "launching",
+        TaskState::Working => "working",
+        TaskState::Waiting => "waiting",
+        TaskState::Idle => "idle",
+        TaskState::Exited => "exited",
+        TaskState::Failed => "failed",
     }
 }
 
@@ -1224,6 +1409,48 @@ mod tests {
         assert!(parse_args(vec_s(&["plugin", "test"])).is_err());
         assert!(parse_args(vec_s(&["plugin", "nope"])).is_err());
         assert!(parse_args(vec_s(&["rex", "nope"])).is_err());
+        assert!(parse_args(vec_s(&["dispatch"])).is_err());
+        assert!(parse_args(vec_s(&["dispatch", "--unknown", "hi"])).is_err());
+        assert!(parse_args(vec_s(&["tasks", "extra"])).is_err());
+    }
+
+    #[test]
+    fn parses_dispatch_tasks_and_extracts_task_flag() {
+        assert_eq!(
+            parse_args(vec_s(&[
+                "dispatch",
+                "--project",
+                "vapor",
+                "--cwd",
+                "/tmp/vapor",
+                "--provider",
+                "codex",
+                "fix",
+                "ci",
+                "lint"
+            ]))
+            .unwrap(),
+            Command::Dispatch {
+                project: Some("vapor".to_string()),
+                cwd: Some("/tmp/vapor".to_string()),
+                provider: Some(ProviderKind::Codex),
+                prompt: "fix ci lint".to_string(),
+            }
+        );
+        assert_eq!(parse_args(vec_s(&["tasks"])).unwrap(), Command::Tasks);
+
+        let mut args = vec_s(&["--task", "task-42", "--model", "opus"]);
+        let tid = extract_task_flag(&mut args).unwrap();
+        assert_eq!(tid.as_deref(), Some("task-42"));
+        assert_eq!(args, vec_s(&["--model", "opus"]));
+
+        let mut eq_args = vec_s(&["--task=task-99", "--verbose"]);
+        let tid2 = extract_task_flag(&mut eq_args).unwrap();
+        assert_eq!(tid2.as_deref(), Some("task-99"));
+        assert_eq!(eq_args, vec_s(&["--verbose"]));
+
+        let mut bad_args = vec_s(&["--task"]);
+        assert!(extract_task_flag(&mut bad_args).is_err());
     }
 
     #[test]

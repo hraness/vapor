@@ -3,6 +3,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -11,6 +12,7 @@ use vapord::http::serve_tcp_with_shutdown;
 #[cfg(unix)]
 use vapord::http::serve_unix_with_shutdown;
 use vapord::plugins::PluginRegistry;
+use vapord::rex_client::CliRexClient;
 use vapord::state::DaemonState;
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:7845";
@@ -149,37 +151,20 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         state = state.with_plugins(PluginRegistry::load_from_dir(&plugins_dir));
     }
 
-    let reaper = state.spawn_reaper(DEFAULT_REAPER_INTERVAL);
-    let probe_interval_secs = cfg
-        .probe_interval_secs
-        .unwrap_or(DEFAULT_PROBE_INTERVAL_SECS);
-    let prober = (probe_interval_secs > 0)
-        .then(|| state.spawn_prober(Duration::from_secs(probe_interval_secs)));
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-
-    let mut server_handles = Vec::new();
-
-    if let Some(addr) = listen_addr {
+    let tcp_bound = if let Some(addr) = listen_addr {
         let listener = tokio::net::TcpListener::bind(addr)
             .await
             .map_err(|err| format!("failed to bind TCP {addr}: {err}"))?;
         let local_addr = listener
             .local_addr()
             .map_err(|err| format!("failed to read local TCP addr: {err}"))?;
-        eprintln!("vapord {VERSION} listening on http://{local_addr}");
-
-        let state_clone = state.clone();
-        let mut rx = shutdown_rx.clone();
-        server_handles.push(tokio::spawn(async move {
-            serve_tcp_with_shutdown(listener, state_clone, async move {
-                let _ = rx.changed().await;
-            })
-            .await
-        }));
-    }
+        Some((listener, local_addr))
+    } else {
+        None
+    };
 
     #[cfg(unix)]
-    let socket_cleanup_path = if let Some(socket_path) = cfg.socket {
+    let unix_bound = if let Some(socket_path) = cfg.socket {
         if let Some(parent) = socket_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -199,6 +184,60 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
                 socket_path.display()
             )
         })?;
+        Some((listener, socket_path))
+    } else {
+        None
+    };
+
+    #[cfg(not(unix))]
+    if cfg.socket.is_some() {
+        return Err("--socket is only supported on Unix platforms".to_string());
+    }
+
+    // Pass VAPOR_DAEMON_URL to Rex-spawned panes whenever vapord is bound to a non-default
+    // TCP address or a Unix domain socket.
+    #[cfg(unix)]
+    let custom_daemon_url = if let Some((_, ref socket_path)) = unix_bound {
+        Some(format!("unix://{}", socket_path.display()))
+    } else if let Some((_, local_addr)) = tcp_bound {
+        (local_addr.to_string() != DEFAULT_LISTEN).then(|| format!("http://{local_addr}"))
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let custom_daemon_url = tcp_bound.as_ref().and_then(|(_, local_addr)| {
+        (local_addr.to_string() != DEFAULT_LISTEN).then(|| format!("http://{local_addr}"))
+    });
+
+    if let Some(url) = custom_daemon_url {
+        state = state.with_rex_client(Arc::new(CliRexClient::new().with_daemon_url(url)));
+    }
+
+    let reaper = state.spawn_reaper(DEFAULT_REAPER_INTERVAL);
+    let probe_interval_secs = cfg
+        .probe_interval_secs
+        .unwrap_or(DEFAULT_PROBE_INTERVAL_SECS);
+    let prober = (probe_interval_secs > 0)
+        .then(|| state.spawn_prober(Duration::from_secs(probe_interval_secs)));
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    let mut server_handles = Vec::new();
+
+    if let Some((listener, local_addr)) = tcp_bound {
+        eprintln!("vapord {VERSION} listening on http://{local_addr}");
+
+        let state_clone = state.clone();
+        let mut rx = shutdown_rx.clone();
+        server_handles.push(tokio::spawn(async move {
+            serve_tcp_with_shutdown(listener, state_clone, async move {
+                let _ = rx.changed().await;
+            })
+            .await
+        }));
+    }
+
+    #[cfg(unix)]
+    let socket_cleanup_path = if let Some((listener, socket_path)) = unix_bound {
         eprintln!(
             "vapord {VERSION} listening on unix://{}",
             socket_path.display()
@@ -216,11 +255,6 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     } else {
         None
     };
-
-    #[cfg(not(unix))]
-    if cfg.socket.is_some() {
-        return Err("--socket is only supported on Unix platforms".to_string());
-    }
 
     shutdown_signal().await;
     eprintln!("vapord shutting down...");

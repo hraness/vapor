@@ -15,12 +15,13 @@ use tokio::sync::broadcast::error::RecvError;
 use vapor_core::RemoveAccountError;
 pub use vapor_proto::HealthResponse;
 use vapor_proto::{
-    AccountId, AccountRecord, AcquireLeaseRequest, ClaimResetResponse, EmitEventRequest,
+    AccountId, AccountRecord, AcquireLeaseRequest, AttachTaskRequest, ClaimResetResponse,
+    DismissTaskResponse, DispatchRequest, DispatchResponse, EmitEventRequest, FocusTaskResponse,
     HandoffReceipt, HoldAccountRequest, ImportAccountsResponse, Lease, LeaseToken, PluginInfo,
-    PoolEvent, PoolSnapshot, RemoveAccountConflict, RemoveAccountResponse,
+    PoolEvent, PoolSnapshot, ProjectInfo, RemoveAccountConflict, RemoveAccountResponse, TaskRecord,
 };
 
-use crate::state::{DaemonState, RemoveAccountStateError};
+use crate::state::{DaemonState, DispatchError, RemoveAccountStateError};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_HOLD_REASON: &str = "held by operator";
@@ -83,6 +84,12 @@ pub fn router(state: DaemonState) -> Router {
         .route("/v1/probe", post(probe_usage))
         .route("/v1/plugins", get(list_plugins))
         .route("/v1/plugins/{name}/test", post(test_plugin))
+        .route("/v1/dispatch", post(dispatch_task))
+        .route("/v1/tasks", get(list_tasks))
+        .route("/v1/tasks/{id}", get(get_task).delete(dismiss_task))
+        .route("/v1/tasks/{id}/attach", post(attach_task))
+        .route("/v1/tasks/{id}/focus", post(focus_task))
+        .route("/v1/projects", get(list_projects))
         .route("/v1/events/emit", post(emit_event))
         .route("/v1/events", get(events_ws))
         .with_state(state)
@@ -320,6 +327,75 @@ async fn emit_event(
 ) -> StatusCode {
     state.emit_event(req.event);
     StatusCode::NO_CONTENT
+}
+
+async fn dispatch_task(
+    State(state): State<DaemonState>,
+    Json(req): Json<DispatchRequest>,
+) -> Result<Json<DispatchResponse>, (StatusCode, String)> {
+    state
+        .dispatch_task(req)
+        .await
+        .map(Json)
+        .map_err(|err| match err {
+            DispatchError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
+            DispatchError::Failed(msg) => (StatusCode::BAD_GATEWAY, msg),
+        })
+}
+
+async fn list_tasks(State(state): State<DaemonState>) -> Json<Vec<TaskRecord>> {
+    Json(state.list_tasks())
+}
+
+async fn get_task(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+) -> Result<Json<TaskRecord>, (StatusCode, String)> {
+    match state.get_task(&id) {
+        Some(task) => Ok(Json(task)),
+        None => Err((StatusCode::NOT_FOUND, format!("task '{id}' not found"))),
+    }
+}
+
+async fn attach_task(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+    Json(req): Json<AttachTaskRequest>,
+) -> Result<Json<TaskRecord>, (StatusCode, String)> {
+    match state.attach_task(&id, req).await.map_err(internal_error)? {
+        Some(task) => Ok(Json(task)),
+        None => Err((StatusCode::NOT_FOUND, format!("task '{id}' not found"))),
+    }
+}
+
+async fn focus_task(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+) -> Result<Json<FocusTaskResponse>, (StatusCode, String)> {
+    match state
+        .focus_task(&id)
+        .await
+        .map_err(|err| (StatusCode::BAD_GATEWAY, err))?
+    {
+        Some(resp) => Ok(Json(resp)),
+        None => Err((StatusCode::NOT_FOUND, format!("task '{id}' not found"))),
+    }
+}
+
+async fn dismiss_task(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+) -> Result<Json<DismissTaskResponse>, (StatusCode, String)> {
+    let dismissed = state.dismiss_task(&id).await.map_err(internal_error)?;
+    if dismissed {
+        Ok(Json(DismissTaskResponse { dismissed: true }))
+    } else {
+        Err((StatusCode::NOT_FOUND, format!("task '{id}' not found")))
+    }
+}
+
+async fn list_projects(State(state): State<DaemonState>) -> Json<Vec<ProjectInfo>> {
+    Json(state.list_projects().await)
 }
 
 async fn events_ws(ws: WebSocketUpgrade, State(state): State<DaemonState>) -> Response {

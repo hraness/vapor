@@ -181,6 +181,56 @@
       "claude:personal"
     ]
   },
+  "task_record": {
+    "id": "task-01",
+    "prompt": "@vapor fix ci lint failure in http router",
+    "title": "fix-ci-lint",
+    "provider": "claude",
+    "cwd": "/Users/dev/src/vapor",
+    "project": "vapor",
+    "rex_session": "vapor",
+    "rex_window": "ci",
+    "rex_block": "blk-42",
+    "account_id": "claude:work",
+    "session_id": "sess-01",
+    "pid": 4242,
+    "state": "working",
+    "headline": "Running on claude:work",
+    "created_at_secs": 1765000000,
+    "updated_at_secs": 1765000120
+  },
+  "dispatch_response": {
+    "task": {
+      "id": "task-01",
+      "prompt": "@vapor fix ci lint failure in http router",
+      "title": "fix-ci-lint",
+      "provider": "claude",
+      "cwd": "/Users/dev/src/vapor",
+      "project": "vapor",
+      "rex_session": "vapor",
+      "rex_window": "ci",
+      "rex_block": "blk-42",
+      "account_id": "claude:work",
+      "session_id": "sess-01",
+      "pid": 4242,
+      "state": "working",
+      "headline": "Running on claude:work",
+      "created_at_secs": 1765000000,
+      "updated_at_secs": 1765000120
+    }
+  },
+  "focus_task_response": {
+    "focused_block": true,
+    "needs_app_activate": false,
+    "rex_session": "vapor",
+    "rex_window": "ci",
+    "rex_block": "blk-42"
+  },
+  "project_info": {
+    "name": "vapor",
+    "path": "/Users/dev/src/vapor",
+    "active_rex_session": true
+  },
   "pool_events": {
     "account_updated": {
       "type": "account_updated",
@@ -374,6 +424,29 @@
       "metadata": {
         "daemon": "vapord"
       }
+    },
+    "task_removed": {
+      "type": "task_removed",
+      "task_id": "task-01"
+    },
+    "task_updated": {
+      "type": "task_updated",
+      "id": "task-01",
+      "prompt": "@vapor fix ci lint failure in http router",
+      "title": "fix-ci-lint",
+      "provider": "claude",
+      "cwd": "/Users/dev/src/vapor",
+      "project": "vapor",
+      "rex_session": "vapor",
+      "rex_window": "ci",
+      "rex_block": "blk-42",
+      "account_id": "claude:work",
+      "session_id": "sess-01",
+      "pid": 4242,
+      "state": "working",
+      "headline": "Running on claude:work",
+      "created_at_secs": 1765000000,
+      "updated_at_secs": 1765000120
     },
     "usage_observed": {
       "type": "usage_observed",

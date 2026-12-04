@@ -3,23 +3,26 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use vapor_core::RoutingPolicy;
+use vapor_core::{RexSessionInfo, RexWindowInfo, RoutingPolicy};
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, BasisPoints,
-    ClaimResetResponse, ClaimResetStatus, EmitEventRequest, HandoffReceipt, HostId,
+    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AttachTaskRequest,
+    BasisPoints, ClaimResetResponse, ClaimResetStatus, DismissTaskResponse, DispatchRequest,
+    DispatchResponse, EmitEventRequest, FocusTaskResponse, HandoffReceipt, HostId,
     ImportAccountsResponse, Lease, LeaseToken, ModelTier, PluginInfo, PoolEvent, PoolSnapshot,
-    ProviderKind, QuotaWindow, RemoveAccountConflict, RemoveAccountResponse, SessionId, SwapEpoch,
-    UsageSnapshot,
+    ProjectInfo, ProviderKind, QuotaWindow, RemoveAccountConflict, RemoveAccountResponse,
+    SessionId, SwapEpoch, TaskRecord, TaskState, UsageSnapshot,
 };
 use vapord::http::{
     HealthResponse, ReleaseLeaseRequest, ReleaseLeaseResponse, RenewLeaseRequest,
     RenewLeaseResponse, serve_tcp,
 };
 use vapord::plugins::PluginRegistry;
+use vapord::rex_client::{RexClient, RexSpawnResult};
 use vapord::state::DaemonState;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -983,6 +986,445 @@ async fn hold_unhold_and_delete_account_endpoints() {
 
     // Profile directory on disk must NEVER be deleted!
     assert!(profile_dir.join("sentinel.txt").is_file());
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[derive(Default)]
+struct MockRexState {
+    sessions: Vec<RexSessionInfo>,
+    next_id: usize,
+    focus_calls: Vec<(String, Option<String>, Option<String>)>,
+}
+
+struct MockRexClient {
+    inner: Mutex<MockRexState>,
+}
+
+impl MockRexClient {
+    fn new() -> Self {
+        Self {
+            inner: Mutex::new(MockRexState::default()),
+        }
+    }
+}
+
+impl RexClient for MockRexClient {
+    fn list_sessions(&self) -> Result<Vec<RexSessionInfo>, String> {
+        Ok(self.inner.lock().unwrap().sessions.clone())
+    }
+
+    fn create_session(
+        &self,
+        label: &str,
+        cwd: &str,
+        window_label: &str,
+        _pane_label: &str,
+        _task_id: &str,
+        _provider: ProviderKind,
+    ) -> Result<RexSpawnResult, String> {
+        let mut st = self.inner.lock().unwrap();
+        st.next_id += 1;
+        let sess_id = format!("rex-sess-{}", st.next_id);
+        let win_id = format!("rex-win-{}", st.next_id);
+        let blk_id = format!("rex-blk-{}", st.next_id);
+        st.sessions.push(RexSessionInfo {
+            id: sess_id.clone(),
+            label: label.to_string(),
+            cwd: Some(cwd.to_string()),
+            windows: vec![RexWindowInfo {
+                id: win_id.clone(),
+                label: Some(window_label.to_string()),
+                block_ids: vec![blk_id.clone()],
+            }],
+        });
+        Ok(RexSpawnResult {
+            session_id: sess_id,
+            window_id: Some(win_id),
+            block_id: Some(blk_id),
+        })
+    }
+
+    fn create_window(
+        &self,
+        session_id: &str,
+        _cwd: &str,
+        window_label: &str,
+        _pane_label: &str,
+        _task_id: &str,
+        _provider: ProviderKind,
+    ) -> Result<RexSpawnResult, String> {
+        let mut st = self.inner.lock().unwrap();
+        st.next_id += 1;
+        let win_id = format!("rex-win-{}", st.next_id);
+        let blk_id = format!("rex-blk-{}", st.next_id);
+        let sess = st
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == session_id)
+            .ok_or_else(|| format!("missing session {session_id}"))?;
+        sess.windows.push(RexWindowInfo {
+            id: win_id.clone(),
+            label: Some(window_label.to_string()),
+            block_ids: vec![blk_id.clone()],
+        });
+        Ok(RexSpawnResult {
+            session_id: session_id.to_string(),
+            window_id: Some(win_id),
+            block_id: Some(blk_id),
+        })
+    }
+
+    fn split_block(
+        &self,
+        session_id: &str,
+        window_id: &str,
+        anchor_block_id: &str,
+        _cwd: &str,
+        _pane_label: &str,
+        _task_id: &str,
+        _provider: ProviderKind,
+    ) -> Result<RexSpawnResult, String> {
+        let mut st = self.inner.lock().unwrap();
+        st.next_id += 1;
+        let blk_id = format!("rex-blk-{}", st.next_id);
+        let sess = st
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == session_id)
+            .ok_or_else(|| format!("missing session {session_id}"))?;
+        let win = sess
+            .windows
+            .iter_mut()
+            .find(|w| w.id == window_id)
+            .ok_or_else(|| format!("missing window {window_id}"))?;
+        assert!(win.block_ids.contains(&anchor_block_id.to_string()));
+        win.block_ids.push(blk_id.clone());
+        Ok(RexSpawnResult {
+            session_id: session_id.to_string(),
+            window_id: Some(window_id.to_string()),
+            block_id: Some(blk_id),
+        })
+    }
+
+    fn focus_block(
+        &self,
+        rex_session: &str,
+        rex_window: Option<&str>,
+        rex_block: Option<&str>,
+    ) -> Result<FocusTaskResponse, String> {
+        self.inner.lock().unwrap().focus_calls.push((
+            rex_session.to_string(),
+            rex_window.map(ToString::to_string),
+            rex_block.map(ToString::to_string),
+        ));
+        Ok(FocusTaskResponse {
+            focused_block: rex_block.is_some(),
+            needs_app_activate: false,
+            rex_session: rex_session.to_string(),
+            rex_window: rex_window.map(ToString::to_string),
+            rex_block: rex_block.map(ToString::to_string),
+        })
+    }
+}
+
+#[tokio::test]
+async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
+    let dir = unique_temp_dir("dispatch-lifecycle");
+    let home = dir.join("home");
+    let vapor_repo = home.join("src").join("vapor");
+    std::fs::create_dir_all(vapor_repo.join(".git")).unwrap();
+    let state_path = dir.join("pool.json");
+
+    let mock_rex = Arc::new(MockRexClient::new());
+    let state = DaemonState::load_or_new(RoutingPolicy::default(), Some(state_path.clone()), None)
+        .unwrap()
+        .with_home_dir(home.clone())
+        .with_rex_client(mock_rex.clone());
+    let mut rx = state.subscribe();
+    let (addr, handle) = spawn_test_server(state).await;
+
+    // 1. GET /v1/projects discovers ~/src/vapor before any Rex session is open.
+    let (status, body) = http_request(addr, "GET", "/v1/projects", None).await;
+    assert_eq!(status, 200);
+    let projects: Vec<ProjectInfo> = serde_json::from_str(&body).expect("parse projects");
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].name, "vapor");
+    assert!(!projects[0].active_rex_session);
+
+    // 2. First dispatch creates a new Rex session in window "ci".
+    let req1 = DispatchRequest {
+        prompt: "@vapor fix ci lint errors".to_string(),
+        project: None,
+        cwd: None,
+        provider: Some(ProviderKind::Claude),
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/dispatch",
+        Some(&serde_json::to_string(&req1).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let resp1: DispatchResponse = serde_json::from_str(&body).expect("parse dispatch 1");
+    assert_eq!(resp1.task.project, "vapor");
+    assert_eq!(resp1.task.title, "fix-ci-lint");
+    assert_eq!(resp1.task.state, TaskState::Launching);
+    assert_eq!(resp1.task.rex_session, "rex-sess-1");
+    assert_eq!(resp1.task.rex_window.as_deref(), Some("rex-win-1"));
+    assert_eq!(resp1.task.rex_block.as_deref(), Some("rex-blk-1"));
+
+    // WebSocket/broadcast receives TaskUpdated.
+    let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ev, PoolEvent::TaskUpdated(t) if t.id == resp1.task.id));
+
+    // GET /v1/projects now marks vapor as active_rex_session = true.
+    let (status, body) = http_request(addr, "GET", "/v1/projects", None).await;
+    assert_eq!(status, 200);
+    let projects: Vec<ProjectInfo> = serde_json::from_str(&body).expect("parse projects 2");
+    assert!(projects[0].active_rex_session);
+
+    // 3. Second dispatch in same bucket ("ci") splits rex-win-1 (pane cap = 2).
+    let req2 = DispatchRequest {
+        prompt: "@vapor run test suite".to_string(),
+        project: None,
+        cwd: None,
+        provider: Some(ProviderKind::Codex),
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/dispatch",
+        Some(&serde_json::to_string(&req2).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let resp2: DispatchResponse = serde_json::from_str(&body).expect("parse dispatch 2");
+    assert_eq!(resp2.task.rex_session, "rex-sess-1");
+    assert_eq!(resp2.task.rex_window.as_deref(), Some("rex-win-1"));
+    assert_eq!(resp2.task.rex_block.as_deref(), Some("rex-blk-2"));
+    let _ = rx.recv().await;
+
+    // 4. Third dispatch in "ci" spills to a new window (rex-win-3).
+    let req3 = DispatchRequest {
+        prompt: "@vapor check build release".to_string(),
+        project: None,
+        cwd: None,
+        provider: None,
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/dispatch",
+        Some(&serde_json::to_string(&req3).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let resp3: DispatchResponse = serde_json::from_str(&body).expect("parse dispatch 3");
+    assert_eq!(resp3.task.rex_session, "rex-sess-1");
+    assert_eq!(resp3.task.rex_window.as_deref(), Some("rex-win-3"));
+    let _ = rx.recv().await;
+
+    // 5. GET /v1/tasks lists all 3 tasks; GET /v1/tasks/{id} returns task 1.
+    let (status, body) = http_request(addr, "GET", "/v1/tasks", None).await;
+    assert_eq!(status, 200);
+    let tasks: Vec<TaskRecord> = serde_json::from_str(&body).expect("parse tasks");
+    assert_eq!(tasks.len(), 3);
+
+    let (status, body) =
+        http_request(addr, "GET", &format!("/v1/tasks/{}", resp1.task.id), None).await;
+    assert_eq!(status, 200);
+    let fetched: TaskRecord = serde_json::from_str(&body).expect("parse task 1");
+    assert_eq!(fetched.prompt, "@vapor fix ci lint errors");
+
+    // 6. POST /v1/tasks/{id}/attach transitions task 1 to Working.
+    let attach = AttachTaskRequest {
+        pid: 9876,
+        session_id: SessionId("sess-task-1".into()),
+        account_id: AccountId("claude:work".into()),
+        rex_block: Some("rex-blk-1".into()),
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        &format!("/v1/tasks/{}/attach", resp1.task.id),
+        Some(&serde_json::to_string(&attach).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let attached: TaskRecord = serde_json::from_str(&body).expect("parse attached");
+    assert_eq!(attached.state, TaskState::Working);
+    assert_eq!(attached.pid, Some(9876));
+    assert_eq!(attached.account_id, Some(AccountId("claude:work".into())));
+    let _ = rx.recv().await;
+
+    // 7. Emitting LimitHit -> task transitions to Waiting; SessionEnded(0) -> Exited.
+    let limit_ev = EmitEventRequest {
+        event: PoolEvent::LimitHit {
+            session_id: SessionId("sess-task-1".into()),
+            account_id: AccountId("claude:work".into()),
+            provider: ProviderKind::Claude,
+            reason: "5h limit".into(),
+        },
+    };
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/v1/events/emit",
+        Some(&serde_json::to_string(&limit_ev).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 204);
+    let (status, body) =
+        http_request(addr, "GET", &format!("/v1/tasks/{}", resp1.task.id), None).await;
+    assert_eq!(status, 200);
+    let waiting: TaskRecord = serde_json::from_str(&body).unwrap();
+    assert_eq!(waiting.state, TaskState::Waiting);
+
+    let ended_ev = EmitEventRequest {
+        event: PoolEvent::SessionEnded {
+            session_id: SessionId("sess-task-1".into()),
+            account_id: AccountId("claude:work".into()),
+            provider: ProviderKind::Claude,
+            cwd: vapor_repo.to_string_lossy().into_owned(),
+            exit_code: 0,
+            transcript_path: None,
+            duration_secs: 45,
+        },
+    };
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/v1/events/emit",
+        Some(&serde_json::to_string(&ended_ev).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 204);
+    let (status, body) =
+        http_request(addr, "GET", &format!("/v1/tasks/{}", resp1.task.id), None).await;
+    assert_eq!(status, 200);
+    let exited: TaskRecord = serde_json::from_str(&body).unwrap();
+    assert_eq!(exited.state, TaskState::Exited);
+
+    // 8. POST /v1/tasks/{id}/focus invokes RexClient::focus_block.
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        &format!("/v1/tasks/{}/focus", resp1.task.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let focus: FocusTaskResponse = serde_json::from_str(&body).expect("parse focus");
+    assert!(focus.focused_block);
+    assert!(!focus.needs_app_activate);
+    assert_eq!(focus.rex_block.as_deref(), Some("rex-blk-1"));
+
+    // 9. DELETE /v1/tasks/{id} dismisses the task and broadcasts TaskRemoved.
+    let (status, body) = http_request(
+        addr,
+        "DELETE",
+        &format!("/v1/tasks/{}", resp1.task.id),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let dismissed: DismissTaskResponse = serde_json::from_str(&body).expect("parse dismiss");
+    assert!(dismissed.dismissed);
+
+    let (status, _) =
+        http_request(addr, "GET", &format!("/v1/tasks/{}", resp1.task.id), None).await;
+    assert_eq!(status, 404);
+
+    // 10. Verify tasks.json persistence round-trip beside pool.json.
+    assert!(dir.join("tasks.json").is_file());
+    let reloaded =
+        DaemonState::load_or_new(RoutingPolicy::default(), Some(state_path), None).unwrap();
+    assert_eq!(reloaded.list_tasks().len(), 2);
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn dispatch_validates_prompt_and_cwd_and_serializes_concurrent_spawns() {
+    let dir = unique_temp_dir("dispatch-hardening");
+    let home = dir.join("home");
+    let vapor_repo = home.join("src").join("vapor");
+    std::fs::create_dir_all(vapor_repo.join(".git")).unwrap();
+
+    let mock_rex = Arc::new(MockRexClient::new());
+    let state = DaemonState::new(RoutingPolicy::default(), None, None)
+        .with_home_dir(home.clone())
+        .with_rex_client(mock_rex.clone());
+    let (addr, handle) = spawn_test_server(state).await;
+
+    // 1. Empty prompt body after @project prefix -> 400 Bad Request.
+    let empty_body_req = DispatchRequest {
+        prompt: "@vapor   ".to_string(),
+        project: None,
+        cwd: None,
+        provider: None,
+    };
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/v1/dispatch",
+        Some(&serde_json::to_string(&empty_body_req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // 2. Non-existent cwd -> 400 Bad Request.
+    let bad_cwd_req = DispatchRequest {
+        prompt: "fix lint".to_string(),
+        project: None,
+        cwd: Some(dir.join("does-not-exist").to_string_lossy().into_owned()),
+        provider: None,
+    };
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/v1/dispatch",
+        Some(&serde_json::to_string(&bad_cwd_req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // 3. Concurrent dispatches to the same project/bucket are serialized:
+    // 3 concurrent ci tasks must produce 1 session, 2 windows (2 + 1 panes), never 3 sessions.
+    let mut futs = Vec::new();
+    for idx in 0..3 {
+        let req = DispatchRequest {
+            prompt: format!("@vapor fix ci flake {idx}"),
+            project: None,
+            cwd: None,
+            provider: Some(ProviderKind::Claude),
+        };
+        let payload = serde_json::to_string(&req).unwrap();
+        futs.push(tokio::spawn(async move {
+            http_request(addr, "POST", "/v1/dispatch", Some(&payload)).await
+        }));
+    }
+    for fut in futs {
+        let (status, _) = fut.await.unwrap();
+        assert_eq!(status, 200);
+    }
+
+    let sessions = mock_rex.list_sessions().unwrap();
+    assert_eq!(
+        sessions.len(),
+        1,
+        "concurrent dispatches must create exactly 1 session, got: {sessions:?}"
+    );
+    assert_eq!(sessions[0].windows.len(), 2);
+    assert_eq!(sessions[0].windows[0].block_ids.len(), 2);
+    assert_eq!(sessions[0].windows[1].block_ids.len(), 1);
 
     handle.abort();
     let _ = std::fs::remove_dir_all(&dir);

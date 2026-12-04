@@ -38,6 +38,9 @@ pub type EventCallback = Arc<dyn Fn(PoolEvent) + Send + Sync>;
 pub type ClaimResetCallback =
     Arc<dyn Fn(&AccountRecord) -> Option<ClaimResetResponse> + Send + Sync>;
 
+/// Optional callback invoked right after the initial child PTY spawns (`pid`, `session_id`, `account_id`).
+pub type SpawnCallback = Arc<dyn Fn(u32, &SessionId, &AccountId) + Send + Sync>;
+
 /// Configuration for a `PtySessionRunner` invocation.
 #[derive(Debug, Clone)]
 pub struct RunnerConfig {
@@ -48,6 +51,7 @@ pub struct RunnerConfig {
     pub cwd: String,
     pub model: Option<String>,
     pub extra_args: Vec<String>,
+    pub initial_prompt: Option<String>,
     pub handoff_dir: PathBuf,
     pub rows: u16,
     pub cols: u16,
@@ -76,6 +80,7 @@ impl RunnerConfig {
             cwd: cwd.into(),
             model: None,
             extra_args: Vec::new(),
+            initial_prompt: None,
             handoff_dir,
             rows: 24,
             cols: 80,
@@ -219,6 +224,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     on_handoff: Option<HandoffCallback>,
     on_event: Option<EventCallback>,
     on_claim_reset: Option<ClaimResetCallback>,
+    on_spawn: Option<SpawnCallback>,
 }
 
 impl<T: PoolTransport> PtySessionRunner<T> {
@@ -230,6 +236,7 @@ impl<T: PoolTransport> PtySessionRunner<T> {
             on_handoff: None,
             on_event: None,
             on_claim_reset: None,
+            on_spawn: None,
         }
     }
 
@@ -266,6 +273,15 @@ impl<T: PoolTransport> PtySessionRunner<T> {
         F: Fn(&AccountRecord) -> Option<ClaimResetResponse> + Send + Sync + 'static,
     {
         self.on_claim_reset = Some(Arc::new(f));
+        self
+    }
+
+    /// Attaches a callback invoked right after the initial child PTY spawns.
+    pub fn with_spawn_callback<F>(mut self, f: F) -> Self
+    where
+        F: Fn(u32, &SessionId, &AccountId) + Send + Sync + 'static,
+    {
+        self.on_spawn = Some(Arc::new(f));
         self
     }
 
@@ -327,7 +343,7 @@ impl<T: PoolTransport> PtySessionRunner<T> {
         })?;
 
         let initial_account = self.find_account(&initial_lease.account_id)?;
-        let initial_spec = self.build_spawn_spec(&initial_account)?;
+        let initial_spec = self.build_spawn_spec(&initial_account, true)?;
 
         let mut active = LivePty::spawn(
             &initial_spec,
@@ -337,6 +353,11 @@ impl<T: PoolTransport> PtySessionRunner<T> {
             self.config.cols,
             &self.config.session_id,
         )?;
+
+        if let Some(cb) = &self.on_spawn {
+            let pid = active.child.process_id().unwrap_or_else(std::process::id);
+            cb(pid, &self.config.session_id, &active.account.id);
+        }
 
         let started_at_secs = now_secs();
         let started_instant = Instant::now();
@@ -674,7 +695,7 @@ impl<T: PoolTransport> PtySessionRunner<T> {
 
                 RotationEffect::StageAndSpawnReplacement { lease, .. } => {
                     let target_account = self.find_account(&lease.account_id)?;
-                    let spec = self.build_spawn_spec(&target_account)?;
+                    let spec = self.build_spawn_spec(&target_account, false)?;
                     let mut rep = LivePty::spawn(
                         &spec,
                         target_account,
@@ -792,6 +813,7 @@ impl<T: PoolTransport> PtySessionRunner<T> {
                         to_provider: new_lease.provider,
                         committed_at_secs: now_secs(),
                     };
+                    self.emit_event(PoolEvent::HandoffCommitted(receipt.clone()));
                     if let Some(cb) = &self.on_handoff {
                         cb(&receipt);
                     }
@@ -812,13 +834,28 @@ impl<T: PoolTransport> PtySessionRunner<T> {
             .ok_or_else(|| format!("account `{}` not found in pool", id.0))
     }
 
-    fn build_spawn_spec(&self, account: &AccountRecord) -> Result<SpawnSpec, String> {
+    fn build_spawn_spec(
+        &self,
+        account: &AccountRecord,
+        include_initial_prompt: bool,
+    ) -> Result<SpawnSpec, String> {
         let adapter = adapter_for(account.provider);
+        let mut extra = self.config.extra_args.clone();
+        if include_initial_prompt
+            && let Some(prompt) = self
+                .config
+                .initial_prompt
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+        {
+            extra.push("--".to_string());
+            extra.push(prompt.to_string());
+        }
         let spec = adapter.build_spawn_spec(
             account,
             &self.config.cwd,
             self.config.model.as_deref(),
-            &self.config.extra_args,
+            &extra,
         )?;
         Ok(match &self.spawn_customizer {
             Some(customizer) => customizer(account, spec),
@@ -1202,6 +1239,101 @@ mod tests {
         assert_eq!(
             ended,
             Some((0, Some(rollout_file.to_string_lossy().into_owned())))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn initial_prompt_only_on_first_spawn_and_handoff_emits_pool_event() {
+        let dir = unique_temp_dir("initial-prompt-handoff");
+        let cfg_a = dir.join("claude-a");
+        let cfg_b = dir.join("claude-b");
+        fs::create_dir_all(&cfg_a).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+
+        let script_a = dir.join("mock_a.sh");
+        write_script(
+            &script_a,
+            "#!/bin/sh\n\
+             printf \"You've hit your usage limit for Codex\\r\\n\"\n\
+             sleep 5\n",
+        );
+
+        let script_b = dir.join("mock_b.sh");
+        write_script(
+            &script_b,
+            "#!/bin/sh\n\
+             printf \"\\r\\n› \\r\\n\"\n\
+             sleep 0.1\n\
+             exit 0\n",
+        );
+
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(codex_account("codex:a", "Codex A", &cfg_a, false))
+            .unwrap();
+        store
+            .upsert_account(codex_account("codex:b", "Codex B", &cfg_b, false))
+            .unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("prompt-handoff-sess".to_string());
+        config.handoff_dir = dir.join("handoffs");
+        config.initial_prompt = Some("--flag-like prompt text".to_string());
+
+        type RecordedArgvs = Arc<Mutex<Vec<(String, Vec<String>)>>>;
+        let observed_argvs: RecordedArgvs = Arc::new(Mutex::new(Vec::new()));
+        let observed_argvs_cb = Arc::clone(&observed_argvs);
+        let events: Arc<Mutex<Vec<PoolEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let script_a_str = script_a.to_string_lossy().into_owned();
+        let script_b_str = script_b.to_string_lossy().into_owned();
+
+        let out = BufWriter::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |acc, mut spec| {
+                observed_argvs_cb
+                    .lock()
+                    .unwrap()
+                    .push((acc.id.0.clone(), spec.argv.clone()));
+                spec.program = if acc.id.0 == "codex:a" {
+                    script_a_str.clone()
+                } else {
+                    script_b_str.clone()
+                };
+                spec.argv.clear();
+                spec
+            })
+            .with_event_callback(move |ev| {
+                events_cb.lock().unwrap().push(ev);
+            })
+            .run_with_writer(out, None)
+            .expect("runner should complete handoff");
+
+        assert_eq!(outcome.exit_code, 0);
+        assert_eq!(outcome.swap_epoch, SwapEpoch(1));
+        assert_eq!(outcome.active_account_id, AccountId("codex:b".into()));
+
+        let argvs = observed_argvs.lock().unwrap();
+        assert_eq!(argvs.len(), 2, "expected initial + replacement spawn");
+        assert_eq!(
+            argvs[0].1,
+            vec!["--".to_string(), "--flag-like prompt text".to_string()],
+            "initial spawn must receive [--, initial_prompt]"
+        );
+        assert!(
+            argvs[1].1.is_empty(),
+            "replacement spawn must NEVER receive initial_prompt: {:?}",
+            argvs[1].1
+        );
+
+        let recorded = events.lock().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|e| matches!(e, PoolEvent::HandoffCommitted(r) if r.to_account == AccountId("codex:b".into()))),
+            "expected HandoffCommitted PoolEvent: {recorded:?}"
         );
 
         let _ = fs::remove_dir_all(&dir);

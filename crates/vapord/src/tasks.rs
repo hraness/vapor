@@ -1,0 +1,378 @@
+//! In-memory and atomic-JSON-backed `TaskStore` for dispatched Rex tasks.
+
+use std::collections::BTreeMap;
+use std::io::{self, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use vapor_proto::{AttachTaskRequest, PoolEvent, TaskRecord, TaskState};
+
+/// Maximum number of recent tasks retained in memory and persisted to `tasks.json`.
+pub const MAX_RETAINED_TASKS: usize = 100;
+
+static TASK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Tracks dispatched Rex tasks and updates their lifecycle from `PoolEvent`s.
+#[derive(Debug, Default)]
+pub struct TaskStore {
+    tasks: BTreeMap<String, TaskRecord>,
+}
+
+impl TaskStore {
+    /// Creates an empty `TaskStore`.
+    pub fn new() -> Self {
+        Self {
+            tasks: BTreeMap::new(),
+        }
+    }
+
+    /// Loads persisted tasks from `path` if present, or returns an empty `TaskStore` on `NotFound`.
+    pub fn load_or_new(path: &Path) -> io::Result<Self> {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                if bytes.trim_ascii().is_empty() {
+                    return Ok(Self::new());
+                }
+                let records: Vec<TaskRecord> = serde_json::from_slice(&bytes)
+                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                let mut store = Self::new();
+                for record in records {
+                    store.upsert(record);
+                }
+                Ok(store)
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::new()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Lists all retained tasks ordered by most recently updated first.
+    pub fn list(&self) -> Vec<TaskRecord> {
+        let mut out: Vec<TaskRecord> = self.tasks.values().cloned().collect();
+        out.sort_by(|a, b| {
+            b.updated_at_secs
+                .cmp(&a.updated_at_secs)
+                .then_with(|| b.created_at_secs.cmp(&a.created_at_secs))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        out
+    }
+
+    /// Looks up a task by ID.
+    pub fn get(&self, id: &str) -> Option<TaskRecord> {
+        self.tasks.get(id).cloned()
+    }
+
+    /// Inserts or replaces a task, enforcing the `MAX_RETAINED_TASKS` retention cap.
+    pub fn upsert(&mut self, task: TaskRecord) {
+        self.tasks.insert(task.id.clone(), task);
+        self.enforce_retention_cap();
+    }
+
+    /// Attaches a live PTY process/session/account to an existing task.
+    pub fn attach(
+        &mut self,
+        id: &str,
+        req: &AttachTaskRequest,
+        now_secs: u64,
+    ) -> Option<TaskRecord> {
+        let task = self.tasks.get_mut(id)?;
+        task.pid = Some(req.pid);
+        task.session_id = Some(req.session_id.clone());
+        task.account_id = Some(req.account_id.clone());
+        if let Some(block) = req
+            .rex_block
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            task.rex_block = Some(block.to_string());
+        }
+        task.state = TaskState::Working;
+        task.headline = format!("Running on {}", req.account_id.0);
+        task.updated_at_secs = now_secs;
+        Some(task.clone())
+    }
+
+    /// Removes a task by ID, returning `true` if it existed.
+    pub fn remove(&mut self, id: &str) -> bool {
+        self.tasks.remove(id).is_some()
+    }
+
+    /// Applies a `PoolEvent` (`SessionStarted`, `LimitHit`, `HandoffCommitted`, `SessionEnded`)
+    /// to any matching task (by `session_id`), returning the updated `TaskRecord` if changed.
+    pub fn apply_pool_event(&mut self, event: &PoolEvent, now_secs: u64) -> Option<TaskRecord> {
+        match event {
+            PoolEvent::SessionStarted {
+                session_id,
+                account_id,
+                provider,
+                started_at_secs,
+                ..
+            } => {
+                let task = self
+                    .tasks
+                    .values_mut()
+                    .find(|t| t.session_id.as_ref() == Some(session_id))?;
+                task.account_id = Some(account_id.clone());
+                task.provider = *provider;
+                task.state = TaskState::Working;
+                task.headline = format!("Running on {}", account_id.0);
+                task.updated_at_secs = (*started_at_secs).max(now_secs);
+                Some(task.clone())
+            }
+            PoolEvent::LimitHit {
+                session_id, reason, ..
+            } => {
+                let task = self
+                    .tasks
+                    .values_mut()
+                    .find(|t| t.session_id.as_ref() == Some(session_id))?;
+                task.state = TaskState::Waiting;
+                task.headline = format!("Limit hit: {reason}");
+                task.updated_at_secs = now_secs;
+                Some(task.clone())
+            }
+            PoolEvent::HandoffCommitted(receipt) => {
+                let task = self
+                    .tasks
+                    .values_mut()
+                    .find(|t| t.session_id.as_ref() == Some(&receipt.session_id))?;
+                task.account_id = Some(receipt.to_account.clone());
+                task.provider = receipt.to_provider;
+                task.state = TaskState::Working;
+                task.headline = format!("Continued on {}", receipt.to_account.0);
+                task.updated_at_secs = receipt.committed_at_secs.max(now_secs);
+                Some(task.clone())
+            }
+            PoolEvent::SessionEnded {
+                session_id,
+                exit_code,
+                ..
+            } => {
+                let task = self
+                    .tasks
+                    .values_mut()
+                    .find(|t| t.session_id.as_ref() == Some(session_id))?;
+                task.state = if *exit_code == 0 {
+                    TaskState::Exited
+                } else {
+                    TaskState::Failed
+                };
+                task.headline = format!("Exited with status {exit_code}");
+                task.updated_at_secs = now_secs;
+                Some(task.clone())
+            }
+            _ => None,
+        }
+    }
+
+    fn enforce_retention_cap(&mut self) {
+        while self.tasks.len() > MAX_RETAINED_TASKS {
+            // Prefer evicting oldest terminal (Exited/Failed) tasks before active ones.
+            let victim = self
+                .tasks
+                .values()
+                .min_by_key(|t| {
+                    let is_active = !matches!(t.state, TaskState::Exited | TaskState::Failed);
+                    (
+                        is_active,
+                        t.updated_at_secs,
+                        t.created_at_secs,
+                        t.id.clone(),
+                    )
+                })
+                .map(|t| t.id.clone());
+            match victim {
+                Some(id) => {
+                    self.tasks.remove(&id);
+                }
+                None => break,
+            }
+        }
+    }
+}
+
+/// Atomically writes `tasks` as pretty JSON to `path` via temp-file + rename.
+pub fn save_tasks_atomic(path: &Path, tasks: &[TaskRecord]) -> io::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let payload = serde_json::to_vec_pretty(tasks)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("tasks.json");
+    let seq = TASK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
+    let tmp_path = path.with_file_name(tmp_name);
+
+    let write_res = (|| -> io::Result<()> {
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)?
+        };
+        #[cfg(not(unix))]
+        let mut file = std::fs::File::create(&tmp_path)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        file.write_all(&payload)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vapor_proto::{AccountId, HandoffReceipt, ProviderKind, SessionId, SwapEpoch};
+
+    fn sample_task(id: &str, updated_at: u64, state: TaskState) -> TaskRecord {
+        TaskRecord {
+            id: id.to_string(),
+            prompt: "fix lint".to_string(),
+            title: "fix-lint".to_string(),
+            provider: ProviderKind::Claude,
+            cwd: "/tmp/vapor".to_string(),
+            project: "vapor".to_string(),
+            rex_session: "vapor".to_string(),
+            rex_window: Some("ci".to_string()),
+            rex_block: Some("blk-1".to_string()),
+            account_id: None,
+            session_id: None,
+            pid: None,
+            state,
+            headline: "Launching".to_string(),
+            created_at_secs: updated_at,
+            updated_at_secs: updated_at,
+        }
+    }
+
+    #[test]
+    fn lifecycle_transitions_from_attach_and_pool_events() {
+        let mut store = TaskStore::new();
+        store.upsert(sample_task("task-1", 100, TaskState::Launching));
+
+        let attached = store
+            .attach(
+                "task-1",
+                &AttachTaskRequest {
+                    pid: 1234,
+                    session_id: SessionId("sess-1".into()),
+                    account_id: AccountId("claude:a".into()),
+                    rex_block: Some("blk-9".into()),
+                },
+                105,
+            )
+            .expect("attached");
+        assert_eq!(attached.state, TaskState::Working);
+        assert_eq!(attached.pid, Some(1234));
+        assert_eq!(attached.rex_block.as_deref(), Some("blk-9"));
+
+        let limited = store
+            .apply_pool_event(
+                &PoolEvent::LimitHit {
+                    session_id: SessionId("sess-1".into()),
+                    account_id: AccountId("claude:a".into()),
+                    provider: ProviderKind::Claude,
+                    reason: "5h limit".into(),
+                },
+                110,
+            )
+            .expect("limit hit");
+        assert_eq!(limited.state, TaskState::Waiting);
+        assert!(limited.headline.contains("5h limit"));
+
+        let swapped = store
+            .apply_pool_event(
+                &PoolEvent::HandoffCommitted(HandoffReceipt {
+                    session_id: SessionId("sess-1".into()),
+                    swap_epoch: SwapEpoch(1),
+                    from_account: AccountId("claude:a".into()),
+                    to_account: AccountId("codex:b".into()),
+                    to_provider: ProviderKind::Codex,
+                    committed_at_secs: 115,
+                }),
+                115,
+            )
+            .expect("handoff");
+        assert_eq!(swapped.state, TaskState::Working);
+        assert_eq!(swapped.provider, ProviderKind::Codex);
+        assert_eq!(swapped.account_id, Some(AccountId("codex:b".into())));
+
+        let ended = store
+            .apply_pool_event(
+                &PoolEvent::SessionEnded {
+                    session_id: SessionId("sess-1".into()),
+                    account_id: AccountId("codex:b".into()),
+                    provider: ProviderKind::Codex,
+                    cwd: "/tmp/vapor".into(),
+                    exit_code: 0,
+                    transcript_path: None,
+                    duration_secs: 20,
+                },
+                125,
+            )
+            .expect("ended");
+        assert_eq!(ended.state, TaskState::Exited);
+    }
+
+    #[test]
+    fn enforces_max_100_tasks_evicting_oldest_completed_first() {
+        let mut store = TaskStore::new();
+        for i in 0..105u64 {
+            let state = if i < 10 {
+                TaskState::Exited
+            } else {
+                TaskState::Working
+            };
+            store.upsert(sample_task(&format!("task-{i:03}"), 1000 + i, state));
+        }
+        assert_eq!(store.list().len(), MAX_RETAINED_TASKS);
+        assert!(store.get("task-000").is_none());
+        assert!(store.get("task-004").is_none());
+        assert!(store.get("task-005").is_some());
+        assert!(store.get("task-104").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_tasks_atomic_sets_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vapor-tasks-mode-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("tasks.json");
+        save_tasks_atomic(&path, &[sample_task("task-1", 100, TaskState::Launching)])
+            .expect("save_tasks_atomic");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "tasks.json should be mode 0600");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
