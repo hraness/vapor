@@ -149,7 +149,7 @@ pub fn route_dispatch(
 }
 
 /// Extracts an optional leading `@project` token from `prompt`, returning `(project, remainder)`.
-fn extract_at_project(prompt: &str) -> (Option<&str>, &str) {
+pub fn extract_at_project(prompt: &str) -> (Option<&str>, &str) {
     let trimmed = prompt.trim();
     let Some(rest) = trimmed.strip_prefix('@') else {
         return (None, trimmed);
@@ -157,7 +157,7 @@ fn extract_at_project(prompt: &str) -> (Option<&str>, &str) {
     let end = rest
         .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
         .unwrap_or(rest.len());
-    let candidate = &rest[..end];
+    let candidate = rest[..end].trim_end_matches('.');
     if candidate.is_empty() {
         return (None, trimmed);
     }
@@ -389,7 +389,10 @@ fn find_splittable_window<'a>(
             return false;
         };
         let label_lower = label.trim().to_ascii_lowercase();
-        label_lower == base_lower || label_lower.starts_with(&prefix)
+        label_lower == base_lower
+            || label_lower.strip_prefix(&prefix).is_some_and(|suffix| {
+                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+            })
     })
 }
 
@@ -419,6 +422,7 @@ fn next_available_window_label(session: &RexSessionInfo, base_window: &str) -> S
 fn tokenize_raw(input: &str) -> Vec<String> {
     input
         .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        .map(|s| s.trim_matches('.'))
         .filter(|s| !s.is_empty())
         .map(|s| s.to_ascii_lowercase())
         .collect()
@@ -650,6 +654,59 @@ mod tests {
         assert!(
             long.chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        );
+    }
+
+    #[test]
+    fn strips_trailing_dots_and_restricts_spill_windows_to_numeric_suffixes() {
+        let projects = vec![proj("vapor", "/Users/dev/src/vapor", false)];
+
+        // Trailing dot in natural prose token still matches project.
+        let prose = route_dispatch(
+            "fix tests in vapor.",
+            None,
+            None,
+            &projects,
+            &[],
+            "/Users/dev",
+            2,
+        );
+        assert_eq!(prose.project, "vapor");
+        assert_eq!(prose.cwd, "/Users/dev/src/vapor");
+
+        // Trailing dot on @project prefix is stripped.
+        assert_eq!(
+            extract_at_project("@vapor. fix lint"),
+            (Some("vapor"), "fix lint")
+        );
+        assert_eq!(extract_at_project("@vapor   "), (Some("vapor"), ""));
+
+        // A user window named `ci-deploy` must NOT be treated as a spill window for `ci`.
+        let sessions = vec![RexSessionInfo {
+            id: "sess-vapor".to_string(),
+            label: "vapor".to_string(),
+            cwd: Some("/Users/dev/src/vapor".to_string()),
+            windows: vec![RexWindowInfo {
+                id: "win-deploy".to_string(),
+                label: Some("ci-deploy".to_string()),
+                block_ids: vec!["blk-1".to_string()],
+            }],
+        }];
+        let plan = route_dispatch(
+            "@vapor fix ci lint",
+            None,
+            None,
+            &projects,
+            &sessions,
+            "/Users/dev",
+            2,
+        );
+        assert_eq!(plan.window_label, "ci");
+        assert_eq!(
+            plan.placement,
+            RoutePlacement::NewWindow {
+                session_id: "sess-vapor".to_string(),
+            }
         );
     }
 

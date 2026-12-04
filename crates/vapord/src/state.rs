@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, RwLock, broadcast};
 use vapor_core::{
     DEFAULT_MAX_PANES_PER_WINDOW, PoolLedger, RemoveAccountError, RexSessionInfo, RoutePlacement,
-    RoutingPolicy, route_dispatch,
+    RoutingPolicy, extract_at_project, route_dispatch,
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AttachTaskRequest,
@@ -48,6 +48,23 @@ pub enum RemoveAccountStateError {
     Io(io::Error),
 }
 
+/// Error returned by [`DaemonState::dispatch_task`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DispatchError {
+    BadRequest(String),
+    Failed(String),
+}
+
+impl std::fmt::Display for DispatchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BadRequest(msg) | Self::Failed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for DispatchError {}
+
 /// Thread-safe, cheaply cloneable coordinator state shared across HTTP/WS handlers and background tasks.
 #[derive(Clone)]
 pub struct DaemonState {
@@ -67,6 +84,7 @@ struct DaemonStateInner {
     home_dir: Option<PathBuf>,
     persist_lock: Arc<Mutex<()>>,
     tasks_persist_lock: Arc<Mutex<()>>,
+    dispatch_lock: Arc<Mutex<()>>,
 }
 
 fn derive_tasks_path(state_path: Option<&Path>) -> Option<PathBuf> {
@@ -96,6 +114,7 @@ impl DaemonState {
                 home_dir: None,
                 persist_lock: Arc::new(Mutex::new(())),
                 tasks_persist_lock: Arc::new(Mutex::new(())),
+                dispatch_lock: Arc::new(Mutex::new(())),
             }),
         }
     }
@@ -140,6 +159,7 @@ impl DaemonState {
                 home_dir: None,
                 persist_lock: Arc::new(Mutex::new(())),
                 tasks_persist_lock: Arc::new(Mutex::new(())),
+                dispatch_lock: Arc::new(Mutex::new(())),
             }),
         })
     }
@@ -160,6 +180,7 @@ impl DaemonState {
                 home_dir: self.inner.home_dir.clone(),
                 persist_lock: Arc::clone(&self.inner.persist_lock),
                 tasks_persist_lock: Arc::clone(&self.inner.tasks_persist_lock),
+                dispatch_lock: Arc::clone(&self.inner.dispatch_lock),
             }),
         }
     }
@@ -180,6 +201,7 @@ impl DaemonState {
                 home_dir: self.inner.home_dir.clone(),
                 persist_lock: Arc::clone(&self.inner.persist_lock),
                 tasks_persist_lock: Arc::clone(&self.inner.tasks_persist_lock),
+                dispatch_lock: Arc::clone(&self.inner.dispatch_lock),
             }),
         }
     }
@@ -200,6 +222,7 @@ impl DaemonState {
                 home_dir: Some(home_dir),
                 persist_lock: Arc::clone(&self.inner.persist_lock),
                 tasks_persist_lock: Arc::clone(&self.inner.tasks_persist_lock),
+                dispatch_lock: Arc::clone(&self.inner.dispatch_lock),
             }),
         }
     }
@@ -290,11 +313,33 @@ impl DaemonState {
 
     /// Routes `req` into Rex via `route_dispatch`, spawns the Rex session/window/block,
     /// stores the `TaskRecord`, persists `tasks.json`, and broadcasts `PoolEvent::TaskUpdated`.
-    pub async fn dispatch_task(&self, req: DispatchRequest) -> Result<DispatchResponse, String> {
+    pub async fn dispatch_task(
+        &self,
+        req: DispatchRequest,
+    ) -> Result<DispatchResponse, DispatchError> {
         let prompt = req.prompt.trim().to_string();
-        if prompt.is_empty() {
-            return Err("prompt must not be empty".to_string());
+        let (_at_project, prompt_body) = extract_at_project(&prompt);
+        if prompt.is_empty() || prompt_body.trim().is_empty() {
+            return Err(DispatchError::BadRequest(
+                "prompt must not be empty".to_string(),
+            ));
         }
+
+        let validated_cwd = match req.cwd.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(cwd) => {
+                if !Path::new(cwd).is_dir() {
+                    return Err(DispatchError::BadRequest(format!(
+                        "cwd `{cwd}` does not exist or is not a directory"
+                    )));
+                }
+                Some(cwd)
+            }
+            None => None,
+        };
+
+        // Serialize list_sessions -> route_dispatch -> spawn so concurrent dispatches
+        // never race on the same Rex topology snapshot or exceed pane density caps.
+        let _dispatch_guard = self.inner.dispatch_lock.lock().await;
 
         let home = self.effective_home_dir();
         let default_cwd = home.to_string_lossy().into_owned();
@@ -312,7 +357,7 @@ impl DaemonState {
         let plan = route_dispatch(
             &prompt,
             req.project.as_deref(),
-            req.cwd.as_deref(),
+            validated_cwd,
             &known_projects,
             &rex_sessions,
             &default_cwd,
@@ -348,7 +393,7 @@ impl DaemonState {
                 .inner
                 .tasks
                 .write()
-                .map_err(|_| "task store lock poisoned".to_string())?;
+                .map_err(|_| DispatchError::Failed("task store lock poisoned".to_string()))?;
             store.upsert(initial_record.clone());
         }
 
@@ -387,16 +432,14 @@ impl DaemonState {
             ),
         })
         .await
-        .map_err(|e| format!("rex dispatch task panicked: {e}"))?;
+        .map_err(|e| DispatchError::Failed(format!("rex dispatch task panicked: {e}")))?;
 
         match spawn_result {
             Ok(spawned) => {
                 let updated = {
-                    let mut store = self
-                        .inner
-                        .tasks
-                        .write()
-                        .map_err(|_| "task store lock poisoned".to_string())?;
+                    let mut store = self.inner.tasks.write().map_err(|_| {
+                        DispatchError::Failed("task store lock poisoned".to_string())
+                    })?;
                     let mut rec = store.get(&task_id).unwrap_or(initial_record);
                     rec.rex_session = spawned.session_id;
                     if spawned.window_id.is_some() {
@@ -417,11 +460,9 @@ impl DaemonState {
             }
             Err(err) => {
                 let failed = {
-                    let mut store = self
-                        .inner
-                        .tasks
-                        .write()
-                        .map_err(|_| "task store lock poisoned".to_string())?;
+                    let mut store = self.inner.tasks.write().map_err(|_| {
+                        DispatchError::Failed("task store lock poisoned".to_string())
+                    })?;
                     let mut rec = store.get(&task_id).unwrap_or(initial_record);
                     rec.state = TaskState::Failed;
                     rec.headline = format!("Dispatch failed: {err}");
@@ -431,7 +472,7 @@ impl DaemonState {
                 };
                 let _ = self.persist_tasks().await;
                 self.emit_event(PoolEvent::TaskUpdated(failed));
-                Err(err)
+                Err(DispatchError::Failed(err))
             }
         }
     }

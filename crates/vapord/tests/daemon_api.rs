@@ -1350,3 +1350,82 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
     handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn dispatch_validates_prompt_and_cwd_and_serializes_concurrent_spawns() {
+    let dir = unique_temp_dir("dispatch-hardening");
+    let home = dir.join("home");
+    let vapor_repo = home.join("src").join("vapor");
+    std::fs::create_dir_all(vapor_repo.join(".git")).unwrap();
+
+    let mock_rex = Arc::new(MockRexClient::new());
+    let state = DaemonState::new(RoutingPolicy::default(), None, None)
+        .with_home_dir(home.clone())
+        .with_rex_client(mock_rex.clone());
+    let (addr, handle) = spawn_test_server(state).await;
+
+    // 1. Empty prompt body after @project prefix -> 400 Bad Request.
+    let empty_body_req = DispatchRequest {
+        prompt: "@vapor   ".to_string(),
+        project: None,
+        cwd: None,
+        provider: None,
+    };
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/v1/dispatch",
+        Some(&serde_json::to_string(&empty_body_req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // 2. Non-existent cwd -> 400 Bad Request.
+    let bad_cwd_req = DispatchRequest {
+        prompt: "fix lint".to_string(),
+        project: None,
+        cwd: Some(dir.join("does-not-exist").to_string_lossy().into_owned()),
+        provider: None,
+    };
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/v1/dispatch",
+        Some(&serde_json::to_string(&bad_cwd_req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // 3. Concurrent dispatches to the same project/bucket are serialized:
+    // 3 concurrent ci tasks must produce 1 session, 2 windows (2 + 1 panes), never 3 sessions.
+    let mut futs = Vec::new();
+    for idx in 0..3 {
+        let req = DispatchRequest {
+            prompt: format!("@vapor fix ci flake {idx}"),
+            project: None,
+            cwd: None,
+            provider: Some(ProviderKind::Claude),
+        };
+        let payload = serde_json::to_string(&req).unwrap();
+        futs.push(tokio::spawn(async move {
+            http_request(addr, "POST", "/v1/dispatch", Some(&payload)).await
+        }));
+    }
+    for fut in futs {
+        let (status, _) = fut.await.unwrap();
+        assert_eq!(status, 200);
+    }
+
+    let sessions = mock_rex.list_sessions().unwrap();
+    assert_eq!(
+        sessions.len(),
+        1,
+        "concurrent dispatches must create exactly 1 session, got: {sessions:?}"
+    );
+    assert_eq!(sessions[0].windows.len(), 2);
+    assert_eq!(sessions[0].windows[0].block_ids.len(), 2);
+    assert_eq!(sessions[0].windows[1].block_ids.len(), 1);
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

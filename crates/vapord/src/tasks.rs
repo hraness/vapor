@@ -213,7 +213,24 @@ pub fn save_tasks_atomic(path: &Path, tasks: &[TaskRecord]) -> io::Result<()> {
     let tmp_path = path.with_file_name(tmp_name);
 
     let write_res = (|| -> io::Result<()> {
+        #[cfg(unix)]
+        let mut file = {
+            use std::os::unix::fs::OpenOptionsExt;
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&tmp_path)?
+        };
+        #[cfg(not(unix))]
         let mut file = std::fs::File::create(&tmp_path)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+        }
+
         file.write_all(&payload)?;
         file.sync_all()?;
         Ok(())
@@ -343,5 +360,19 @@ mod tests {
         assert!(store.get("task-004").is_none());
         assert!(store.get("task-005").is_some());
         assert!(store.get("task-104").is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_tasks_atomic_sets_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("vapor-tasks-mode-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("tasks.json");
+        save_tasks_atomic(&path, &[sample_task("task-1", 100, TaskState::Launching)])
+            .expect("save_tasks_atomic");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "tasks.json should be mode 0600");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

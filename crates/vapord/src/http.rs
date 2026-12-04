@@ -21,7 +21,7 @@ use vapor_proto::{
     PoolEvent, PoolSnapshot, ProjectInfo, RemoveAccountConflict, RemoveAccountResponse, TaskRecord,
 };
 
-use crate::state::{DaemonState, RemoveAccountStateError};
+use crate::state::{DaemonState, DispatchError, RemoveAccountStateError};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_HOLD_REASON: &str = "held by operator";
@@ -333,14 +333,14 @@ async fn dispatch_task(
     State(state): State<DaemonState>,
     Json(req): Json<DispatchRequest>,
 ) -> Result<Json<DispatchResponse>, (StatusCode, String)> {
-    state.dispatch_task(req).await.map(Json).map_err(|err| {
-        let status = if err.contains("must not be empty") {
-            StatusCode::BAD_REQUEST
-        } else {
-            StatusCode::BAD_GATEWAY
-        };
-        (status, err)
-    })
+    state
+        .dispatch_task(req)
+        .await
+        .map(Json)
+        .map_err(|err| match err {
+            DispatchError::BadRequest(msg) => (StatusCode::BAD_REQUEST, msg),
+            DispatchError::Failed(msg) => (StatusCode::BAD_GATEWAY, msg),
+        })
 }
 
 async fn list_tasks(State(state): State<DaemonState>) -> Json<Vec<TaskRecord>> {

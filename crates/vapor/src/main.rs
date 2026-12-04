@@ -883,10 +883,10 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             let handle = tokio::runtime::Handle::current();
             let task_id = extract_task_flag(&mut extra_args)?;
 
+            let mut initial_prompt: Option<String> = None;
             if let Some(ref tid) = task_id {
                 let task = client.get_task(tid).await?;
-                // Prepend the task prompt as a single direct argv to the interactive provider (never `-p`).
-                extra_args.insert(0, task.prompt);
+                initial_prompt = Some(task.prompt);
             }
 
             let cwd = env::current_dir()
@@ -894,6 +894,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 .unwrap_or_else(|_| ".".to_string());
             let mut config = RunnerConfig::new(provider, cwd);
             config.extra_args = extra_args;
+            config.initial_prompt = initial_prompt;
 
             let event_client = client.clone();
             let event_handle = handle.clone();
@@ -921,7 +922,11 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                             account_id: account_id.clone(),
                             rex_block: env::var("REX_BLOCK").ok(),
                         };
-                        let _ = attach_handle.block_on(attach_client.attach_task(&tid, &req));
+                        if let Err(err) =
+                            attach_handle.block_on(attach_client.attach_task(&tid, &req))
+                        {
+                            eprintln!("vapor: warning: failed to attach task `{tid}`: {err}");
+                        }
                     });
                 }
                 runner.run_interactive()
