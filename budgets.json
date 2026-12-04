@@ -9,13 +9,13 @@
       "note": "Warm cargo test --workspace wall-clock duration."
     },
     "route_dispatch_us_p99": {
-      "max": 50,
+      "max": 25,
       "unit": "us",
       "goal": 10,
       "note": "p99 latency of route_dispatch across 100 active Rex sessions (release)."
     },
     "vt_parse_mb_per_sec": {
-      "min": 50,
+      "min": 80,
       "unit": "MB/s",
       "goal": 200,
       "note": "Minimum vapor-vt ANSI byte-stream parsing throughput (release)."
