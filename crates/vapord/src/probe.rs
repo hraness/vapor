@@ -3,9 +3,9 @@
 //! - For [`ProviderKind::Antigravity`]: runs `agy usage --json` with a 5-second timeout
 //!   and `AGY_CLI_DISABLE_AUTO_UPDATE=true`, parsing output via
 //!   [`vapor_providers::antigravity::parse_agy_usage_json`].
-//! - For [`ProviderKind::Claude`] and [`ProviderKind::Codex`]: reads cached usage from
-//!   `<home_dir>/.local/state/diocles/capacity.json` if present, extracting 5h/7d
-//!   percentages and reset timestamps without failing when absent or differently shaped.
+//! - For [`ProviderKind::Claude`] and [`ProviderKind::Codex`]: reads optional external
+//!   usage snapshots from `<home_dir>/.config/vapor/usage.json` if present, extracting
+//!   5h/7d percentages and reset timestamps without failing when absent.
 
 use std::fs;
 use std::path::Path;
@@ -49,7 +49,7 @@ async fn probe_local_usage_with_agy_bin(
         None
     };
 
-    let capacity_root = load_diocles_capacity_json(home_dir);
+    let capacity_root = load_vapor_usage_json(home_dir);
 
     for account in accounts {
         match account.provider {
@@ -108,12 +108,8 @@ async fn probe_antigravity_usage(agy_bin: &str, now_secs: u64) -> Option<UsageSn
     parse_agy_usage_json(stdout.trim(), now_secs).ok()
 }
 
-fn load_diocles_capacity_json(home_dir: &Path) -> Option<Value> {
-    let path = home_dir
-        .join(".local")
-        .join("state")
-        .join("diocles")
-        .join("capacity.json");
+fn load_vapor_usage_json(home_dir: &Path) -> Option<Value> {
+    let path = home_dir.join(".config").join("vapor").join("usage.json");
     let raw = fs::read_to_string(path).ok()?;
     serde_json::from_str(&raw).ok()
 }
@@ -332,7 +328,7 @@ fn parse_capacity_entry_usage(entry: &Value, observed_at_secs: u64) -> Option<Us
         });
     }
 
-    // Fallback: single-window shape (e.g., Diocles codex account with usedPercent + resetAt + windowSeconds).
+    // Fallback: single-window shape (e.g., account with usedPercent + resetAt + windowSeconds).
     if five_hour.is_none()
         && weekly.is_none()
         && let Some(used) = ["usedPercent", "used_percent", "utilization", "percent"]
@@ -582,12 +578,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn probes_claude_and_codex_from_diocles_capacity_json() {
+    async fn probes_claude_and_codex_from_vapor_usage_json() {
         let home = unique_temp_dir("capacity");
-        let diocles_state = home.join(".local/state/diocles");
-        fs::create_dir_all(&diocles_state).unwrap();
+        let vapor_cfg = home.join(".config/vapor");
+        fs::create_dir_all(&vapor_cfg).unwrap();
         fs::write(
-            diocles_state.join("capacity.json"),
+            vapor_cfg.join("usage.json"),
             r#"{
                 "checkedAt": 1700000000000,
                 "providers": {
@@ -679,9 +675,9 @@ mod tests {
             probe_local_usage_with_agy_bin(&accounts, &home, 100, "nonexistent-agy").await;
         assert!(updated.is_empty());
 
-        let diocles_state = home.join(".local/state/diocles");
-        fs::create_dir_all(&diocles_state).unwrap();
-        fs::write(diocles_state.join("capacity.json"), "not json").unwrap();
+        let vapor_cfg = home.join(".config/vapor");
+        fs::create_dir_all(&vapor_cfg).unwrap();
+        fs::write(vapor_cfg.join("usage.json"), "not json").unwrap();
         let updated =
             probe_local_usage_with_agy_bin(&accounts, &home, 100, "nonexistent-agy").await;
         assert!(updated.is_empty());
@@ -735,10 +731,10 @@ exit 1
         use vapor_proto::PoolEvent;
 
         let home = unique_temp_dir("state-probe");
-        let diocles_state = home.join(".local/state/diocles");
-        fs::create_dir_all(&diocles_state).unwrap();
+        let vapor_cfg = home.join(".config/vapor");
+        fs::create_dir_all(&vapor_cfg).unwrap();
         fs::write(
-            diocles_state.join("capacity.json"),
+            vapor_cfg.join("usage.json"),
             r#"{
                 "providers": {
                     "codex": {

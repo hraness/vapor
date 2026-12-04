@@ -33,7 +33,7 @@ cargo install --git https://github.com/hraness/vapor.git vapor vapord
 
 ## Quick Start
 
-1. **Import existing accounts** from local Claude Code, Codex, and OH profiles:
+1. **Import your existing local sign-ins** (`~/.claude`, `~/.codex`, `~/.gemini/antigravity-cli`, plus any `$CLAUDE_CONFIG_DIR` / `$CODEX_HOME` or `~/.config/vapor/profiles/*`):
 
    ```bash
    vapor pool import

@@ -9,7 +9,7 @@ pub mod stage;
 pub use antigravity::AntigravityAdapter;
 pub use claude::ClaudeAdapter;
 pub use codex::CodexAdapter;
-pub use import::discover_legacy_accounts;
+pub use import::discover_local_accounts;
 
 use vapor_core::ProviderAdapter;
 use vapor_proto::ProviderKind;

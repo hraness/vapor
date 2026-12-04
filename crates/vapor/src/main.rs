@@ -5,7 +5,7 @@ use vapor::client::{DAEMON_URL_ENV, DEFAULT_DAEMON_URL, VaporClient};
 use vapor::rex::{RexEnv, open_url_via_rex, rex_status_summary};
 use vapor::swap::{PtySessionRunner, RunnerConfig};
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, HostId, ProviderKind};
-use vapor_providers::discover_legacy_accounts;
+use vapor_providers::discover_local_accounts;
 use vapor_tui::{TuiAction, TuiConfig, run_tui};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -370,10 +370,10 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             let home = env::var_os("HOME")
                 .map(PathBuf::from)
                 .ok_or_else(|| "HOME environment variable is not set".to_string())?;
-            let discovered = discover_legacy_accounts(&home);
+            let discovered = discover_local_accounts(&home);
             if discovered.is_empty() {
                 println!(
-                    "No legacy Claude/Codex/OH accounts discovered under {}.",
+                    "No existing Claude (~/.claude), Codex (~/.codex), or Antigravity (~/.gemini/antigravity-cli) sign-ins found under {}.",
                     home.display()
                 );
                 return Ok(0);
