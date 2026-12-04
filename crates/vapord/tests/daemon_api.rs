@@ -9,14 +9,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use vapor_core::RoutingPolicy;
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, HandoffReceipt, HostId, Lease,
-    LeaseToken, ModelTier, PoolEvent, PoolSnapshot, ProviderKind, SessionId, SwapEpoch,
-    UsageSnapshot,
+    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, ClaimResetResponse,
+    ClaimResetStatus, EmitEventRequest, HandoffReceipt, HostId, Lease, LeaseToken, ModelTier,
+    PluginInfo, PoolEvent, PoolSnapshot, ProviderKind, SessionId, SwapEpoch, UsageSnapshot,
 };
 use vapord::http::{
     HealthResponse, ReleaseLeaseRequest, ReleaseLeaseResponse, RenewLeaseRequest,
     RenewLeaseResponse, serve_tcp,
 };
+use vapord::plugins::PluginRegistry;
 use vapord::state::DaemonState;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -542,6 +543,222 @@ async fn unix_socket_serves_health_endpoint() {
     let (_, body) = resp.split_once("\r\n\r\n").unwrap();
     let health: HealthResponse = serde_json::from_str(body).expect("parse uds health");
     assert_eq!(health.status, "ok");
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugins_list_and_test_endpoints() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_temp_dir("plugins-api");
+    let plugin_dir = dir.join("echo-plugin");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+
+    let script = plugin_dir.join("run.sh");
+    std::fs::write(
+        &script,
+        "#!/bin/sh\ncat >/dev/null\nprintf 'hello-from-plugin\\n'\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let manifest = format!(
+        "name = \"echo-plugin\"\nmode = \"hook\"\nevents = [\"session_ended\"]\ncommand = [\"{}\"]\n",
+        script.display()
+    );
+    std::fs::write(plugin_dir.join("plugin.toml"), manifest).unwrap();
+
+    let registry = PluginRegistry::load_from_dir(&dir);
+    let state = DaemonState::new(RoutingPolicy::default(), None, None).with_plugins(registry);
+    let (addr, handle) = spawn_test_server(state).await;
+
+    // 1. GET /v1/plugins lists our discovered plugin.
+    let (status, body) = http_request(addr, "GET", "/v1/plugins", None).await;
+    assert_eq!(status, 200);
+    let plugins: Vec<PluginInfo> = serde_json::from_str(&body).expect("parse plugins list");
+    assert_eq!(plugins.len(), 1);
+    assert_eq!(plugins[0].name, "echo-plugin");
+    assert_eq!(plugins[0].events, vec!["session_ended".to_string()]);
+    assert!(plugins[0].enabled);
+
+    // 2. POST /v1/plugins/echo-plugin/test executes the hook and returns its output.
+    let (status, body) = http_request(addr, "POST", "/v1/plugins/echo-plugin/test", None).await;
+    assert_eq!(status, 200);
+    let resp: serde_json::Value = serde_json::from_str(&body).expect("parse plugin test resp");
+    let output = resp["output"].as_str().expect("output string");
+    assert!(
+        output.contains("hello-from-plugin"),
+        "unexpected test output: {output}"
+    );
+
+    // 3. Unknown plugin returns 404.
+    let (status, _) = http_request(addr, "POST", "/v1/plugins/missing-plugin/test", None).await;
+    assert_eq!(status, 404);
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn emit_event_broadcasts_over_ws_and_triggers_observer_plugin() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_temp_dir("emit-event");
+    let plugin_dir = dir.join("session-observer");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+
+    let observed_file = dir.join("observed.json");
+    let script = plugin_dir.join("observe.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\ncat > \"{}\"\n", observed_file.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let manifest = format!(
+        "name = \"session-observer\"\nmode = \"hook\"\nevents = [\"session_ended\"]\ncommand = [\"{}\"]\n",
+        script.display()
+    );
+    std::fs::write(plugin_dir.join("plugin.toml"), manifest).unwrap();
+
+    let registry = PluginRegistry::load_from_dir(&dir);
+    let state = DaemonState::new(RoutingPolicy::default(), None, None).with_plugins(registry);
+    let (addr, handle) = spawn_test_server(state).await;
+
+    // Connect WebSocket listener to /v1/events.
+    let mut ws = TcpStream::connect(addr).await.expect("connect ws");
+    let upgrade_req = format!(
+        "GET /v1/events HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    ws.write_all(upgrade_req.as_bytes())
+        .await
+        .expect("write ws upgrade");
+
+    let mut header_buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !header_buf.ends_with(b"\r\n\r\n") {
+        ws.read_exact(&mut byte).await.expect("read ws header byte");
+        header_buf.push(byte[0]);
+    }
+    let header_str = String::from_utf8(header_buf).expect("utf8 ws upgrade");
+    assert!(header_str.starts_with("HTTP/1.1 101"));
+
+    // Drain initial Snapshot frame.
+    let first = tokio::time::timeout(Duration::from_secs(2), read_ws_text_frame(&mut ws))
+        .await
+        .expect("initial snapshot frame");
+    let ev1: PoolEvent = serde_json::from_str(&first).expect("parse snapshot");
+    assert!(matches!(ev1, PoolEvent::Snapshot(_)));
+
+    // Emit SessionEnded via POST /v1/events/emit.
+    let emit_req = EmitEventRequest {
+        event: PoolEvent::SessionEnded {
+            session_id: SessionId("sess-42".into()),
+            account_id: AccountId("claude:work".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/tmp/demo".to_string(),
+            exit_code: 0,
+            transcript_path: Some("/tmp/demo/transcript.jsonl".to_string()),
+            duration_secs: 120,
+        },
+    };
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/v1/events/emit",
+        Some(&serde_json::to_string(&emit_req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 204);
+
+    // 1. WebSocket receives the emitted SessionEnded event.
+    let second = tokio::time::timeout(Duration::from_secs(2), read_ws_text_frame(&mut ws))
+        .await
+        .expect("session_ended frame");
+    let ev2: PoolEvent = serde_json::from_str(&second).expect("parse session_ended");
+    assert_eq!(ev2, emit_req.event);
+
+    // 2. Observer plugin receives the same event JSON on stdin.
+    let mut plugin_payload = None;
+    for _ in 0..40 {
+        if let Ok(content) = std::fs::read_to_string(&observed_file)
+            && !content.is_empty()
+        {
+            plugin_payload = Some(content);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let raw = plugin_payload.expect("observer plugin wrote stdin payload");
+    let observed: PoolEvent = serde_json::from_str(&raw).expect("parse plugin stdin payload");
+    assert_eq!(observed, emit_req.event);
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn claim_reset_dispatches_to_claude_capability_plugin() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_temp_dir("claim-reset-plugin");
+    let plugin_dir = dir.join("claude-reset");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+
+    let script = plugin_dir.join("claim.sh");
+    std::fs::write(
+        &script,
+        r#"#!/bin/sh
+cat >/dev/null
+printf '{"status":"submitted","reason":"clicked claim","claim_url":"https://claude.ai/settings/usage"}\n'
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let manifest = format!(
+        "name = \"claude-reset\"\nmode = \"hook\"\ncapabilities = [\"claim_reset:claude\"]\ncommand = [\"{}\"]\n",
+        script.display()
+    );
+    std::fs::write(plugin_dir.join("plugin.toml"), manifest).unwrap();
+
+    let registry = PluginRegistry::load_from_dir(&dir);
+    let state = DaemonState::new(RoutingPolicy::default(), None, None).with_plugins(registry);
+    let (addr, handle) = spawn_test_server(state).await;
+
+    let acc = make_account("claude-work", ProviderKind::Claude);
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/v1/accounts",
+        Some(&serde_json::to_string(&acc).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let (status, body) =
+        http_request(addr, "POST", "/v1/accounts/claude-work/claim-reset", None).await;
+    assert_eq!(status, 200);
+    let resp: ClaimResetResponse = serde_json::from_str(&body).expect("parse claim reset resp");
+    assert_eq!(resp.account_id, AccountId("claude-work".into()));
+    assert_eq!(resp.provider, ProviderKind::Claude);
+    assert_eq!(resp.status, ClaimResetStatus::Submitted);
+    assert_eq!(resp.source, "plugin:claude-reset");
+    assert_eq!(
+        resp.claim_url.as_deref(),
+        Some("https://claude.ai/settings/usage")
+    );
 
     handle.abort();
     let _ = std::fs::remove_dir_all(&dir);

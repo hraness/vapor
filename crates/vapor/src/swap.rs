@@ -12,10 +12,10 @@ use vapor_core::contracts::{
 };
 use vapor_core::rotation::InPlaceRotation;
 use vapor_proto::{
-    AccountId, AccountRecord, AcquireLeaseRequest, HandoffReceipt, HostId, ModelTier, ProviderKind,
-    QueuedPrompt, SessionId, SwapEpoch,
+    AccountId, AccountRecord, AcquireLeaseRequest, ClaimResetResponse, ClaimResetStatus,
+    HandoffReceipt, HostId, ModelTier, PoolEvent, ProviderKind, QueuedPrompt, SessionId, SwapEpoch,
 };
-use vapor_providers::{adapter_for, stage};
+use vapor_providers::{adapter_for, claude, codex, stage};
 use vapor_vt::{
     AntigravityState, ClaudeCodeState, CodexState, ProgramStatus, ScreenClassification, VtScreen,
     classify, encode_osc_7501,
@@ -30,6 +30,13 @@ pub type SpawnCustomizer = Arc<dyn Fn(&AccountRecord, SpawnSpec) -> SpawnSpec + 
 
 /// Optional callback invoked whenever an in-place swap commits a `HandoffReceipt`.
 pub type HandoffCallback = Arc<dyn Fn(&HandoffReceipt) + Send + Sync>;
+
+/// Optional callback invoked whenever the session emits a lifecycle `PoolEvent`.
+pub type EventCallback = Arc<dyn Fn(PoolEvent) + Send + Sync>;
+
+/// Optional callback invoked to attempt inline earned-reset redemption on a limited account.
+pub type ClaimResetCallback =
+    Arc<dyn Fn(&AccountRecord) -> Option<ClaimResetResponse> + Send + Sync>;
 
 /// Configuration for a `PtySessionRunner` invocation.
 #[derive(Debug, Clone)]
@@ -210,6 +217,8 @@ pub struct PtySessionRunner<T: PoolTransport> {
     transport: T,
     spawn_customizer: Option<SpawnCustomizer>,
     on_handoff: Option<HandoffCallback>,
+    on_event: Option<EventCallback>,
+    on_claim_reset: Option<ClaimResetCallback>,
 }
 
 impl<T: PoolTransport> PtySessionRunner<T> {
@@ -219,6 +228,8 @@ impl<T: PoolTransport> PtySessionRunner<T> {
             transport,
             spawn_customizer: None,
             on_handoff: None,
+            on_event: None,
+            on_claim_reset: None,
         }
     }
 
@@ -238,6 +249,30 @@ impl<T: PoolTransport> PtySessionRunner<T> {
     {
         self.on_handoff = Some(Arc::new(f));
         self
+    }
+
+    /// Attaches a callback invoked for session lifecycle `PoolEvent`s.
+    pub fn with_event_callback<F>(mut self, f: F) -> Self
+    where
+        F: Fn(PoolEvent) + Send + Sync + 'static,
+    {
+        self.on_event = Some(Arc::new(f));
+        self
+    }
+
+    /// Attaches a callback used to attempt inline earned-reset redemption (e.g., Codex).
+    pub fn with_claim_reset_callback<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&AccountRecord) -> Option<ClaimResetResponse> + Send + Sync + 'static,
+    {
+        self.on_claim_reset = Some(Arc::new(f));
+        self
+    }
+
+    fn emit_event(&self, event: PoolEvent) {
+        if let Some(cb) = &self.on_event {
+            cb(event);
+        }
     }
 
     /// Runs interactively attached to the current process's stdin and stdout.
@@ -303,6 +338,16 @@ impl<T: PoolTransport> PtySessionRunner<T> {
             &self.config.session_id,
         )?;
 
+        let started_at_secs = now_secs();
+        let started_instant = Instant::now();
+        self.emit_event(PoolEvent::SessionStarted {
+            session_id: self.config.session_id.clone(),
+            account_id: active.account.id.clone(),
+            provider: active.provider,
+            cwd: self.config.cwd.clone(),
+            started_at_secs,
+        });
+
         let mut rotation = InPlaceRotation::new(Some(initial_lease));
         for prompt in &self.config.initial_queued_prompts {
             let _ = rotation.step(RotationInput::UserQueuedPrompt {
@@ -314,6 +359,8 @@ impl<T: PoolTransport> PtySessionRunner<T> {
         let mut handoff_receipts: Vec<HandoffReceipt> = Vec::new();
         let mut last_osc_status: Option<ProgramStatus> = None;
         let mut suppressed_limit_epoch: Option<u64> = None;
+        let mut reset_tried_epoch: Option<u64> = None;
+        let mut reset_redeemed_active = false;
 
         emit_osc(
             &mut host_out,
@@ -340,11 +387,16 @@ impl<T: PoolTransport> PtySessionRunner<T> {
                     active.screen.feed(&chunk);
 
                     let cls = classify(to_vt_provider(active.provider), &active.screen);
+                    let limit_reason = is_limit_state(cls);
+                    if limit_reason.is_none() {
+                        reset_redeemed_active = false;
+                    }
                     if let Some(status) = osc_status_for_screen(cls)
                         && last_osc_status != Some(status)
+                        && !(reset_redeemed_active && status == ProgramStatus::Blocked)
                     {
                         let msg = if status == ProgramStatus::Blocked {
-                            is_limit_state(cls).unwrap_or("Blocked")
+                            limit_reason.unwrap_or("Blocked")
                         } else {
                             ""
                         };
@@ -352,9 +404,55 @@ impl<T: PoolTransport> PtySessionRunner<T> {
                     }
 
                     if rotation.phase() == RotationPhase::Running
-                        && let Some(reason) = is_limit_state(cls)
+                        && !reset_redeemed_active
+                        && let Some(reason) = limit_reason
                         && suppressed_limit_epoch != Some(active.screen.screen_epoch())
                     {
+                        let screen_epoch = active.screen.screen_epoch();
+                        self.emit_event(PoolEvent::LimitHit {
+                            session_id: self.config.session_id.clone(),
+                            account_id: active.account.id.clone(),
+                            provider: active.provider,
+                            reason: reason.to_string(),
+                        });
+
+                        // Inline Codex earned-reset redemption: try claiming before rotating.
+                        let earned_reset_hint = active
+                            .account
+                            .usage
+                            .as_ref()
+                            .is_some_and(|u| u.earned_reset_available);
+                        if active.provider == ProviderKind::Codex
+                            && (earned_reset_hint || self.on_claim_reset.is_some())
+                            && reset_tried_epoch != Some(screen_epoch)
+                            && let Some(cb) = &self.on_claim_reset
+                        {
+                            reset_tried_epoch = Some(screen_epoch);
+                            if let Some(resp) = cb(&active.account)
+                                && resp.status == ClaimResetStatus::Restored
+                            {
+                                let banner = format!(
+                                    "\r\n── Earned reset redeemed on {} ──\r\n",
+                                    active.account.label
+                                );
+                                host_out
+                                    .write_all(banner.as_bytes())
+                                    .and_then(|()| host_out.flush())
+                                    .map_err(|e| {
+                                        format!("failed to write earned-reset banner: {e}")
+                                    })?;
+                                emit_osc_force(
+                                    &mut host_out,
+                                    ProgramStatus::Working,
+                                    &format!("Earned reset redeemed on {}", active.account.label),
+                                    &mut last_osc_status,
+                                )?;
+                                suppressed_limit_epoch = Some(screen_epoch);
+                                reset_redeemed_active = true;
+                                continue;
+                            }
+                        }
+
                         // Ensure OSC 7501 blocked is emitted before transitioning to rotation.
                         emit_osc_force(
                             &mut host_out,
@@ -381,6 +479,8 @@ impl<T: PoolTransport> PtySessionRunner<T> {
 
                         if swapped {
                             suppressed_limit_epoch = None;
+                            reset_tried_epoch = None;
+                            reset_redeemed_active = false;
                         } else {
                             suppressed_limit_epoch = Some(active.screen.screen_epoch());
                         }
@@ -436,6 +536,19 @@ impl<T: PoolTransport> PtySessionRunner<T> {
             &format!("Exited with status {exit_code}"),
             &mut last_osc_status,
         );
+
+        let duration_secs = started_instant.elapsed().as_secs();
+        let transcript_path =
+            discover_latest_transcript(&active.account, active.provider, &self.config.cwd);
+        self.emit_event(PoolEvent::SessionEnded {
+            session_id: self.config.session_id.clone(),
+            account_id: active.account.id.clone(),
+            provider: active.provider,
+            cwd: self.config.cwd.clone(),
+            exit_code,
+            transcript_path,
+            duration_secs,
+        });
 
         Ok(SessionOutcome {
             exit_code,
@@ -874,9 +987,223 @@ fn default_handoff_dir() -> PathBuf {
         .join("handoffs")
 }
 
+fn discover_latest_transcript(
+    account: &AccountRecord,
+    provider: ProviderKind,
+    cwd: &str,
+) -> Option<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    match provider {
+        ProviderKind::Claude => {
+            let config_dir = account
+                .config_dir
+                .as_deref()
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from))
+                .or_else(|| home.map(|h| h.join(".claude")))?;
+            claude::find_latest_transcript(&config_dir, cwd)
+                .map(|p| p.to_string_lossy().into_owned())
+        }
+        ProviderKind::Codex => {
+            let codex_home = account
+                .config_dir
+                .as_deref()
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+                .or_else(|| home.map(|h| h.join(".codex")))?;
+            codex::find_latest_rollout(&codex_home).map(|p| p.to_string_lossy().into_owned())
+        }
+        ProviderKind::Antigravity => None,
+    }
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use crate::client::LocalPoolStore;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use vapor_proto::{AccountReadiness, UsageSnapshot};
+
+    static SWAP_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let seq = SWAP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "vapor-swap-test-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn write_script(path: &Path, body: &str) {
+        fs::write(path, body).expect("write script");
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    }
+
+    #[derive(Clone, Default)]
+    struct BufWriter(Arc<Mutex<Vec<u8>>>);
+
+    impl BufWriter {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+        }
+    }
+
+    impl Write for BufWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn codex_account(
+        id: &str,
+        label: &str,
+        config_dir: &Path,
+        earned_reset: bool,
+    ) -> AccountRecord {
+        AccountRecord {
+            id: AccountId(id.to_string()),
+            label: label.to_string(),
+            provider: ProviderKind::Codex,
+            pinned_host: None,
+            config_dir: Some(config_dir.to_string_lossy().into_owned()),
+            readiness: AccountReadiness::Ready,
+            usage: Some(UsageSnapshot {
+                observed_at_secs: 100,
+                five_hour: None,
+                weekly: None,
+                groups: vec![],
+                earned_reset_available: earned_reset,
+            }),
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        }
+    }
+
+    #[test]
+    fn codex_inline_earned_reset_skips_rotation_and_emits_lifecycle_events() {
+        let dir = unique_temp_dir("codex-reset");
+        let cfg_a = dir.join("codex-a");
+        let cfg_b = dir.join("codex-b");
+        let rollout_dir = cfg_a.join("sessions").join("2026");
+        fs::create_dir_all(&rollout_dir).unwrap();
+        fs::create_dir_all(&cfg_b).unwrap();
+        let rollout_file = rollout_dir.join("rollout-1.jsonl");
+        fs::write(&rollout_file, "{}\n").unwrap();
+
+        let script = dir.join("mock_codex.sh");
+        write_script(
+            &script,
+            "#!/bin/sh\n\
+             printf \"You've hit your usage limit for Codex\\r\\n\"\n\
+             sleep 0.1\n\
+             printf \"Continuing after reset\\r\\n\"\n\
+             exit 0\n",
+        );
+
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(codex_account("codex:a", "Codex A", &cfg_a, true))
+            .unwrap();
+        store
+            .upsert_account(codex_account("codex:b", "Codex B", &cfg_b, false))
+            .unwrap();
+
+        let mut config = RunnerConfig::new(ProviderKind::Codex, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("codex-reset-sess".to_string());
+        config.handoff_dir = dir.join("handoffs");
+
+        let events: Arc<Mutex<Vec<PoolEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_cb = Arc::clone(&events);
+        let claim_calls = Arc::new(AtomicUsize::new(0));
+        let claim_calls_cb = Arc::clone(&claim_calls);
+        let script_str = script.to_string_lossy().into_owned();
+
+        let out = BufWriter::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_acc, mut spec| {
+                spec.program = script_str.clone();
+                spec.argv.clear();
+                spec
+            })
+            .with_event_callback(move |ev| {
+                events_cb.lock().unwrap().push(ev);
+            })
+            .with_claim_reset_callback(move |acc| {
+                claim_calls_cb.fetch_add(1, Ordering::SeqCst);
+                Some(ClaimResetResponse {
+                    account_id: acc.id.clone(),
+                    provider: acc.provider,
+                    status: ClaimResetStatus::Restored,
+                    reason: Some("redeemed".into()),
+                    claim_url: None,
+                    source: "native:codex".into(),
+                })
+            })
+            .run_with_writer(out.clone(), None)
+            .expect("runner should succeed");
+
+        let captured = out.text();
+        assert_eq!(outcome.exit_code, 0, "output:\n{captured}");
+        assert_eq!(
+            outcome.swap_epoch,
+            SwapEpoch(0),
+            "rotation should be skipped"
+        );
+        assert_eq!(outcome.active_account_id, AccountId("codex:a".into()));
+        assert_eq!(claim_calls.load(Ordering::SeqCst), 1);
+        assert!(
+            captured.contains("── Earned reset redeemed on Codex A ──"),
+            "expected earned reset banner in:\n{captured}"
+        );
+        assert!(
+            captured.contains("\x1b]7501;working;Earned reset redeemed on Codex A"),
+            "expected OSC 7501 working after reset in:\n{captured}"
+        );
+
+        let recorded = events.lock().unwrap();
+        assert!(
+            recorded
+                .iter()
+                .any(|e| matches!(e, PoolEvent::SessionStarted { .. })),
+            "expected SessionStarted event: {recorded:?}"
+        );
+        assert!(
+            recorded
+                .iter()
+                .any(|e| matches!(e, PoolEvent::LimitHit { .. })),
+            "expected LimitHit event: {recorded:?}"
+        );
+        let ended = recorded.iter().find_map(|e| match e {
+            PoolEvent::SessionEnded {
+                exit_code,
+                transcript_path,
+                ..
+            } => Some((*exit_code, transcript_path.clone())),
+            _ => None,
+        });
+        assert_eq!(
+            ended,
+            Some((0, Some(rollout_file.to_string_lossy().into_owned())))
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
