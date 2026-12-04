@@ -26,6 +26,7 @@ pub struct LaunchAgentConfig {
     pub listen: String,
     pub state_path: PathBuf,
     pub log_path: PathBuf,
+    pub path_env: String,
 }
 
 /// Options for `vapor daemon install`.
@@ -69,6 +70,16 @@ pub fn default_state_path(home: &Path) -> PathBuf {
 /// Returns `~/Library/Logs/vapord.log`.
 pub fn default_log_path(home: &Path) -> PathBuf {
     home.join("Library").join("Logs").join("vapord.log")
+}
+
+/// Returns the default `PATH` for the `LaunchAgent` so `vapord` launched under
+/// `launchd` can locate `claude`, `codex`, `agy`, and `vapor`.
+pub fn default_launch_agent_path(home: &Path) -> String {
+    let local_bin = home.join(".local").join("bin");
+    format!(
+        "{}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
+        local_bin.to_string_lossy()
+    )
 }
 
 /// Expands a leading `~` or `~/` against `home`.
@@ -165,6 +176,7 @@ pub fn render_launch_agent_plist(cfg: &LaunchAgentConfig) -> String {
     let listen = xml_escape(&cfg.listen);
     let state = xml_escape(&cfg.state_path.to_string_lossy());
     let log = xml_escape(&cfg.log_path.to_string_lossy());
+    let path_env = xml_escape(&cfg.path_env);
 
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -181,6 +193,11 @@ pub fn render_launch_agent_plist(cfg: &LaunchAgentConfig) -> String {
     <string>--state</string>
     <string>{state}</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>{path_env}</string>
+  </dict>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
@@ -304,6 +321,7 @@ pub fn install_daemon(opts: &InstallOptions) -> Result<(), String> {
         listen: opts.listen.clone(),
         state_path: state_path.clone(),
         log_path: log_path.clone(),
+        path_env: default_launch_agent_path(&home),
     };
     let plist_xml = render_launch_agent_plist(&cfg);
 
@@ -558,6 +576,7 @@ mod tests {
             listen: "127.0.0.1:7845".to_string(),
             state_path: default_state_path(home),
             log_path: default_log_path(home),
+            path_env: default_launch_agent_path(home),
         };
         let xml = render_launch_agent_plist(&cfg);
 
@@ -580,17 +599,38 @@ mod tests {
     }
 
     #[test]
+    fn plist_includes_environment_variables_path() {
+        let home = Path::new("/Users/alice");
+        let cfg = LaunchAgentConfig {
+            label: LAUNCH_AGENT_LABEL.to_string(),
+            vapord_bin: PathBuf::from("/opt/homebrew/bin/vapord"),
+            listen: "127.0.0.1:7845".to_string(),
+            state_path: default_state_path(home),
+            log_path: default_log_path(home),
+            path_env: default_launch_agent_path(home),
+        };
+        let xml = render_launch_agent_plist(&cfg);
+
+        assert!(xml.contains(
+            "<key>EnvironmentVariables</key>\n  <dict>\n    <key>PATH</key>\n    <string>/Users/alice/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>\n  </dict>"
+        ));
+    }
+
+    #[test]
     fn plist_escapes_xml_special_characters() {
+        let home = Path::new("/Users/a&b");
         let cfg = LaunchAgentConfig {
             label: LAUNCH_AGENT_LABEL.to_string(),
             vapord_bin: PathBuf::from("/Users/a&b/bin/vapord"),
             listen: "127.0.0.1:7845".to_string(),
             state_path: PathBuf::from("/Users/a&b/<pool>.json"),
             log_path: PathBuf::from("/Users/a&b/vapord.log"),
+            path_env: default_launch_agent_path(home),
         };
         let xml = render_launch_agent_plist(&cfg);
         assert!(xml.contains("/Users/a&amp;b/bin/vapord"));
         assert!(xml.contains("/Users/a&amp;b/&lt;pool&gt;.json"));
+        assert!(xml.contains("/Users/a&amp;b/.local/bin:/opt/homebrew/bin"));
     }
 
     #[test]
