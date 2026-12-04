@@ -1,4 +1,14 @@
-# Vapor
+<p align="center">
+  <a href="https://vapor.town">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="https://vapor.town/brand/vapor-mark-dark.svg" />
+      <source media="(prefers-color-scheme: light)" srcset="https://vapor.town/brand/vapor-mark-light.svg" />
+      <img alt="Vapor" src="https://vapor.town/brand/vapor-mark-dark.svg" width="72" height="72" />
+    </picture>
+  </a>
+</p>
+
+<h1 align="center">Vapor</h1>
 
 Subscription router and in-place PTY wrapper for **Claude Code**, **Codex**, and **Antigravity**. When an account hits a usage limit, Vapor verifies quota exhaustion, stages the handoff transcript, and swaps the child PTY in place so your terminal pane and scrollback never jump.
 
