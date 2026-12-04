@@ -251,6 +251,10 @@ pub enum PoolEvent {
         provider: ProviderKind,
         claim_url: Option<String>,
     },
+    TaskUpdated(TaskRecord),
+    TaskRemoved {
+        task_id: String,
+    },
 }
 
 impl PoolEvent {
@@ -267,8 +271,95 @@ impl PoolEvent {
             Self::LimitHit { .. } => "limit_hit",
             Self::HandoffCommitted(_) => "handoff_committed",
             Self::ResetEligible { .. } => "reset_eligible",
+            Self::TaskUpdated(_) => "task_updated",
+            Self::TaskRemoved { .. } => "task_removed",
         }
     }
+}
+
+/// Lifecycle state of a dispatched Rex task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    Launching,
+    Working,
+    Waiting,
+    Idle,
+    Exited,
+    Failed,
+}
+
+/// Dispatched task tracked by `vapord` and linked to a Rex session/window/block.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskRecord {
+    pub id: String,
+    pub prompt: String,
+    pub title: String,
+    pub provider: ProviderKind,
+    pub cwd: String,
+    pub project: String,
+    pub rex_session: String,
+    pub rex_window: Option<String>,
+    pub rex_block: Option<String>,
+    pub account_id: Option<AccountId>,
+    pub session_id: Option<SessionId>,
+    pub pid: Option<u32>,
+    pub state: TaskState,
+    pub headline: String,
+    pub created_at_secs: u64,
+    pub updated_at_secs: u64,
+}
+
+/// Request payload for `POST /v1/dispatch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchRequest {
+    pub prompt: String,
+    #[serde(default)]
+    pub project: Option<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub provider: Option<ProviderKind>,
+}
+
+/// Response payload for `POST /v1/dispatch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchResponse {
+    pub task: TaskRecord,
+}
+
+/// Request payload for `POST /v1/tasks/{id}/attach`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachTaskRequest {
+    pub pid: u32,
+    pub session_id: SessionId,
+    pub account_id: AccountId,
+    #[serde(default)]
+    pub rex_block: Option<String>,
+}
+
+/// Response payload for `POST /v1/tasks/{id}/focus`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusTaskResponse {
+    pub focused_block: bool,
+    pub needs_app_activate: bool,
+    pub rex_session: String,
+    pub rex_window: Option<String>,
+    pub rex_block: Option<String>,
+}
+
+/// Response payload for `DELETE /v1/tasks/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DismissTaskResponse {
+    pub dismissed: bool,
+}
+
+/// Known project directory discovered under `~/src` or active Rex sessions (`GET /v1/projects`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectInfo {
+    pub name: String,
+    pub path: String,
+    pub active_rex_session: bool,
 }
 
 /// Outcome of a native or plugin-backed earned-reset claim attempt.
@@ -400,6 +491,10 @@ mod tests {
         pool_snapshot: PoolSnapshot,
         claim_reset_response: ClaimResetResponse,
         import_accounts_response: ImportAccountsResponse,
+        task_record: TaskRecord,
+        dispatch_response: DispatchResponse,
+        focus_task_response: FocusTaskResponse,
+        project_info: ProjectInfo,
         pool_events: BTreeMap<String, PoolEvent>,
     }
 
@@ -543,6 +638,43 @@ mod tests {
             skipped: vec![AccountId("claude:personal".to_string())],
         };
 
+        let task_record = TaskRecord {
+            id: "task-01".to_string(),
+            prompt: "@vapor fix ci lint failure in http router".to_string(),
+            title: "fix-ci-lint".to_string(),
+            provider: ProviderKind::Claude,
+            cwd: "/Users/dev/src/vapor".to_string(),
+            project: "vapor".to_string(),
+            rex_session: "vapor".to_string(),
+            rex_window: Some("ci".to_string()),
+            rex_block: Some("blk-42".to_string()),
+            account_id: Some(AccountId("claude:work".to_string())),
+            session_id: Some(SessionId("sess-01".to_string())),
+            pid: Some(4242),
+            state: TaskState::Working,
+            headline: "Running on claude:work".to_string(),
+            created_at_secs: 1_765_000_000,
+            updated_at_secs: 1_765_000_120,
+        };
+
+        let dispatch_response = DispatchResponse {
+            task: task_record.clone(),
+        };
+
+        let focus_task_response = FocusTaskResponse {
+            focused_block: true,
+            needs_app_activate: false,
+            rex_session: "vapor".to_string(),
+            rex_window: Some("ci".to_string()),
+            rex_block: Some("blk-42".to_string()),
+        };
+
+        let project_info = ProjectInfo {
+            name: "vapor".to_string(),
+            path: "/Users/dev/src/vapor".to_string(),
+            active_rex_session: true,
+        };
+
         let events = [
             PoolEvent::Snapshot(pool_snapshot.clone()),
             PoolEvent::LeaseAcquired(lease.clone()),
@@ -593,6 +725,10 @@ mod tests {
                 provider: ProviderKind::Claude,
                 claim_url: Some("https://claude.ai/settings/usage".to_string()),
             },
+            PoolEvent::TaskUpdated(task_record.clone()),
+            PoolEvent::TaskRemoved {
+                task_id: "task-01".to_string(),
+            },
         ];
 
         let mut pool_events = BTreeMap::new();
@@ -603,8 +739,8 @@ mod tests {
         }
         assert_eq!(
             pool_events.len(),
-            10,
-            "all 10 PoolEvent variants must be covered"
+            12,
+            "all 12 PoolEvent variants must be covered"
         );
 
         GoldenFixturesV1 {
@@ -615,6 +751,10 @@ mod tests {
             pool_snapshot,
             claim_reset_response,
             import_accounts_response,
+            task_record,
+            dispatch_response,
+            focus_task_response,
+            project_info,
             pool_events,
         }
     }

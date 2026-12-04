@@ -38,6 +38,9 @@ pub type EventCallback = Arc<dyn Fn(PoolEvent) + Send + Sync>;
 pub type ClaimResetCallback =
     Arc<dyn Fn(&AccountRecord) -> Option<ClaimResetResponse> + Send + Sync>;
 
+/// Optional callback invoked right after the initial child PTY spawns (`pid`, `session_id`, `account_id`).
+pub type SpawnCallback = Arc<dyn Fn(u32, &SessionId, &AccountId) + Send + Sync>;
+
 /// Configuration for a `PtySessionRunner` invocation.
 #[derive(Debug, Clone)]
 pub struct RunnerConfig {
@@ -219,6 +222,7 @@ pub struct PtySessionRunner<T: PoolTransport> {
     on_handoff: Option<HandoffCallback>,
     on_event: Option<EventCallback>,
     on_claim_reset: Option<ClaimResetCallback>,
+    on_spawn: Option<SpawnCallback>,
 }
 
 impl<T: PoolTransport> PtySessionRunner<T> {
@@ -230,6 +234,7 @@ impl<T: PoolTransport> PtySessionRunner<T> {
             on_handoff: None,
             on_event: None,
             on_claim_reset: None,
+            on_spawn: None,
         }
     }
 
@@ -266,6 +271,15 @@ impl<T: PoolTransport> PtySessionRunner<T> {
         F: Fn(&AccountRecord) -> Option<ClaimResetResponse> + Send + Sync + 'static,
     {
         self.on_claim_reset = Some(Arc::new(f));
+        self
+    }
+
+    /// Attaches a callback invoked right after the initial child PTY spawns.
+    pub fn with_spawn_callback<F>(mut self, f: F) -> Self
+    where
+        F: Fn(u32, &SessionId, &AccountId) + Send + Sync + 'static,
+    {
+        self.on_spawn = Some(Arc::new(f));
         self
     }
 
@@ -337,6 +351,11 @@ impl<T: PoolTransport> PtySessionRunner<T> {
             self.config.cols,
             &self.config.session_id,
         )?;
+
+        if let Some(cb) = &self.on_spawn {
+            let pid = active.child.process_id().unwrap_or_else(std::process::id);
+            cb(pid, &self.config.session_id, &active.account.id);
+        }
 
         let started_at_secs = now_secs();
         let started_instant = Instant::now();

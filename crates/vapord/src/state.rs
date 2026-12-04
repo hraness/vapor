@@ -1,24 +1,33 @@
 //! Shared daemon state, atomic JSON persistence, lease reaper, and reset-hook dispatch.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{Mutex, RwLock, broadcast};
-use vapor_core::{PoolLedger, RemoveAccountError, RoutingPolicy};
+use vapor_core::{
+    DEFAULT_MAX_PANES_PER_WINDOW, PoolLedger, RemoveAccountError, RexSessionInfo, RoutePlacement,
+    RoutingPolicy, route_dispatch,
+};
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, ClaimResetResponse,
-    ClaimResetStatus, HandoffReceipt, ImportAccountsResponse, Lease, LeaseToken,
-    PluginActionRequest, PluginInfo, PoolEvent, PoolSnapshot, ProviderKind,
+    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AttachTaskRequest,
+    ClaimResetResponse, ClaimResetStatus, DispatchRequest, DispatchResponse, FocusTaskResponse,
+    HandoffReceipt, ImportAccountsResponse, Lease, LeaseToken, PluginActionRequest, PluginInfo,
+    PoolEvent, PoolSnapshot, ProjectInfo, ProviderKind, TaskRecord, TaskState,
 };
 
 use crate::plugins::{PluginRegistry, default_plugins_dir};
+use crate::rex_client::{CliRexClient, RexClient};
+use crate::tasks::{TaskStore, save_tasks_atomic};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const CODEX_CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_SCANNED_PROJECTS: usize = 200;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+static TASK_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 fn default_home_dir() -> PathBuf {
     std::env::var_os("HOME")
@@ -47,13 +56,21 @@ pub struct DaemonState {
 
 struct DaemonStateInner {
     ledger: Arc<RwLock<PoolLedger>>,
+    tasks: Arc<StdRwLock<TaskStore>>,
     policy: RoutingPolicy,
     events: broadcast::Sender<PoolEvent>,
     state_path: Option<PathBuf>,
+    tasks_path: Option<PathBuf>,
     reset_hook: Option<String>,
     plugins: Arc<PluginRegistry>,
+    rex_client: Arc<dyn RexClient>,
     home_dir: Option<PathBuf>,
     persist_lock: Arc<Mutex<()>>,
+    tasks_persist_lock: Arc<Mutex<()>>,
+}
+
+fn derive_tasks_path(state_path: Option<&Path>) -> Option<PathBuf> {
+    state_path.map(|p| p.with_file_name("tasks.json"))
 }
 
 impl DaemonState {
@@ -64,16 +81,21 @@ impl DaemonState {
         reset_hook: Option<String>,
     ) -> Self {
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let tasks_path = derive_tasks_path(state_path.as_deref());
         Self {
             inner: Arc::new(DaemonStateInner {
                 ledger: Arc::new(RwLock::new(PoolLedger::new())),
+                tasks: Arc::new(StdRwLock::new(TaskStore::new())),
                 policy,
                 events,
                 state_path,
+                tasks_path,
                 reset_hook,
                 plugins: default_plugin_registry(),
+                rex_client: Arc::new(CliRexClient::new()),
                 home_dir: None,
                 persist_lock: Arc::new(Mutex::new(())),
+                tasks_persist_lock: Arc::new(Mutex::new(())),
             }),
         }
     }
@@ -97,17 +119,27 @@ impl DaemonState {
             }
         }
 
+        let tasks_path = derive_tasks_path(state_path.as_deref());
+        let tasks = match &tasks_path {
+            Some(path) => TaskStore::load_or_new(path)?,
+            None => TaskStore::new(),
+        };
+
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Ok(Self {
             inner: Arc::new(DaemonStateInner {
                 ledger: Arc::new(RwLock::new(ledger)),
+                tasks: Arc::new(StdRwLock::new(tasks)),
                 policy,
                 events,
                 state_path,
+                tasks_path,
                 reset_hook,
                 plugins: default_plugin_registry(),
+                rex_client: Arc::new(CliRexClient::new()),
                 home_dir: None,
                 persist_lock: Arc::new(Mutex::new(())),
+                tasks_persist_lock: Arc::new(Mutex::new(())),
             }),
         })
     }
@@ -117,13 +149,37 @@ impl DaemonState {
         Self {
             inner: Arc::new(DaemonStateInner {
                 ledger: Arc::clone(&self.inner.ledger),
+                tasks: Arc::clone(&self.inner.tasks),
                 policy: self.inner.policy.clone(),
                 events: self.inner.events.clone(),
                 state_path: self.inner.state_path.clone(),
+                tasks_path: self.inner.tasks_path.clone(),
                 reset_hook: self.inner.reset_hook.clone(),
                 plugins: Arc::new(plugins),
+                rex_client: Arc::clone(&self.inner.rex_client),
                 home_dir: self.inner.home_dir.clone(),
                 persist_lock: Arc::clone(&self.inner.persist_lock),
+                tasks_persist_lock: Arc::clone(&self.inner.tasks_persist_lock),
+            }),
+        }
+    }
+
+    /// Replaces the active `RexClient` implementation (e.g., injecting a mock in tests).
+    pub fn with_rex_client(self, rex_client: Arc<dyn RexClient>) -> Self {
+        Self {
+            inner: Arc::new(DaemonStateInner {
+                ledger: Arc::clone(&self.inner.ledger),
+                tasks: Arc::clone(&self.inner.tasks),
+                policy: self.inner.policy.clone(),
+                events: self.inner.events.clone(),
+                state_path: self.inner.state_path.clone(),
+                tasks_path: self.inner.tasks_path.clone(),
+                reset_hook: self.inner.reset_hook.clone(),
+                plugins: Arc::clone(&self.inner.plugins),
+                rex_client,
+                home_dir: self.inner.home_dir.clone(),
+                persist_lock: Arc::clone(&self.inner.persist_lock),
+                tasks_persist_lock: Arc::clone(&self.inner.tasks_persist_lock),
             }),
         }
     }
@@ -133,13 +189,17 @@ impl DaemonState {
         Self {
             inner: Arc::new(DaemonStateInner {
                 ledger: Arc::clone(&self.inner.ledger),
+                tasks: Arc::clone(&self.inner.tasks),
                 policy: self.inner.policy.clone(),
                 events: self.inner.events.clone(),
                 state_path: self.inner.state_path.clone(),
+                tasks_path: self.inner.tasks_path.clone(),
                 reset_hook: self.inner.reset_hook.clone(),
                 plugins: Arc::clone(&self.inner.plugins),
+                rex_client: Arc::clone(&self.inner.rex_client),
                 home_dir: Some(home_dir),
                 persist_lock: Arc::clone(&self.inner.persist_lock),
+                tasks_persist_lock: Arc::clone(&self.inner.tasks_persist_lock),
             }),
         }
     }
@@ -176,10 +236,294 @@ impl DaemonState {
         self.inner.events.subscribe()
     }
 
-    /// Broadcasts `event` on the live event channel and fans it out to subscribed plugins.
+    /// Broadcasts `event` on the live event channel, updates any linked task record,
+    /// and fans it out to subscribed plugins.
     pub fn emit_event(&self, event: PoolEvent) {
+        let updated_task = if matches!(
+            event,
+            PoolEvent::SessionStarted { .. }
+                | PoolEvent::LimitHit { .. }
+                | PoolEvent::HandoffCommitted(_)
+                | PoolEvent::SessionEnded { .. }
+        ) {
+            self.inner
+                .tasks
+                .write()
+                .ok()
+                .and_then(|mut store| store.apply_pool_event(&event, Self::now_secs()))
+        } else {
+            None
+        };
+
         self.inner.plugins.dispatch_event(&event);
         let _ = self.inner.events.send(event);
+
+        if let Some(task) = updated_task {
+            let task_event = PoolEvent::TaskUpdated(task);
+            self.inner.plugins.dispatch_event(&task_event);
+            let _ = self.inner.events.send(task_event);
+            if self.inner.tasks_path.is_some()
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                let state = self.clone();
+                handle.spawn(async move {
+                    if let Err(err) = state.persist_tasks().await {
+                        eprintln!("vapord: failed to persist tasks.json: {err}");
+                    }
+                });
+            }
+        }
+    }
+
+    /// Lists known local git repositories under `~/src` merged with active Rex sessions.
+    pub async fn list_projects(&self) -> Vec<ProjectInfo> {
+        let home = self.effective_home_dir();
+        let rex = Arc::clone(&self.inner.rex_client);
+        let sessions = tokio::task::spawn_blocking(move || rex.list_sessions().unwrap_or_default())
+            .await
+            .unwrap_or_default();
+        let scanned = tokio::task::spawn_blocking(move || scan_src_git_repos(&home))
+            .await
+            .unwrap_or_default();
+        merge_projects_with_rex(scanned, &sessions)
+    }
+
+    /// Routes `req` into Rex via `route_dispatch`, spawns the Rex session/window/block,
+    /// stores the `TaskRecord`, persists `tasks.json`, and broadcasts `PoolEvent::TaskUpdated`.
+    pub async fn dispatch_task(&self, req: DispatchRequest) -> Result<DispatchResponse, String> {
+        let prompt = req.prompt.trim().to_string();
+        if prompt.is_empty() {
+            return Err("prompt must not be empty".to_string());
+        }
+
+        let home = self.effective_home_dir();
+        let default_cwd = home.to_string_lossy().into_owned();
+        let rex_for_list = Arc::clone(&self.inner.rex_client);
+        let rex_sessions =
+            tokio::task::spawn_blocking(move || rex_for_list.list_sessions().unwrap_or_default())
+                .await
+                .unwrap_or_default();
+        let home_for_scan = home.clone();
+        let scanned = tokio::task::spawn_blocking(move || scan_src_git_repos(&home_for_scan))
+            .await
+            .unwrap_or_default();
+        let known_projects = merge_projects_with_rex(scanned, &rex_sessions);
+
+        let plan = route_dispatch(
+            &prompt,
+            req.project.as_deref(),
+            req.cwd.as_deref(),
+            &known_projects,
+            &rex_sessions,
+            &default_cwd,
+            DEFAULT_MAX_PANES_PER_WINDOW,
+        );
+
+        let provider = req.provider.unwrap_or(ProviderKind::Claude);
+        let now = Self::now_secs();
+        let seq = TASK_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let task_id = format!("task-{now}-{seq}");
+
+        let initial_record = TaskRecord {
+            id: task_id.clone(),
+            prompt,
+            title: plan.pane_label.clone(),
+            provider,
+            cwd: plan.cwd.clone(),
+            project: plan.project.clone(),
+            rex_session: plan.session_label.clone(),
+            rex_window: Some(plan.window_label.clone()),
+            rex_block: None,
+            account_id: None,
+            session_id: None,
+            pid: None,
+            state: TaskState::Launching,
+            headline: format!("Launching in {}/{}", plan.session_label, plan.window_label),
+            created_at_secs: now,
+            updated_at_secs: now,
+        };
+
+        {
+            let mut store = self
+                .inner
+                .tasks
+                .write()
+                .map_err(|_| "task store lock poisoned".to_string())?;
+            store.upsert(initial_record.clone());
+        }
+
+        let rex_for_spawn = Arc::clone(&self.inner.rex_client);
+        let plan_for_spawn = plan.clone();
+        let task_id_for_spawn = task_id.clone();
+        let spawn_result = tokio::task::spawn_blocking(move || match &plan_for_spawn.placement {
+            RoutePlacement::NewSession => rex_for_spawn.create_session(
+                &plan_for_spawn.session_label,
+                &plan_for_spawn.cwd,
+                &plan_for_spawn.window_label,
+                &plan_for_spawn.pane_label,
+                &task_id_for_spawn,
+                provider,
+            ),
+            RoutePlacement::NewWindow { session_id } => rex_for_spawn.create_window(
+                session_id,
+                &plan_for_spawn.cwd,
+                &plan_for_spawn.window_label,
+                &plan_for_spawn.pane_label,
+                &task_id_for_spawn,
+                provider,
+            ),
+            RoutePlacement::SplitBlock {
+                session_id,
+                window_id,
+                anchor_block_id,
+            } => rex_for_spawn.split_block(
+                session_id,
+                window_id,
+                anchor_block_id,
+                &plan_for_spawn.cwd,
+                &plan_for_spawn.pane_label,
+                &task_id_for_spawn,
+                provider,
+            ),
+        })
+        .await
+        .map_err(|e| format!("rex dispatch task panicked: {e}"))?;
+
+        match spawn_result {
+            Ok(spawned) => {
+                let updated = {
+                    let mut store = self
+                        .inner
+                        .tasks
+                        .write()
+                        .map_err(|_| "task store lock poisoned".to_string())?;
+                    let mut rec = store.get(&task_id).unwrap_or(initial_record);
+                    rec.rex_session = spawned.session_id;
+                    if spawned.window_id.is_some() {
+                        rec.rex_window = spawned.window_id;
+                    }
+                    if spawned.block_id.is_some() {
+                        rec.rex_block = spawned.block_id;
+                    }
+                    rec.updated_at_secs = Self::now_secs();
+                    store.upsert(rec.clone());
+                    rec
+                };
+                if let Err(err) = self.persist_tasks().await {
+                    eprintln!("vapord: failed to persist tasks.json after dispatch: {err}");
+                }
+                self.emit_event(PoolEvent::TaskUpdated(updated.clone()));
+                Ok(DispatchResponse { task: updated })
+            }
+            Err(err) => {
+                let failed = {
+                    let mut store = self
+                        .inner
+                        .tasks
+                        .write()
+                        .map_err(|_| "task store lock poisoned".to_string())?;
+                    let mut rec = store.get(&task_id).unwrap_or(initial_record);
+                    rec.state = TaskState::Failed;
+                    rec.headline = format!("Dispatch failed: {err}");
+                    rec.updated_at_secs = Self::now_secs();
+                    store.upsert(rec.clone());
+                    rec
+                };
+                let _ = self.persist_tasks().await;
+                self.emit_event(PoolEvent::TaskUpdated(failed));
+                Err(err)
+            }
+        }
+    }
+
+    /// Lists all tracked tasks ordered most-recently-updated first.
+    pub fn list_tasks(&self) -> Vec<TaskRecord> {
+        self.inner
+            .tasks
+            .read()
+            .map(|store| store.list())
+            .unwrap_or_default()
+    }
+
+    /// Looks up a tracked task by ID.
+    pub fn get_task(&self, id: &str) -> Option<TaskRecord> {
+        self.inner.tasks.read().ok().and_then(|store| store.get(id))
+    }
+
+    /// Attaches a live `vapor` PTY process and session to a dispatched task.
+    pub async fn attach_task(
+        &self,
+        id: &str,
+        req: AttachTaskRequest,
+    ) -> io::Result<Option<TaskRecord>> {
+        let updated = {
+            let mut store = self
+                .inner
+                .tasks
+                .write()
+                .map_err(|_| io::Error::other("task store lock poisoned"))?;
+            store.attach(id, &req, Self::now_secs())
+        };
+
+        if let Some(ref task) = updated {
+            self.persist_tasks().await?;
+            self.emit_event(PoolEvent::TaskUpdated(task.clone()));
+        }
+
+        Ok(updated)
+    }
+
+    /// Focuses the Rex session/window/block associated with `id`.
+    pub async fn focus_task(&self, id: &str) -> Result<Option<FocusTaskResponse>, String> {
+        let Some(task) = self.get_task(id) else {
+            return Ok(None);
+        };
+        let rex = Arc::clone(&self.inner.rex_client);
+        let resp = tokio::task::spawn_blocking(move || {
+            rex.focus_block(
+                &task.rex_session,
+                task.rex_window.as_deref(),
+                task.rex_block.as_deref(),
+            )
+        })
+        .await
+        .map_err(|e| format!("focus task panicked: {e}"))??;
+
+        Ok(Some(resp))
+    }
+
+    /// Dismisses (removes) a tracked task from `TaskStore`, persists `tasks.json`,
+    /// and broadcasts `PoolEvent::TaskRemoved`.
+    pub async fn dismiss_task(&self, id: &str) -> io::Result<bool> {
+        let removed = {
+            let mut store = self
+                .inner
+                .tasks
+                .write()
+                .map_err(|_| io::Error::other("task store lock poisoned"))?;
+            store.remove(id)
+        };
+
+        if removed {
+            self.persist_tasks().await?;
+            self.emit_event(PoolEvent::TaskRemoved {
+                task_id: id.to_string(),
+            });
+        }
+
+        Ok(removed)
+    }
+
+    /// Atomically persists the current `TaskStore` to `tasks.json` beside `pool.json`.
+    pub async fn persist_tasks(&self) -> io::Result<()> {
+        let Some(path) = self.inner.tasks_path.clone() else {
+            return Ok(());
+        };
+        let _guard = self.inner.tasks_persist_lock.lock().await;
+        let tasks = self.list_tasks();
+        tokio::task::spawn_blocking(move || save_tasks_atomic(&path, &tasks))
+            .await
+            .map_err(io::Error::other)?
     }
 
     /// Returns the active plugin registry.
@@ -816,4 +1160,92 @@ pub fn save_snapshot_atomic(path: &Path, snapshot: &PoolSnapshot) -> io::Result<
     }
 
     Ok(())
+}
+
+/// Scans immediate git repositories under `<home>/src`, bounded to `MAX_SCANNED_PROJECTS`.
+fn scan_src_git_repos(home: &Path) -> Vec<ProjectInfo> {
+    let src_dir = home.join("src");
+    let Ok(entries) = std::fs::read_dir(&src_dir) else {
+        return Vec::new();
+    };
+    let mut projects = Vec::new();
+    for entry in entries.flatten().take(MAX_SCANNED_PROJECTS * 2) {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if !path.join(".git").exists() {
+            continue;
+        }
+        let Some(name) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty() && !s.starts_with('.'))
+        else {
+            continue;
+        };
+        projects.push(ProjectInfo {
+            name: name.to_string(),
+            path: path.to_string_lossy().into_owned(),
+            active_rex_session: false,
+        });
+        if projects.len() >= MAX_SCANNED_PROJECTS {
+            break;
+        }
+    }
+    projects
+}
+
+/// Merges scanned `~/src` repositories with open Rex sessions, deduplicating by lowercased name.
+fn merge_projects_with_rex(
+    scanned: Vec<ProjectInfo>,
+    sessions: &[RexSessionInfo],
+) -> Vec<ProjectInfo> {
+    let mut by_name: BTreeMap<String, ProjectInfo> = BTreeMap::new();
+    for proj in scanned {
+        by_name.insert(proj.name.to_ascii_lowercase(), proj);
+    }
+
+    for sess in sessions {
+        let label_key = sess.label.to_ascii_lowercase();
+        let cwd_base_key = sess
+            .cwd
+            .as_deref()
+            .and_then(|c| Path::new(c).file_name().and_then(|n| n.to_str()))
+            .map(str::to_ascii_lowercase);
+
+        if let Some(existing) = by_name.get_mut(&label_key) {
+            existing.active_rex_session = true;
+            continue;
+        }
+        if let Some(ref base_key) = cwd_base_key
+            && let Some(existing) = by_name.get_mut(base_key)
+        {
+            existing.active_rex_session = true;
+            continue;
+        }
+
+        if let Some(cwd) = sess.cwd.as_deref().filter(|c| !c.trim().is_empty()) {
+            by_name.insert(
+                label_key,
+                ProjectInfo {
+                    name: sess.label.clone(),
+                    path: cwd.to_string(),
+                    active_rex_session: true,
+                },
+            );
+        }
+    }
+
+    let mut out: Vec<ProjectInfo> = by_name.into_values().collect();
+    out.sort_by(|a, b| {
+        b.active_rex_session
+            .cmp(&a.active_rex_session)
+            .then_with(|| {
+                a.name
+                    .to_ascii_lowercase()
+                    .cmp(&b.name.to_ascii_lowercase())
+            })
+    });
+    out
 }
