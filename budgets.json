@@ -1,0 +1,12 @@
+{
+  "description": "Code-enforced build/test time budgets for hraness/vapor. CI fails on regression and prints ratchet hints when headroom exceeds 20%.",
+  "ratchetHeadroomRatio": 0.2,
+  "budgets": {
+    "workspace_test_ms": {
+      "max": 15000,
+      "unit": "ms",
+      "goal": 4000,
+      "note": "Warm cargo test --workspace wall-clock duration."
+    }
+  }
+}
