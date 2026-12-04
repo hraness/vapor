@@ -12,8 +12,8 @@ use vapor_core::{
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, BasisPoints, HandoffBundle,
-    HostId, LeaseToken, ModelTier, ProviderKind, QueuedPrompt, QuotaWindow, SessionId, SwapEpoch,
-    TranscriptWatermark, UsageSnapshot,
+    HostId, LeaseToken, ModelTier, PoolSnapshot, ProviderKind, QueuedPrompt, QuotaWindow,
+    SessionId, SwapEpoch, TranscriptWatermark, UsageSnapshot,
 };
 use vapor_vt::{
     AntigravityState, ClaudeCodeState, CodexState, ProviderKind as VtProviderKind,
@@ -231,6 +231,12 @@ impl SimWorld {
             self.step_tick();
             self.verify_all_invariants();
         }
+    }
+
+    /// Captures a live [`PoolSnapshot`] from the underlying pool ledger at the current simulation clock.
+    #[must_use]
+    pub fn snapshot(&self) -> PoolSnapshot {
+        self.ledger.snapshot(self.clock.now_secs())
     }
 
     /// Consumes or snapshots the current simulation state into a [`SimReport`].

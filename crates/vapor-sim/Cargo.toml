@@ -13,3 +13,8 @@ rand = { workspace = true }
 rand_chacha = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+vapor-tui = { workspace = true }
+ratatui = { workspace = true }
+crossterm = { workspace = true }

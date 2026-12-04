@@ -417,7 +417,16 @@ pub fn encode_kitty_delete_all() -> &'static str {
     "\x1b_Ga=d,d=A,q=2\x1b\\"
 }
 
-/// Encodes an OSC 8 clickable terminal hyperlink.
+/// Strips C0/C1 control characters (including ESC, BEL, NUL, CR, LF, ST, OSC)
+/// so untrusted URLs or labels cannot inject or terminate terminal escape sequences.
+fn sanitize_osc8_field(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Encodes an OSC 8 clickable terminal hyperlink, stripping raw control characters
+/// from `url` and `label` so they cannot inject or break out of the escape sequence.
 pub fn encode_osc8_link(url: &str, label: &str) -> String {
-    format!("\x1b]8;;{url}\x1b\\{label}\x1b]8;;\x1b\\")
+    let safe_url = sanitize_osc8_field(url);
+    let safe_label = sanitize_osc8_field(label);
+    format!("\x1b]8;;{safe_url}\x1b\\{safe_label}\x1b]8;;\x1b\\")
 }

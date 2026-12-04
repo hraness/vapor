@@ -1587,13 +1587,16 @@ dependencies = [
 name = "vapor-sim"
 version = "0.1.0"
 dependencies = [
+ "crossterm",
  "rand 0.9.5",
  "rand_chacha",
+ "ratatui",
  "serde",
  "serde_json",
  "vapor-core",
  "vapor-proto",
  "vapor-providers",
+ "vapor-tui",
  "vapor-vt",
 ]
 
@@ -1603,6 +1606,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "crossterm",
+ "proptest",
  "ratatui",
  "serde",
  "serde_json",
