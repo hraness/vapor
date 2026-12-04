@@ -5,6 +5,8 @@ Open-source, Linux-first subscription router and terminal session wrapper for AI
 ## What Vapor Does
 
 - **In-place account rotation:** Run `vapor claude`, `vapor codex`, or `vapor agy` inside any Rex pane. When an account hits a usage limit, Vapor verifies quota exhaustion, stages the transcript/handoff bundle, boots a replacement on the best available account, checks `NoStaleOriginalStop`, and swaps the child PTY **in-place**—your Rex pane, scrollback, and mobile view never jump.
+- **Native usage probing & Codex auto-reset claiming:** `vapord` probes live quota windows natively via Claude `/usage`, Codex `app-server`, and Antigravity `agy usage --json`. When a Codex account has an earned reset available, Vapor can redeem it inline during a session or on demand via `vapor pool claim-reset <account-id>` without rotating away.
+- **Lifecycle plugin seam:** Drop `plugin.toml` (or `plugin.json`) manifests into `~/.config/vapor/plugins/<name>/` to subscribe to pool and session lifecycle events (`session_started`, `session_ended`, `limit_hit`, `handoff_committed`, `reset_eligible`) or provide custom capabilities like `claim_reset`. Inspect and test plugins with `vapor plugin ls` and `vapor plugin test <name>`.
 - **Interactive Pool TUI:** Run bare `vapor` (or `vapor tui`) to inspect account readiness, quota windows, active leases, and live probes. Renders high-resolution charts via the Kitty Graphics Protocol in Rex and Ghostty, with automatic Unicode fallback everywhere else (`--no-graphics` / `--graphics`).
 - **Multi-machine pooling via Rex:** Run one `vapord` pool coordinator on your Rex home server (`rex home`). Remote machines connect via `rex forward` or Tailscale to share account leases, usage telemetry, and fallback routing.
 - **Native Rex & Mobile Status (`OSC 7501`):** Vapor emits Program Status Protocol (`OSC 7501`) transitions (`working`, `idle`, `blocked`, `done`, `error`) so Rex desktop, Rex iOS, and third-party clients like Moshi show live agent status automatically.
@@ -69,6 +71,23 @@ cargo install --git https://github.com/hraness/vapor.git vapor vapord
    ```bash
    vapord
    # Clients default to http://127.0.0.1:7845 (override with VAPOR_DAEMON_URL)
+   ```
+
+6. **Claim earned resets & manage lifecycle plugins:**
+
+   ```bash
+   vapor pool claim-reset codex:work
+   vapor plugin ls
+   vapor plugin test tokscale
+   ```
+
+   Example `~/.config/vapor/plugins/tokscale/plugin.toml`:
+
+   ```toml
+   name = "tokscale"
+   mode = "hook"
+   events = ["session_ended", "handoff_committed"]
+   command = ["tokscale", "sync"]
    ```
 
 ## Development & Verification

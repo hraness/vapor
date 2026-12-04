@@ -9,12 +9,28 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::{Mutex, RwLock, broadcast};
 use vapor_core::{PoolLedger, RoutingPolicy};
 use vapor_proto::{
-    AccountId, AccountRecord, AcquireLeaseRequest, HandoffReceipt, Lease, LeaseToken, PoolEvent,
-    PoolSnapshot, ProviderKind,
+    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, ClaimResetResponse,
+    ClaimResetStatus, HandoffReceipt, Lease, LeaseToken, PluginActionRequest, PluginInfo,
+    PoolEvent, PoolSnapshot, ProviderKind,
 };
 
+use crate::plugins::{PluginRegistry, default_plugins_dir};
+
 const EVENT_CHANNEL_CAPACITY: usize = 256;
+const CODEX_CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn default_home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn default_plugin_registry() -> Arc<PluginRegistry> {
+    let dir = default_plugins_dir(&default_home_dir());
+    Arc::new(PluginRegistry::load_from_dir(&dir))
+}
 
 /// Thread-safe, cheaply cloneable coordinator state shared across HTTP/WS handlers and background tasks.
 #[derive(Clone)]
@@ -28,7 +44,8 @@ struct DaemonStateInner {
     events: broadcast::Sender<PoolEvent>,
     state_path: Option<PathBuf>,
     reset_hook: Option<String>,
-    persist_lock: Mutex<()>,
+    plugins: Arc<PluginRegistry>,
+    persist_lock: Arc<Mutex<()>>,
 }
 
 impl DaemonState {
@@ -46,7 +63,8 @@ impl DaemonState {
                 events,
                 state_path,
                 reset_hook,
-                persist_lock: Mutex::new(()),
+                plugins: default_plugin_registry(),
+                persist_lock: Arc::new(Mutex::new(())),
             }),
         }
     }
@@ -78,9 +96,25 @@ impl DaemonState {
                 events,
                 state_path,
                 reset_hook,
-                persist_lock: Mutex::new(()),
+                plugins: default_plugin_registry(),
+                persist_lock: Arc::new(Mutex::new(())),
             }),
         })
+    }
+
+    /// Replaces the active `PluginRegistry` on this `DaemonState`.
+    pub fn with_plugins(self, plugins: PluginRegistry) -> Self {
+        Self {
+            inner: Arc::new(DaemonStateInner {
+                ledger: Arc::clone(&self.inner.ledger),
+                policy: self.inner.policy.clone(),
+                events: self.inner.events.clone(),
+                state_path: self.inner.state_path.clone(),
+                reset_hook: self.inner.reset_hook.clone(),
+                plugins: Arc::new(plugins),
+                persist_lock: Arc::clone(&self.inner.persist_lock),
+            }),
+        }
     }
 
     /// Current Unix timestamp in seconds.
@@ -109,6 +143,28 @@ impl DaemonState {
     /// Subscribes to live `PoolEvent` broadcasts.
     pub fn subscribe(&self) -> broadcast::Receiver<PoolEvent> {
         self.inner.events.subscribe()
+    }
+
+    /// Broadcasts `event` on the live event channel and fans it out to subscribed plugins.
+    pub fn emit_event(&self, event: PoolEvent) {
+        self.inner.plugins.dispatch_event(&event);
+        let _ = self.inner.events.send(event);
+    }
+
+    /// Returns the active plugin registry.
+    pub fn plugins(&self) -> &Arc<PluginRegistry> {
+        &self.inner.plugins
+    }
+
+    /// Lists all discovered plugins as public `PluginInfo` summaries.
+    pub fn list_plugins(&self) -> Vec<PluginInfo> {
+        self.inner.plugins.list_info()
+    }
+
+    /// Invokes a named hook plugin once with a sample `PoolEvent::Snapshot` payload.
+    pub async fn test_plugin(&self, name: &str) -> Result<String, String> {
+        let sample = PoolEvent::Snapshot(self.snapshot().await);
+        self.inner.plugins.test_plugin(name, &sample).await
     }
 
     /// Returns the configured persistence file path, if any.
@@ -143,10 +199,7 @@ impl DaemonState {
         };
 
         self.persist().await?;
-        let _ = self
-            .inner
-            .events
-            .send(PoolEvent::AccountUpdated(stored.clone()));
+        self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
 
         if stored
             .usage
@@ -160,25 +213,40 @@ impl DaemonState {
     }
 
     /// Probes local usage for all enrolled accounts, upserts updated usage into the ledger,
-    /// persists `pool.json`, broadcasts `PoolEvent::AccountUpdated` for each updated account,
-    /// and returns the updated [`PoolSnapshot`].
+    /// persists `pool.json`, broadcasts `PoolEvent::AccountUpdated` and `PoolEvent::UsageObserved`
+    /// for each updated account, and returns the updated [`PoolSnapshot`].
     pub async fn probe_local_usage(&self) -> io::Result<PoolSnapshot> {
-        let home_dir = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("."));
+        let home_dir = default_home_dir();
         self.probe_local_usage_with_home(&home_dir).await
     }
 
     /// Like [`Self::probe_local_usage`], using an explicit `home_dir`.
     pub async fn probe_local_usage_with_home(&self, home_dir: &Path) -> io::Result<PoolSnapshot> {
+        let agy_bin = crate::probe::resolve_agy_bin();
+        let claude_bin = crate::probe::resolve_claude_bin();
+        let codex_bin = crate::probe::resolve_codex_bin();
+        self.probe_local_usage_with_home_and_bins(home_dir, &agy_bin, &claude_bin, &codex_bin)
+            .await
+    }
+
+    /// Like [`Self::probe_local_usage_with_home`], using explicit CLI binary paths (useful for tests).
+    pub(crate) async fn probe_local_usage_with_home_and_bins(
+        &self,
+        home_dir: &Path,
+        agy_bin: &str,
+        claude_bin: &str,
+        codex_bin: &str,
+    ) -> io::Result<PoolSnapshot> {
         let now = Self::now_secs();
         let accounts = {
             let ledger = self.inner.ledger.read().await;
             ledger.snapshot(now).accounts
         };
 
-        let updated = crate::probe::probe_local_usage(&accounts, home_dir, now).await;
+        let updated = crate::probe::probe_local_usage_with_bins(
+            &accounts, home_dir, now, agy_bin, claude_bin, codex_bin,
+        )
+        .await;
         if !updated.is_empty() {
             let stored_accounts = {
                 let mut ledger = self.inner.ledger.write().await;
@@ -195,10 +263,14 @@ impl DaemonState {
 
             self.persist().await?;
             for stored in stored_accounts {
-                let _ = self
-                    .inner
-                    .events
-                    .send(PoolEvent::AccountUpdated(stored.clone()));
+                self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
+                if let Some(usage) = stored.usage.clone() {
+                    self.emit_event(PoolEvent::UsageObserved {
+                        account_id: stored.id.clone(),
+                        provider: stored.provider,
+                        usage,
+                    });
+                }
                 if stored
                     .usage
                     .as_ref()
@@ -212,6 +284,174 @@ impl DaemonState {
         Ok(self.snapshot().await)
     }
 
+    /// Attempts to claim an earned reset for `account_id` via native Codex RPC or a
+    /// configured capability plugin (`claim_reset:<provider>`).
+    pub async fn claim_reset(&self, account_id: &AccountId) -> io::Result<ClaimResetResponse> {
+        let account = {
+            let ledger = self.inner.ledger.read().await;
+            ledger.get_account(account_id).cloned()
+        };
+
+        let Some(account) = account else {
+            let inferred_provider = if account_id.0.starts_with("codex:") {
+                ProviderKind::Codex
+            } else if account_id.0.starts_with("antigravity:") {
+                ProviderKind::Antigravity
+            } else {
+                ProviderKind::Claude
+            };
+            return Ok(ClaimResetResponse {
+                account_id: account_id.clone(),
+                provider: inferred_provider,
+                status: ClaimResetStatus::Unavailable,
+                reason: Some(format!("account '{}' not found", account_id.0)),
+                claim_url: None,
+                source: "none".to_string(),
+            });
+        };
+
+        if account.provider == ProviderKind::Codex {
+            let codex_bin = crate::probe::resolve_codex_bin();
+            let config_dir = account.config_dir.as_deref().map(PathBuf::from);
+            let state_dir = self
+                .inner
+                .state_path
+                .as_deref()
+                .and_then(Path::parent)
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| default_home_dir().join(".config").join("vapor"));
+            let journal_path = state_dir.join("codex-resets.json");
+            let account_id_str = account.id.0.clone();
+            let now = Self::now_secs();
+
+            let outcome = tokio::task::spawn_blocking(move || {
+                vapor_providers::codex_rpc::claim_codex_reset_sync(
+                    &codex_bin,
+                    config_dir.as_deref(),
+                    &account_id_str,
+                    &journal_path,
+                    now,
+                    CODEX_CLAIM_TIMEOUT,
+                )
+            })
+            .await
+            .map_err(io::Error::other)?;
+
+            match outcome {
+                Ok(claim) => {
+                    if claim.status == ClaimResetStatus::Restored {
+                        let stored = {
+                            let mut ledger = self.inner.ledger.write().await;
+                            let mut updated = ledger
+                                .get_account(&account.id)
+                                .cloned()
+                                .unwrap_or_else(|| account.clone());
+                            if let Some(usage) = claim.updated_usage {
+                                updated.usage = Some(usage);
+                            }
+                            updated.readiness = AccountReadiness::Ready;
+                            ledger.upsert_account(updated);
+                            ledger
+                                .get_account(&account.id)
+                                .cloned()
+                                .expect("account was just upserted")
+                        };
+
+                        self.persist().await?;
+                        self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
+                        if let Some(usage) = stored.usage.clone() {
+                            self.emit_event(PoolEvent::UsageObserved {
+                                account_id: stored.id.clone(),
+                                provider: stored.provider,
+                                usage,
+                            });
+                        }
+                    }
+
+                    return Ok(ClaimResetResponse {
+                        account_id: account.id,
+                        provider: account.provider,
+                        status: claim.status,
+                        reason: claim.reason,
+                        claim_url: None,
+                        source: "native:codex".to_string(),
+                    });
+                }
+                Err(err) => {
+                    return Ok(ClaimResetResponse {
+                        account_id: account.id,
+                        provider: account.provider,
+                        status: ClaimResetStatus::NotClaimed,
+                        reason: Some(err),
+                        claim_url: None,
+                        source: "native:codex".to_string(),
+                    });
+                }
+            }
+        }
+
+        let capability = format!("claim_reset:{}", account.provider.as_str());
+        if let Some(manifest) = self.inner.plugins.capability_provider(&capability) {
+            let plugin_name = manifest.name.clone();
+            let request = PluginActionRequest::ClaimReset {
+                idempotency_key: format!("claim-{}-{}", account.id.0, Self::now_secs()),
+                account: account.clone(),
+                claim_url: None,
+            };
+
+            match self
+                .inner
+                .plugins
+                .invoke_action(&capability, &request)
+                .await
+            {
+                Ok((resolved_name, resp)) => {
+                    if resp.status == ClaimResetStatus::Submitted {
+                        let state = self.clone();
+                        tokio::spawn(async move {
+                            if let Err(err) = state.probe_local_usage().await {
+                                eprintln!(
+                                    "vapord: follow-up probe after claim_reset failed: {err}"
+                                );
+                            }
+                        });
+                    }
+                    return Ok(ClaimResetResponse {
+                        account_id: account.id,
+                        provider: account.provider,
+                        status: resp.status,
+                        reason: resp.reason,
+                        claim_url: resp.claim_url,
+                        source: format!("plugin:{resolved_name}"),
+                    });
+                }
+                Err(err) => {
+                    return Ok(ClaimResetResponse {
+                        account_id: account.id,
+                        provider: account.provider,
+                        status: ClaimResetStatus::NotClaimed,
+                        reason: Some(err),
+                        claim_url: None,
+                        source: format!("plugin:{plugin_name}"),
+                    });
+                }
+            }
+        }
+
+        Ok(ClaimResetResponse {
+            account_id: account.id,
+            provider: account.provider,
+            status: ClaimResetStatus::Unavailable,
+            reason: Some(format!(
+                "no claim_reset handler configured for provider '{}'",
+                account.provider.as_str()
+            )),
+            claim_url: None,
+            source: "none".to_string(),
+        })
+    }
+
     /// Attempts to acquire a lease matching `req`, persisting and broadcasting on success.
     pub async fn acquire_lease(&self, req: AcquireLeaseRequest) -> io::Result<Option<Lease>> {
         let now = Self::now_secs();
@@ -222,10 +462,7 @@ impl DaemonState {
 
         if let Some(ref lease) = lease {
             self.persist().await?;
-            let _ = self
-                .inner
-                .events
-                .send(PoolEvent::LeaseAcquired(lease.clone()));
+            self.emit_event(PoolEvent::LeaseAcquired(lease.clone()));
         }
 
         Ok(lease)
@@ -255,7 +492,7 @@ impl DaemonState {
 
         if let Some(lease) = released {
             self.persist().await?;
-            let _ = self.inner.events.send(PoolEvent::LeaseReleased {
+            self.emit_event(PoolEvent::LeaseReleased {
                 token: lease.token,
                 session_id: lease.session_id,
             });
@@ -267,7 +504,7 @@ impl DaemonState {
 
     /// Records and broadcasts a committed handoff receipt.
     pub fn commit_handoff(&self, receipt: HandoffReceipt) {
-        let _ = self.inner.events.send(PoolEvent::HandoffCommitted(receipt));
+        self.emit_event(PoolEvent::HandoffCommitted(receipt));
     }
 
     /// Expires all leases whose `expires_at_secs <= now_secs`, persisting and broadcasting
@@ -282,7 +519,7 @@ impl DaemonState {
         if !expired.is_empty() {
             self.persist().await?;
             for lease in &expired {
-                let _ = self.inner.events.send(PoolEvent::LeaseReleased {
+                self.emit_event(PoolEvent::LeaseReleased {
                     token: lease.token,
                     session_id: lease.session_id.clone(),
                 });
@@ -309,6 +546,23 @@ impl DaemonState {
         })
     }
 
+    /// Spawns the background usage prober task that periodically probes local accounts.
+    pub fn spawn_prober(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
+        let state = self.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(interval);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            // Skip immediate first tick at t=0.
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if let Err(err) = state.probe_local_usage().await {
+                    eprintln!("vapord: background usage probe failed: {err}");
+                }
+            }
+        })
+    }
+
     /// Broadcasts `PoolEvent::ResetEligible` and, if `reset_hook` is configured, spawns it
     /// asynchronously with `VAPOR_ACCOUNT_ID`, `VAPOR_PROVIDER`, and `VAPOR_CLAIM_URL`.
     pub fn trigger_reset_hook(
@@ -317,7 +571,7 @@ impl DaemonState {
         provider: ProviderKind,
         claim_url: Option<String>,
     ) {
-        let _ = self.inner.events.send(PoolEvent::ResetEligible {
+        self.emit_event(PoolEvent::ResetEligible {
             account_id: account_id.clone(),
             provider,
             claim_url: claim_url.clone(),

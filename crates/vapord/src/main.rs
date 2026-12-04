@@ -10,10 +10,12 @@ use vapor_core::RoutingPolicy;
 use vapord::http::serve_tcp_with_shutdown;
 #[cfg(unix)]
 use vapord::http::serve_unix_with_shutdown;
+use vapord::plugins::PluginRegistry;
 use vapord::state::DaemonState;
 
 const DEFAULT_LISTEN: &str = "127.0.0.1:7845";
 const DEFAULT_REAPER_INTERVAL: Duration = Duration::from_secs(5);
+const DEFAULT_PROBE_INTERVAL_SECS: u64 = 900;
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Default)]
@@ -22,6 +24,8 @@ struct CliConfig {
     socket: Option<PathBuf>,
     state: Option<PathBuf>,
     reset_hook: Option<String>,
+    plugins_dir: Option<PathBuf>,
+    probe_interval_secs: Option<u64>,
     show_help: bool,
     show_version: bool,
 }
@@ -63,6 +67,21 @@ where
                     .ok_or_else(|| "--reset-hook requires a <cmd> argument".to_string())?;
                 cfg.reset_hook = Some(val);
             }
+            "--plugins-dir" => {
+                let val = iter
+                    .next()
+                    .ok_or_else(|| "--plugins-dir requires a <path> argument".to_string())?;
+                cfg.plugins_dir = Some(PathBuf::from(val));
+            }
+            "--probe-interval-secs" => {
+                let val = iter.next().ok_or_else(|| {
+                    "--probe-interval-secs requires a <secs> argument".to_string()
+                })?;
+                let secs = val
+                    .parse::<u64>()
+                    .map_err(|err| format!("invalid --probe-interval-secs '{val}': {err}"))?;
+                cfg.probe_interval_secs = Some(secs);
+            }
             other => {
                 return Err(format!("unknown argument: {other}"));
             }
@@ -79,10 +98,12 @@ fn print_help() {
          OPTIONS:\n    \
              --listen <addr>      TCP bind address (default: {DEFAULT_LISTEN} when --socket is not set)\n    \
              --socket <path>      Unix domain socket path\n    \
-             --state <path>       Optional JSON file for atomic pool persistence (e.g. pool.json)\n    \
-             --reset-hook <cmd>   Shell command spawned on ResetEligible events\n    \
-             -h, --help           Print help\n    \
-             -V, --version        Print version"
+             --state <path>                Optional JSON file for atomic pool persistence (e.g. pool.json)\n    \
+             --reset-hook <cmd>            Shell command spawned on ResetEligible events\n    \
+             --plugins-dir <path>          Directory containing lifecycle plugin manifests\n    \
+             --probe-interval-secs <secs>  Background usage probe interval in seconds (default: {DEFAULT_PROBE_INTERVAL_SECS}, 0 disables)\n    \
+             -h, --help                    Print help\n    \
+             -V, --version                 Print version"
     );
 }
 
@@ -122,10 +143,18 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         (None, Some(_)) => None,
     };
 
-    let state = DaemonState::load_or_new(RoutingPolicy::default(), cfg.state, cfg.reset_hook)
+    let mut state = DaemonState::load_or_new(RoutingPolicy::default(), cfg.state, cfg.reset_hook)
         .map_err(|err| format!("failed to initialize daemon state: {err}"))?;
+    if let Some(plugins_dir) = cfg.plugins_dir {
+        state = state.with_plugins(PluginRegistry::load_from_dir(&plugins_dir));
+    }
 
     let reaper = state.spawn_reaper(DEFAULT_REAPER_INTERVAL);
+    let probe_interval_secs = cfg
+        .probe_interval_secs
+        .unwrap_or(DEFAULT_PROBE_INTERVAL_SECS);
+    let prober = (probe_interval_secs > 0)
+        .then(|| state.spawn_prober(Duration::from_secs(probe_interval_secs)));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     let mut server_handles = Vec::new();
@@ -197,6 +226,9 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     eprintln!("vapord shutting down...");
     let _ = shutdown_tx.send(true);
     reaper.abort();
+    if let Some(prober) = prober {
+        prober.abort();
+    }
 
     for handle in server_handles {
         match handle.await {

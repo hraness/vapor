@@ -1,0 +1,1484 @@
+//! Lifecycle plugin manifest loader, observer dispatcher, and capability action router.
+
+use serde::Deserialize;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+use tokio::sync::Semaphore;
+use vapor_proto::{PluginActionRequest, PluginActionResponse, PluginInfo, PoolEvent};
+
+const DEFAULT_MODE: &str = "hook";
+const DEFAULT_TIMEOUT_SECS: u64 = 60;
+const DEFAULT_MAX_CONCURRENCY: usize = 1;
+
+/// Parsed plugin manifest loaded from `plugin.toml` or `plugin.json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginManifest {
+    pub name: String,
+    pub command: Vec<String>,
+    pub mode: String,
+    pub events: Vec<String>,
+    pub capabilities: Vec<String>,
+    pub timeout_secs: u64,
+    pub max_concurrency: usize,
+    pub enabled: bool,
+    pub manifest_path: PathBuf,
+}
+
+impl PluginManifest {
+    /// Converts this manifest into the public `PluginInfo` wire representation.
+    pub fn to_info(&self) -> PluginInfo {
+        PluginInfo {
+            name: self.name.clone(),
+            mode: self.mode.clone(),
+            events: self.events.clone(),
+            capabilities: self.capabilities.clone(),
+            command: self.command.clone(),
+            manifest_path: self.manifest_path.display().to_string(),
+            enabled: self.enabled,
+        }
+    }
+
+    fn validate(self) -> Result<Self, String> {
+        if self.name.trim().is_empty() {
+            return Err("manifest field 'name' is required and must be non-empty".to_string());
+        }
+        if self.command.is_empty() || self.command[0].trim().is_empty() {
+            return Err(
+                "manifest field 'command' must be a non-empty array of strings".to_string(),
+            );
+        }
+        if self.mode != "hook" && self.mode != "worker" {
+            return Err(format!(
+                "manifest field 'mode' must be \"hook\" or \"worker\", got {:?}",
+                self.mode
+            ));
+        }
+        if self.timeout_secs == 0 {
+            return Err("manifest field 'timeout_secs' must be >= 1".to_string());
+        }
+        Ok(self)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RawJsonManifest {
+    name: Option<String>,
+    command: Option<Vec<String>>,
+    #[serde(default = "default_mode")]
+    mode: String,
+    #[serde(default)]
+    events: Vec<String>,
+    #[serde(default)]
+    capabilities: Vec<String>,
+    #[serde(default = "default_timeout_secs")]
+    timeout_secs: u64,
+    #[serde(default = "default_max_concurrency")]
+    max_concurrency: usize,
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+}
+
+fn default_mode() -> String {
+    DEFAULT_MODE.to_string()
+}
+
+fn default_timeout_secs() -> u64 {
+    DEFAULT_TIMEOUT_SECS
+}
+
+fn default_max_concurrency() -> usize {
+    DEFAULT_MAX_CONCURRENCY
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+/// Returns the default Vapor plugins directory: `<home_dir>/.config/vapor/plugins`.
+pub fn default_plugins_dir(home_dir: &Path) -> PathBuf {
+    home_dir.join(".config").join("vapor").join("plugins")
+}
+
+/// Parses a `plugin.json` manifest.
+pub fn parse_plugin_json(raw: &str, manifest_path: PathBuf) -> Result<PluginManifest, String> {
+    let parsed: RawJsonManifest =
+        serde_json::from_str(raw).map_err(|err| format!("invalid JSON manifest: {err}"))?;
+    let name = parsed
+        .name
+        .ok_or_else(|| "manifest missing required field 'name'".to_string())?;
+    let command = parsed
+        .command
+        .ok_or_else(|| "manifest missing required field 'command'".to_string())?;
+
+    PluginManifest {
+        name,
+        command,
+        mode: parsed.mode,
+        events: parsed.events,
+        capabilities: parsed.capabilities,
+        timeout_secs: parsed.timeout_secs,
+        max_concurrency: parsed.max_concurrency,
+        enabled: parsed.enabled,
+        manifest_path,
+    }
+    .validate()
+}
+
+/// Parses a `plugin.toml` manifest using a zero-dependency TOML subset parser.
+///
+/// Supports `key = "string"`, `key = 'literal'`, `key = 123`, `key = true|false`,
+/// `key = ["a", "b"]` (single-line or multi-line), `# comments`, and blank lines.
+pub fn parse_plugin_toml(raw: &str, manifest_path: PathBuf) -> Result<PluginManifest, String> {
+    let mut parser = TomlSubsetParser::new(raw);
+    let mut seen_keys = HashSet::new();
+
+    let mut name: Option<String> = None;
+    let mut command: Option<Vec<String>> = None;
+    let mut mode = DEFAULT_MODE.to_string();
+    let mut events = Vec::new();
+    let mut capabilities = Vec::new();
+    let mut timeout_secs = DEFAULT_TIMEOUT_SECS;
+    let mut max_concurrency = DEFAULT_MAX_CONCURRENCY;
+    let mut enabled = true;
+
+    while let Some((key, value, line)) = parser.next_entry()? {
+        if !seen_keys.insert(key.clone()) {
+            return Err(format!("line {line}: duplicate key '{key}'"));
+        }
+        match key.as_str() {
+            "name" => name = Some(value.into_string(&key, line)?),
+            "command" => command = Some(value.into_string_array(&key, line)?),
+            "mode" => mode = value.into_string(&key, line)?,
+            "events" => events = value.into_string_array(&key, line)?,
+            "capabilities" => capabilities = value.into_string_array(&key, line)?,
+            "timeout_secs" => timeout_secs = value.into_u64(&key, line)?,
+            "max_concurrency" => {
+                let n = value.into_u64(&key, line)?;
+                max_concurrency = usize::try_from(n)
+                    .map_err(|_| format!("line {line}: '{key}' value {n} out of range"))?;
+            }
+            "enabled" => enabled = value.into_bool(&key, line)?,
+            _ => {
+                // Ignore unknown keys for forward compatibility.
+            }
+        }
+    }
+
+    let name = name.ok_or_else(|| "manifest missing required field 'name'".to_string())?;
+    let command = command.ok_or_else(|| "manifest missing required field 'command'".to_string())?;
+
+    PluginManifest {
+        name,
+        command,
+        mode,
+        events,
+        capabilities,
+        timeout_secs,
+        max_concurrency,
+        enabled,
+        manifest_path,
+    }
+    .validate()
+}
+
+#[derive(Debug)]
+enum TomlValue {
+    String(String),
+    Integer(u64),
+    Bool(bool),
+    StringArray(Vec<String>),
+}
+
+impl TomlValue {
+    fn into_string(self, key: &str, line: usize) -> Result<String, String> {
+        match self {
+            Self::String(s) => Ok(s),
+            _ => Err(format!("line {line}: expected string for '{key}'")),
+        }
+    }
+
+    fn into_string_array(self, key: &str, line: usize) -> Result<Vec<String>, String> {
+        match self {
+            Self::StringArray(items) => Ok(items),
+            _ => Err(format!(
+                "line {line}: expected array of strings for '{key}'"
+            )),
+        }
+    }
+
+    fn into_u64(self, key: &str, line: usize) -> Result<u64, String> {
+        match self {
+            Self::Integer(n) => Ok(n),
+            _ => Err(format!("line {line}: expected integer for '{key}'")),
+        }
+    }
+
+    fn into_bool(self, key: &str, line: usize) -> Result<bool, String> {
+        match self {
+            Self::Bool(b) => Ok(b),
+            _ => Err(format!("line {line}: expected boolean for '{key}'")),
+        }
+    }
+}
+
+struct TomlSubsetParser<'a> {
+    src: &'a str,
+    pos: usize,
+    line: usize,
+}
+
+impl<'a> TomlSubsetParser<'a> {
+    fn new(src: &'a str) -> Self {
+        Self {
+            src,
+            pos: 0,
+            line: 1,
+        }
+    }
+
+    fn remaining(&self) -> &'a str {
+        &self.src[self.pos..]
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.remaining().chars().next()
+    }
+
+    fn bump(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += ch.len_utf8();
+        if ch == '\n' {
+            self.line += 1;
+        }
+        Some(ch)
+    }
+
+    fn skip_horizontal_ws(&mut self) {
+        while let Some(ch) = self.peek() {
+            if ch == ' ' || ch == '\t' || ch == '\r' {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        loop {
+            match self.peek() {
+                Some(' ' | '\t' | '\r' | '\n') => {
+                    self.bump();
+                }
+                Some('#') => {
+                    while let Some(ch) = self.bump() {
+                        if ch == '\n' {
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
+    fn next_entry(&mut self) -> Result<Option<(String, TomlValue, usize)>, String> {
+        self.skip_ws_and_comments();
+        if self.peek().is_none() {
+            return Ok(None);
+        }
+
+        let start_line = self.line;
+        let key = self.parse_key()?;
+        self.skip_horizontal_ws();
+        match self.bump() {
+            Some('=') => {}
+            Some(other) => {
+                return Err(format!(
+                    "line {}: expected '=' after key '{}', found {:?}",
+                    self.line, key, other
+                ));
+            }
+            None => {
+                return Err(format!(
+                    "line {}: unexpected end of input after key '{}'",
+                    self.line, key
+                ));
+            }
+        }
+        self.skip_horizontal_ws();
+
+        let value = self.parse_value()?;
+        self.skip_horizontal_ws();
+        match self.peek() {
+            None => {}
+            Some('\n') => {
+                self.bump();
+            }
+            Some('#') => {
+                while let Some(ch) = self.bump() {
+                    if ch == '\n' {
+                        break;
+                    }
+                }
+            }
+            Some(other) => {
+                return Err(format!(
+                    "line {}: unexpected trailing character {:?} after value for '{}'",
+                    self.line, other, key
+                ));
+            }
+        }
+
+        Ok(Some((key, value, start_line)))
+    }
+
+    fn parse_key(&mut self) -> Result<String, String> {
+        let start = self.pos;
+        while let Some(ch) = self.peek() {
+            if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        if self.pos == start {
+            return Err(format!(
+                "line {}: expected key, found {:?}",
+                self.line,
+                self.peek()
+            ));
+        }
+        Ok(self.src[start..self.pos].to_string())
+    }
+
+    fn parse_value(&mut self) -> Result<TomlValue, String> {
+        match self.peek() {
+            Some('"') => Ok(TomlValue::String(self.parse_basic_string()?)),
+            Some('\'') => Ok(TomlValue::String(self.parse_literal_string()?)),
+            Some('[') => Ok(TomlValue::StringArray(self.parse_string_array()?)),
+            Some(ch) if ch.is_ascii_digit() => Ok(TomlValue::Integer(self.parse_u64()?)),
+            Some('t' | 'f') => Ok(TomlValue::Bool(self.parse_bool()?)),
+            Some(other) => Err(format!(
+                "line {}: unexpected character {:?} at start of value",
+                self.line, other
+            )),
+            None => Err(format!(
+                "line {}: expected value, found end of input",
+                self.line
+            )),
+        }
+    }
+
+    fn parse_basic_string(&mut self) -> Result<String, String> {
+        let start_line = self.line;
+        debug_assert_eq!(self.peek(), Some('"'));
+        self.bump();
+
+        let mut out = String::new();
+        while let Some(ch) = self.bump() {
+            match ch {
+                '"' => return Ok(out),
+                '\\' => match self.bump() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        return Err(format!(
+                            "line {}: unsupported escape sequence '\\{}'",
+                            self.line, other
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "line {start_line}: unterminated escape sequence in string"
+                        ));
+                    }
+                },
+                '\n' => {
+                    return Err(format!("line {start_line}: unterminated string literal"));
+                }
+                other => out.push(other),
+            }
+        }
+
+        Err(format!("line {start_line}: unterminated string literal"))
+    }
+
+    fn parse_literal_string(&mut self) -> Result<String, String> {
+        let start_line = self.line;
+        debug_assert_eq!(self.peek(), Some('\''));
+        self.bump();
+
+        let mut out = String::new();
+        while let Some(ch) = self.bump() {
+            match ch {
+                '\'' => return Ok(out),
+                '\n' => {
+                    return Err(format!(
+                        "line {start_line}: unterminated single-quoted string literal"
+                    ));
+                }
+                other => out.push(other),
+            }
+        }
+
+        Err(format!(
+            "line {start_line}: unterminated single-quoted string literal"
+        ))
+    }
+
+    fn parse_string_array(&mut self) -> Result<Vec<String>, String> {
+        let start_line = self.line;
+        debug_assert_eq!(self.peek(), Some('['));
+        self.bump();
+
+        let mut items = Vec::new();
+        loop {
+            self.skip_ws_and_comments();
+            match self.peek() {
+                Some(']') => {
+                    self.bump();
+                    return Ok(items);
+                }
+                Some('"') => items.push(self.parse_basic_string()?),
+                Some('\'') => items.push(self.parse_literal_string()?),
+                Some(other) => {
+                    return Err(format!(
+                        "line {}: expected string or ']' in array, found {:?}",
+                        self.line, other
+                    ));
+                }
+                None => {
+                    return Err(format!("line {start_line}: unterminated array"));
+                }
+            }
+
+            self.skip_ws_and_comments();
+            match self.peek() {
+                Some(',') => {
+                    self.bump();
+                }
+                Some(']') => {
+                    self.bump();
+                    return Ok(items);
+                }
+                Some(other) => {
+                    return Err(format!(
+                        "line {}: expected ',' or ']' after array element, found {:?}",
+                        self.line, other
+                    ));
+                }
+                None => {
+                    return Err(format!("line {start_line}: unterminated array"));
+                }
+            }
+        }
+    }
+
+    fn parse_u64(&mut self) -> Result<u64, String> {
+        let start_line = self.line;
+        let start = self.pos;
+        while let Some(ch) = self.peek() {
+            if ch.is_ascii_digit() || ch == '_' {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        let raw = &self.src[start..self.pos];
+        let cleaned: String = raw.chars().filter(|&c| c != '_').collect();
+        cleaned
+            .parse::<u64>()
+            .map_err(|err| format!("line {start_line}: invalid integer '{raw}': {err}"))
+    }
+
+    fn parse_bool(&mut self) -> Result<bool, String> {
+        let start_line = self.line;
+        let start = self.pos;
+        while let Some(ch) = self.peek() {
+            if ch.is_ascii_alphabetic() {
+                self.bump();
+            } else {
+                break;
+            }
+        }
+        match &self.src[start..self.pos] {
+            "true" => Ok(true),
+            "false" => Ok(false),
+            other => Err(format!("line {start_line}: invalid boolean '{other}'")),
+        }
+    }
+}
+
+/// Scans `<plugins_dir>/*/{plugin.toml,plugin.json}` in deterministic sorted order.
+///
+/// Ignores hidden directories (starting with `.`) and skips unreadable or malformed
+/// manifests without crashing, logging warnings to stderr.
+pub fn discover_plugins(plugins_dir: &Path) -> Vec<PluginManifest> {
+    let entries = match std::fs::read_dir(plugins_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(err) => {
+            eprintln!(
+                "vapord: plugins: unable to read directory {}: {err}",
+                plugins_dir.display()
+            );
+            return Vec::new();
+        }
+    };
+
+    let mut subdirs: Vec<PathBuf> = entries
+        .filter_map(|entry| match entry {
+            Ok(entry) => {
+                let path = entry.path();
+                let name = entry.file_name();
+                if name.to_string_lossy().starts_with('.') {
+                    return None;
+                }
+                if path.is_dir() { Some(path) } else { None }
+            }
+            Err(err) => {
+                eprintln!(
+                    "vapord: plugins: error reading entry in {}: {err}",
+                    plugins_dir.display()
+                );
+                None
+            }
+        })
+        .collect();
+
+    subdirs.sort();
+
+    let mut manifests = Vec::new();
+    for dir in subdirs {
+        let toml_path = dir.join("plugin.toml");
+        let json_path = dir.join("plugin.json");
+
+        let (manifest_path, is_toml) = if toml_path.is_file() {
+            (toml_path, true)
+        } else if json_path.is_file() {
+            (json_path, false)
+        } else {
+            continue;
+        };
+
+        let raw = match std::fs::read_to_string(&manifest_path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                eprintln!(
+                    "vapord: plugins: failed reading {}: {err}",
+                    manifest_path.display()
+                );
+                continue;
+            }
+        };
+
+        let parsed = if is_toml {
+            parse_plugin_toml(&raw, manifest_path.clone())
+        } else {
+            parse_plugin_json(&raw, manifest_path.clone())
+        };
+
+        match parsed {
+            Ok(manifest) => manifests.push(manifest),
+            Err(err) => {
+                eprintln!(
+                    "vapord: plugins: skipping malformed manifest {}: {err}",
+                    manifest_path.display()
+                );
+            }
+        }
+    }
+
+    manifests
+}
+
+#[derive(Debug, Clone)]
+struct PluginEntry {
+    manifest: PluginManifest,
+    semaphore: Arc<Semaphore>,
+}
+
+/// Runtime registry of discovered plugins with per-plugin concurrency limits.
+#[derive(Debug, Clone, Default)]
+pub struct PluginRegistry {
+    entries: Vec<PluginEntry>,
+}
+
+impl PluginRegistry {
+    /// Discovers plugins from `plugins_dir` and constructs a registry.
+    pub fn load_from_dir(plugins_dir: &Path) -> Self {
+        Self::from_manifests(discover_plugins(plugins_dir))
+    }
+
+    /// Builds a registry from an explicit list of manifests.
+    pub fn from_manifests(manifests: Vec<PluginManifest>) -> Self {
+        let entries = manifests
+            .into_iter()
+            .map(|manifest| {
+                let permits = manifest.max_concurrency.max(1);
+                PluginEntry {
+                    manifest,
+                    semaphore: Arc::new(Semaphore::new(permits)),
+                }
+            })
+            .collect();
+        Self { entries }
+    }
+
+    /// Returns public `PluginInfo` summaries for all discovered plugins.
+    pub fn list_info(&self) -> Vec<PluginInfo> {
+        self.entries
+            .iter()
+            .map(|entry| entry.manifest.to_info())
+            .collect()
+    }
+
+    /// Finds a plugin manifest by name.
+    pub fn find_by_name(&self, name: &str) -> Option<&PluginManifest> {
+        self.entries
+            .iter()
+            .find(|entry| entry.manifest.name == name)
+            .map(|entry| &entry.manifest)
+    }
+
+    /// Returns the first enabled `"hook"` plugin declaring `capability`.
+    pub fn capability_provider(&self, capability: &str) -> Option<&PluginManifest> {
+        self.entries
+            .iter()
+            .find(|entry| {
+                entry.manifest.enabled
+                    && entry.manifest.mode == "hook"
+                    && entry.manifest.capabilities.iter().any(|c| c == capability)
+            })
+            .map(|entry| &entry.manifest)
+    }
+
+    /// Non-blocking fan-out of a `PoolEvent` to all enabled `"hook"` plugins subscribed
+    /// to `event.event_name()` or `"*"`.
+    pub fn dispatch_event(&self, event: &PoolEvent) {
+        let event_name = event.event_name();
+        let matching: Vec<PluginEntry> = self
+            .entries
+            .iter()
+            .filter(|entry| {
+                entry.manifest.enabled
+                    && entry.manifest.mode == "hook"
+                    && entry
+                        .manifest
+                        .events
+                        .iter()
+                        .any(|e| e == event_name || e == "*")
+            })
+            .cloned()
+            .collect();
+
+        if matching.is_empty() {
+            return;
+        }
+
+        let payload = match serde_json::to_string(event) {
+            Ok(json) => json,
+            Err(err) => {
+                eprintln!("vapord: plugins: failed serializing event '{event_name}': {err}");
+                return;
+            }
+        };
+
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            eprintln!(
+                "vapord: plugins: cannot dispatch event '{event_name}' without an active Tokio runtime"
+            );
+            return;
+        };
+
+        for entry in matching {
+            let payload = payload.clone();
+            handle.spawn(async move {
+                let Ok(_permit) = entry.semaphore.acquire_owned().await else {
+                    return;
+                };
+                match run_hook_process(&entry.manifest, &payload).await {
+                    Ok(output) if output.status.success() => {}
+                    Ok(output) => {
+                        let stderr_tail = output.stderr.trim();
+                        if stderr_tail.is_empty() {
+                            eprintln!(
+                                "vapord: plugins: hook '{}' exited with {} on event '{}'",
+                                entry.manifest.name, output.status, event_name
+                            );
+                        } else {
+                            eprintln!(
+                                "vapord: plugins: hook '{}' exited with {} on event '{}': {}",
+                                entry.manifest.name, output.status, event_name, stderr_tail
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        eprintln!(
+                            "vapord: plugins: hook '{}' failed on event '{}': {err}",
+                            entry.manifest.name, event_name
+                        );
+                    }
+                }
+            });
+        }
+    }
+
+    /// Invokes the first enabled `"hook"` plugin providing `capability`, sending `request`
+    /// as JSON on stdin and parsing `PluginActionResponse` from stdout.
+    pub async fn invoke_action(
+        &self,
+        capability: &str,
+        request: &PluginActionRequest,
+    ) -> Result<(String, PluginActionResponse), String> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| {
+                entry.manifest.enabled
+                    && entry.manifest.mode == "hook"
+                    && entry.manifest.capabilities.iter().any(|c| c == capability)
+            })
+            .cloned()
+            .ok_or_else(|| format!("no enabled hook plugin provides capability '{capability}'"))?;
+
+        let payload = serde_json::to_string(request)
+            .map_err(|err| format!("failed serializing plugin action request: {err}"))?;
+
+        let _permit = entry
+            .semaphore
+            .acquire_owned()
+            .await
+            .map_err(|_| format!("plugin '{}' semaphore closed", entry.manifest.name))?;
+
+        let output = run_hook_process(&entry.manifest, &payload).await?;
+        if !output.status.success() {
+            let stderr = output.stderr.trim();
+            return if stderr.is_empty() {
+                Err(format!(
+                    "plugin '{}' exited with {}",
+                    entry.manifest.name, output.status
+                ))
+            } else {
+                Err(format!(
+                    "plugin '{}' exited with {}: {}",
+                    entry.manifest.name, output.status, stderr
+                ))
+            };
+        }
+
+        let response = parse_action_response(&output.stdout).map_err(|err| {
+            format!(
+                "plugin '{}' returned invalid action response: {err}",
+                entry.manifest.name
+            )
+        })?;
+
+        Ok((entry.manifest.name, response))
+    }
+
+    /// Runs a named `"hook"` plugin once with `sample_event` on stdin and returns its
+    /// exit status and stdout summary (used by `vapor plugin test <name>`).
+    pub async fn test_plugin(
+        &self,
+        name: &str,
+        sample_event: &PoolEvent,
+    ) -> Result<String, String> {
+        let entry = self
+            .entries
+            .iter()
+            .find(|entry| entry.manifest.name == name)
+            .cloned()
+            .ok_or_else(|| format!("plugin '{name}' not found"))?;
+
+        if entry.manifest.mode != "hook" {
+            return Err(format!(
+                "plugin '{}' has mode '{}'; only 'hook' plugins can be tested via stdio",
+                entry.manifest.name, entry.manifest.mode
+            ));
+        }
+
+        let payload = serde_json::to_string(sample_event)
+            .map_err(|err| format!("failed serializing sample event: {err}"))?;
+
+        let _permit = entry
+            .semaphore
+            .acquire_owned()
+            .await
+            .map_err(|_| format!("plugin '{}' semaphore closed", entry.manifest.name))?;
+
+        let output = run_hook_process(&entry.manifest, &payload).await?;
+        let stdout = output.stdout.trim();
+        let stderr = output.stderr.trim();
+
+        if !output.status.success() {
+            return if stderr.is_empty() {
+                Err(format!(
+                    "plugin '{}' exited with {}",
+                    entry.manifest.name, output.status
+                ))
+            } else {
+                Err(format!(
+                    "plugin '{}' exited with {}: {}",
+                    entry.manifest.name, output.status, stderr
+                ))
+            };
+        }
+
+        if stdout.is_empty() && stderr.is_empty() {
+            Ok(format!("exit={}", output.status))
+        } else if stderr.is_empty() {
+            Ok(format!("exit={}\n{}", output.status, stdout))
+        } else if stdout.is_empty() {
+            Ok(format!("exit={}\nstderr: {}", output.status, stderr))
+        } else {
+            Ok(format!(
+                "exit={}\n{}\nstderr: {}",
+                output.status, stdout, stderr
+            ))
+        }
+    }
+}
+
+fn parse_action_response(stdout: &str) -> Result<PluginActionResponse, String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Err("empty stdout".to_string());
+    }
+
+    if let Ok(resp) = serde_json::from_str::<PluginActionResponse>(trimmed) {
+        return Ok(resp);
+    }
+
+    if let Some(last_line) = trimmed
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+    {
+        return serde_json::from_str::<PluginActionResponse>(last_line)
+            .map_err(|err| format!("{err} (last line: {last_line:?})"));
+    }
+
+    Err("no JSON response line found on stdout".to_string())
+}
+
+struct ProcessOutput {
+    status: std::process::ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+async fn run_hook_process(
+    manifest: &PluginManifest,
+    stdin_payload: &str,
+) -> Result<ProcessOutput, String> {
+    let (program, args) = manifest
+        .command
+        .split_first()
+        .ok_or_else(|| format!("plugin '{}' has empty command", manifest.name))?;
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|err| format!("failed spawning '{}': {err}", program))?;
+
+    let child_stdin = child.stdin.take();
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
+
+    let timeout = Duration::from_secs(manifest.timeout_secs.max(1));
+    let io_and_wait = async {
+        let write_stdin = async {
+            if let Some(mut stdin) = child_stdin {
+                let mut buf = Vec::with_capacity(stdin_payload.len() + 1);
+                buf.extend_from_slice(stdin_payload.as_bytes());
+                buf.push(b'\n');
+                if let Err(err) = stdin.write_all(&buf).await
+                    && err.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    return Err(format!("failed writing stdin: {err}"));
+                }
+                let _ = stdin.shutdown().await;
+                drop(stdin);
+            }
+            Ok::<(), String>(())
+        };
+
+        let read_stdout = async {
+            let mut buf = Vec::new();
+            if let Some(mut stdout) = child_stdout {
+                stdout
+                    .read_to_end(&mut buf)
+                    .await
+                    .map_err(|err| format!("failed reading stdout: {err}"))?;
+            }
+            Ok::<Vec<u8>, String>(buf)
+        };
+
+        let read_stderr = async {
+            let mut buf = Vec::new();
+            if let Some(mut stderr) = child_stderr {
+                stderr
+                    .read_to_end(&mut buf)
+                    .await
+                    .map_err(|err| format!("failed reading stderr: {err}"))?;
+            }
+            Ok::<Vec<u8>, String>(buf)
+        };
+
+        let (stdin_res, stdout_res, stderr_res, status_res) =
+            tokio::join!(write_stdin, read_stdout, read_stderr, child.wait());
+
+        stdin_res?;
+        let stdout_bytes = stdout_res?;
+        let stderr_bytes = stderr_res?;
+        let status = status_res.map_err(|err| format!("failed waiting on process: {err}"))?;
+
+        Ok::<ProcessOutput, String>(ProcessOutput {
+            status,
+            stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+            stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        })
+    };
+
+    match tokio::time::timeout(timeout, io_and_wait).await {
+        Ok(result) => result,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(format!(
+                "plugin '{}' timed out after {}s",
+                manifest.name,
+                timeout.as_secs()
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use vapor_proto::{
+        AccountId, AccountReadiness, AccountRecord, ClaimResetStatus, ProviderKind, SessionId,
+    };
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(prefix: &str) -> Self {
+            let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "vapord-plugins-{prefix}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temp dir");
+            Self { path }
+        }
+
+        fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_executable_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, body).expect("write script");
+        let mut perms = std::fs::metadata(path).expect("metadata").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).expect("chmod +x");
+    }
+
+    fn sample_account() -> AccountRecord {
+        AccountRecord {
+            id: AccountId("claude-1".to_string()),
+            label: "Claude One".to_string(),
+            provider: ProviderKind::Claude,
+            pinned_host: None,
+            config_dir: Some("/tmp/claude-1".to_string()),
+            readiness: AccountReadiness::Limited {
+                resets_at_secs: Some(1_700_000_000),
+                reason: "rate limit".to_string(),
+            },
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        }
+    }
+
+    #[test]
+    fn parse_toml_valid_full_manifest_with_comments() {
+        let raw = r#"
+# Claude reset claimer plugin
+name = "claude-reset"
+command = [
+    "vapor-plugin-claude-reset", # binary name
+    "--profile", "claude#1",     # hash inside string is preserved
+]
+mode = "hook" # per-event/action stdio JSON
+events = ["reset_eligible"]
+capabilities = ["claim_reset:claude"]
+timeout_secs = 240
+max_concurrency = 2
+enabled = true
+"#;
+        let path = PathBuf::from("/tmp/claude-reset/plugin.toml");
+        let manifest = parse_plugin_toml(raw, path.clone()).expect("valid toml");
+
+        assert_eq!(manifest.name, "claude-reset");
+        assert_eq!(
+            manifest.command,
+            vec!["vapor-plugin-claude-reset", "--profile", "claude#1"]
+        );
+        assert_eq!(manifest.mode, "hook");
+        assert_eq!(manifest.events, vec!["reset_eligible"]);
+        assert_eq!(manifest.capabilities, vec!["claim_reset:claude"]);
+        assert_eq!(manifest.timeout_secs, 240);
+        assert_eq!(manifest.max_concurrency, 2);
+        assert!(manifest.enabled);
+        assert_eq!(manifest.manifest_path, path);
+
+        let info = manifest.to_info();
+        assert_eq!(info.name, "claude-reset");
+        assert_eq!(info.manifest_path, "/tmp/claude-reset/plugin.toml");
+        assert!(info.enabled);
+    }
+
+    #[test]
+    fn parse_toml_applies_defaults() {
+        let raw = r#"
+name = "tokscale"
+command = ["tokscale-hook"]
+"#;
+        let manifest =
+            parse_plugin_toml(raw, PathBuf::from("/tmp/tokscale/plugin.toml")).expect("valid");
+        assert_eq!(manifest.mode, "hook");
+        assert!(manifest.events.is_empty());
+        assert!(manifest.capabilities.is_empty());
+        assert_eq!(manifest.timeout_secs, DEFAULT_TIMEOUT_SECS);
+        assert_eq!(manifest.max_concurrency, DEFAULT_MAX_CONCURRENCY);
+        assert!(manifest.enabled);
+    }
+
+    #[test]
+    fn parse_toml_rejects_missing_and_malformed_fields() {
+        let path = PathBuf::from("/tmp/bad/plugin.toml");
+
+        // Missing name
+        assert!(parse_plugin_toml(r#"command = ["echo"]"#, path.clone()).is_err());
+
+        // Missing command
+        assert!(parse_plugin_toml(r#"name = "x""#, path.clone()).is_err());
+
+        // Empty command array
+        assert!(parse_plugin_toml("name = \"x\"\ncommand = []\n", path.clone()).is_err());
+
+        // Invalid mode
+        assert!(
+            parse_plugin_toml(
+                "name = \"x\"\ncommand = [\"echo\"]\nmode = \"rpc\"\n",
+                path.clone()
+            )
+            .is_err()
+        );
+
+        // Unterminated quote
+        assert!(
+            parse_plugin_toml(
+                "name = \"unterminated\ncommand = [\"echo\"]\n",
+                path.clone()
+            )
+            .is_err()
+        );
+
+        // Unterminated array
+        assert!(parse_plugin_toml("name = \"x\"\ncommand = [\"echo\"\n", path.clone()).is_err());
+
+        // Non-string in array
+        assert!(parse_plugin_toml("name = \"x\"\ncommand = [123]\n", path.clone()).is_err());
+
+        // Wrong type for integer
+        assert!(
+            parse_plugin_toml(
+                "name = \"x\"\ncommand = [\"echo\"]\ntimeout_secs = \"fast\"\n",
+                path.clone()
+            )
+            .is_err()
+        );
+
+        // Trailing garbage
+        assert!(
+            parse_plugin_toml(
+                "name = \"x\"\ncommand = [\"echo\"]\nenabled = true junk\n",
+                path
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn discover_plugins_loads_toml_and_json_and_skips_invalid_and_hidden() {
+        let tmp = TempDir::new("discover");
+        let root = tmp.path();
+
+        // 1. Valid plugin.toml
+        let p_toml = root.join("alpha");
+        std::fs::create_dir_all(&p_toml).unwrap();
+        std::fs::write(
+            p_toml.join("plugin.toml"),
+            r#"
+name = "alpha-observer"
+command = ["alpha-bin"]
+events = ["session_ended"]
+enabled = true
+"#,
+        )
+        .unwrap();
+
+        // 2. Valid plugin.json
+        let p_json = root.join("beta");
+        std::fs::create_dir_all(&p_json).unwrap();
+        std::fs::write(
+            p_json.join("plugin.json"),
+            r#"{
+  "name": "beta-claimer",
+  "command": ["beta-bin"],
+  "capabilities": ["claim_reset:claude"],
+  "timeout_secs": 30,
+  "enabled": true
+}"#,
+        )
+        .unwrap();
+
+        // 3. Disabled plugin
+        let p_disabled = root.join("gamma-disabled");
+        std::fs::create_dir_all(&p_disabled).unwrap();
+        std::fs::write(
+            p_disabled.join("plugin.toml"),
+            r#"
+name = "gamma-disabled"
+command = ["gamma-bin"]
+capabilities = ["claim_reset:claude"]
+events = ["session_ended"]
+enabled = false
+"#,
+        )
+        .unwrap();
+
+        // 4. Malformed manifest (must be skipped cleanly)
+        let p_bad = root.join("delta-broken");
+        std::fs::create_dir_all(&p_bad).unwrap();
+        std::fs::write(p_bad.join("plugin.toml"), "name = \"broken\n").unwrap();
+
+        // 5. Hidden directory (must be ignored)
+        let p_hidden = root.join(".hidden-plugin");
+        std::fs::create_dir_all(&p_hidden).unwrap();
+        std::fs::write(
+            p_hidden.join("plugin.toml"),
+            "name = \"hidden\"\ncommand = [\"hidden-bin\"]\n",
+        )
+        .unwrap();
+
+        let discovered = discover_plugins(root);
+        let names: Vec<&str> = discovered.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["alpha-observer", "beta-claimer", "gamma-disabled"]
+        );
+
+        let registry = PluginRegistry::from_manifests(discovered);
+        assert_eq!(registry.list_info().len(), 3);
+        assert_eq!(
+            registry
+                .capability_provider("claim_reset:claude")
+                .map(|m| m.name.as_str()),
+            Some("beta-claimer")
+        );
+        assert!(registry.find_by_name("gamma-disabled").is_some());
+        assert_eq!(
+            default_plugins_dir(Path::new("/Users/tester")),
+            PathBuf::from("/Users/tester/.config/vapor/plugins")
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn observer_plugin_receives_exact_session_ended_json() {
+        let tmp = TempDir::new("observer");
+        let script = tmp.path().join("tokscale-mock.sh");
+        let proof_file = tmp.path().join("proof.json");
+
+        write_executable_script(
+            &script,
+            &format!("#!/bin/sh\ncat > '{}'\n", proof_file.display()),
+        );
+
+        let manifest = PluginManifest {
+            name: "tokscale".to_string(),
+            command: vec![script.display().to_string()],
+            mode: "hook".to_string(),
+            events: vec!["session_ended".to_string()],
+            capabilities: Vec::new(),
+            timeout_secs: 10,
+            max_concurrency: 1,
+            enabled: true,
+            manifest_path: tmp.path().join("plugin.toml"),
+        };
+        let registry = PluginRegistry::from_manifests(vec![manifest]);
+
+        let event = PoolEvent::SessionEnded {
+            session_id: SessionId("sess-42".to_string()),
+            account_id: AccountId("claude-1".to_string()),
+            provider: ProviderKind::Claude,
+            cwd: "/Users/bg/src/vapor".to_string(),
+            exit_code: 0,
+            transcript_path: Some("/tmp/transcript.jsonl".to_string()),
+            duration_secs: 125,
+        };
+
+        registry.dispatch_event(&event);
+
+        // Wait for async hook task to write the proof file.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut received = None;
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(contents) = std::fs::read_to_string(&proof_file)
+                && !contents.trim().is_empty()
+            {
+                received = Some(contents);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let raw = received.expect("observer plugin should write proof file");
+        let decoded: PoolEvent = serde_json::from_str(raw.trim()).expect("valid PoolEvent JSON");
+        assert_eq!(decoded, event);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn capability_plugin_handles_claim_reset_and_diagnostic_stdout() {
+        let tmp = TempDir::new("capability");
+        let script = tmp.path().join("claude-reset-mock.sh");
+        let seen_req = tmp.path().join("seen_req.json");
+
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\ncat > '{}'\necho 'diagnostic: opening browser'\necho '{{\"status\":\"submitted\",\"reason\":\"clicked claim\",\"claim_url\":\"https://claude.ai/reset\"}}'\n",
+                seen_req.display()
+            ),
+        );
+
+        let manifest = PluginManifest {
+            name: "claude-reset".to_string(),
+            command: vec![script.display().to_string()],
+            mode: "hook".to_string(),
+            events: Vec::new(),
+            capabilities: vec!["claim_reset:claude".to_string()],
+            timeout_secs: 10,
+            max_concurrency: 1,
+            enabled: true,
+            manifest_path: tmp.path().join("plugin.toml"),
+        };
+        let registry = PluginRegistry::from_manifests(vec![manifest]);
+
+        let req = PluginActionRequest::ClaimReset {
+            idempotency_key: "idem-123".to_string(),
+            account: sample_account(),
+            claim_url: Some("https://claude.ai/reset".to_string()),
+        };
+
+        let (plugin_name, resp) = registry
+            .invoke_action("claim_reset:claude", &req)
+            .await
+            .expect("invoke_action succeeds");
+
+        assert_eq!(plugin_name, "claude-reset");
+        assert_eq!(resp.status, ClaimResetStatus::Submitted);
+        assert_eq!(resp.reason.as_deref(), Some("clicked claim"));
+        assert_eq!(resp.claim_url.as_deref(), Some("https://claude.ai/reset"));
+
+        let captured = std::fs::read_to_string(&seen_req).expect("read captured request");
+        let decoded_req: PluginActionRequest =
+            serde_json::from_str(captured.trim()).expect("valid PluginActionRequest");
+        assert_eq!(decoded_req, req);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn slow_plugin_is_killed_on_timeout() {
+        let tmp = TempDir::new("timeout");
+        let script = tmp.path().join("slow-plugin.sh");
+
+        write_executable_script(&script, "#!/bin/sh\nexec sleep 30\n");
+
+        let manifest = PluginManifest {
+            name: "slow-claimer".to_string(),
+            command: vec![script.display().to_string()],
+            mode: "hook".to_string(),
+            events: Vec::new(),
+            capabilities: vec!["claim_reset:claude".to_string()],
+            timeout_secs: 1,
+            max_concurrency: 1,
+            enabled: true,
+            manifest_path: tmp.path().join("plugin.toml"),
+        };
+        let registry = PluginRegistry::from_manifests(vec![manifest]);
+
+        let req = PluginActionRequest::ClaimReset {
+            idempotency_key: "idem-timeout".to_string(),
+            account: sample_account(),
+            claim_url: None,
+        };
+
+        let started = tokio::time::Instant::now();
+        let err = registry
+            .invoke_action("claim_reset:claude", &req)
+            .await
+            .expect_err("slow plugin must time out");
+        let elapsed = started.elapsed();
+
+        assert!(
+            err.contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "timeout should kill promptly, elapsed: {elapsed:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn max_concurrency_serializes_parallel_invocations() {
+        let tmp = TempDir::new("concurrency");
+        let script = tmp.path().join("serial-plugin.sh");
+        let lock_dir = tmp.path().join("active.lock");
+        let overlap_flag = tmp.path().join("overlap.txt");
+
+        // `mkdir` is atomic on POSIX: if two invocations run concurrently, the second
+        // `mkdir` fails and records an overlap marker.
+        write_executable_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+cat >/dev/null
+if ! mkdir '{}' 2>/dev/null; then
+    echo overlap >> '{}'
+fi
+sleep 0.2
+rmdir '{}' 2>/dev/null || true
+echo '{{"status":"submitted"}}'
+"#,
+                lock_dir.display(),
+                overlap_flag.display(),
+                lock_dir.display()
+            ),
+        );
+
+        let manifest = PluginManifest {
+            name: "serial-claimer".to_string(),
+            command: vec![script.display().to_string()],
+            mode: "hook".to_string(),
+            events: Vec::new(),
+            capabilities: vec!["claim_reset:claude".to_string()],
+            timeout_secs: 10,
+            max_concurrency: 1,
+            enabled: true,
+            manifest_path: tmp.path().join("plugin.toml"),
+        };
+        let registry = Arc::new(PluginRegistry::from_manifests(vec![manifest]));
+
+        let req1 = PluginActionRequest::ClaimReset {
+            idempotency_key: "k1".to_string(),
+            account: sample_account(),
+            claim_url: None,
+        };
+        let req2 = PluginActionRequest::ClaimReset {
+            idempotency_key: "k2".to_string(),
+            account: sample_account(),
+            claim_url: None,
+        };
+
+        let r1 = registry.clone();
+        let r2 = registry.clone();
+        let (res1, res2) = tokio::join!(
+            async move { r1.invoke_action("claim_reset:claude", &req1).await },
+            async move { r2.invoke_action("claim_reset:claude", &req2).await },
+        );
+
+        assert!(res1.is_ok(), "first invocation failed: {res1:?}");
+        assert!(res2.is_ok(), "second invocation failed: {res2:?}");
+        assert!(
+            !overlap_flag.exists(),
+            "max_concurrency = 1 should prevent concurrent execution"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_plugin_runs_named_hook_and_returns_stdout_summary() {
+        let tmp = TempDir::new("test_plugin");
+        let script = tmp.path().join("echo-hook.sh");
+
+        write_executable_script(&script, "#!/bin/sh\ncat\n");
+
+        let manifest = PluginManifest {
+            name: "echo-hook".to_string(),
+            command: vec![script.display().to_string()],
+            mode: "hook".to_string(),
+            events: vec!["*".to_string()],
+            capabilities: Vec::new(),
+            timeout_secs: 10,
+            max_concurrency: 1,
+            enabled: true,
+            manifest_path: tmp.path().join("plugin.toml"),
+        };
+        let registry = PluginRegistry::from_manifests(vec![manifest]);
+
+        let sample = PoolEvent::ResetEligible {
+            account_id: AccountId("claude-1".to_string()),
+            provider: ProviderKind::Claude,
+            claim_url: Some("https://claude.ai/reset".to_string()),
+        };
+
+        let summary = registry
+            .test_plugin("echo-hook", &sample)
+            .await
+            .expect("test_plugin succeeds");
+
+        assert!(summary.contains("exit="), "unexpected summary: {summary}");
+        assert!(
+            summary.contains("\"type\":\"reset_eligible\""),
+            "expected echoed event JSON in summary: {summary}"
+        );
+    }
+}

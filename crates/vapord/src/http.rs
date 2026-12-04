@@ -3,8 +3,8 @@
 use std::future::Future;
 use std::io;
 
-use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
+use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -12,7 +12,8 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
 use vapor_proto::{
-    AccountRecord, AcquireLeaseRequest, HandoffReceipt, Lease, LeaseToken, PoolEvent, PoolSnapshot,
+    AccountId, AccountRecord, AcquireLeaseRequest, ClaimResetResponse, EmitEventRequest,
+    HandoffReceipt, Lease, LeaseToken, PluginInfo, PoolEvent, PoolSnapshot,
 };
 
 use crate::state::DaemonState;
@@ -57,11 +58,15 @@ pub fn router(state: DaemonState) -> Router {
         .route("/v1/health", get(health))
         .route("/v1/snapshot", get(snapshot))
         .route("/v1/accounts", post(upsert_account))
+        .route("/v1/accounts/{id}/claim-reset", post(claim_reset))
         .route("/v1/leases/acquire", post(acquire_lease))
         .route("/v1/leases/renew", post(renew_lease))
         .route("/v1/leases/release", post(release_lease))
         .route("/v1/handoffs", post(commit_handoff))
         .route("/v1/probe", post(probe_usage))
+        .route("/v1/plugins", get(list_plugins))
+        .route("/v1/plugins/{name}/test", post(test_plugin))
+        .route("/v1/events/emit", post(emit_event))
         .route("/v1/events", get(events_ws))
         .with_state(state)
 }
@@ -177,6 +182,47 @@ async fn probe_usage(
         .await
         .map(Json)
         .map_err(internal_error)
+}
+
+async fn claim_reset(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+) -> Result<Json<ClaimResetResponse>, (StatusCode, String)> {
+    state
+        .claim_reset(&AccountId(id))
+        .await
+        .map(Json)
+        .map_err(internal_error)
+}
+
+async fn list_plugins(State(state): State<DaemonState>) -> Json<Vec<PluginInfo>> {
+    Json(state.list_plugins())
+}
+
+async fn test_plugin(
+    State(state): State<DaemonState>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    state
+        .test_plugin(&name)
+        .await
+        .map(|output| Json(serde_json::json!({ "output": output })))
+        .map_err(|err| {
+            let status = if err.contains("not found") {
+                StatusCode::NOT_FOUND
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            (status, err)
+        })
+}
+
+async fn emit_event(
+    State(state): State<DaemonState>,
+    Json(req): Json<EmitEventRequest>,
+) -> StatusCode {
+    state.emit_event(req.event);
+    StatusCode::NO_CONTENT
 }
 
 async fn events_ws(ws: WebSocketUpgrade, State(state): State<DaemonState>) -> Response {

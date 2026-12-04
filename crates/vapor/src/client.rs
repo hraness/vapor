@@ -7,14 +7,16 @@ use std::fs;
 use std::io;
 use std::net::TcpStream as StdTcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use vapor_core::contracts::{PoolTransport, RoutingPolicy};
 use vapor_core::lease::PoolLedger;
 use vapor_proto::{
-    AccountRecord, AcquireLeaseRequest, HandoffReceipt, Lease, LeaseToken, PoolSnapshot,
+    AccountId, AccountRecord, AcquireLeaseRequest, ClaimResetResponse, ClaimResetStatus,
+    EmitEventRequest, HandoffReceipt, Lease, LeaseToken, PluginInfo, PoolEvent, PoolSnapshot,
+    ProviderKind,
 };
 
 #[cfg(unix)]
@@ -348,10 +350,10 @@ impl PoolTransport for LocalPoolStore {
 }
 
 /// Client for `vapord` over HTTP/1.1 (TCP or Unix socket) with optional local fallback.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct VaporClient {
     endpoint: Option<DaemonEndpoint>,
-    fallback: Option<LocalPoolStore>,
+    fallback: Option<Arc<LocalPoolStore>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -379,7 +381,7 @@ impl VaporClient {
         let fallback = LocalPoolStore::open(LocalPoolStore::default_path())?;
         Ok(Self {
             endpoint: Some(endpoint),
-            fallback: Some(fallback),
+            fallback: Some(Arc::new(fallback)),
         })
     }
 
@@ -388,7 +390,7 @@ impl VaporClient {
         let endpoint = DaemonEndpoint::parse(daemon_url)?;
         Ok(Self {
             endpoint: Some(endpoint),
-            fallback,
+            fallback: fallback.map(Arc::new),
         })
     }
 
@@ -396,7 +398,7 @@ impl VaporClient {
     pub fn standalone(local: LocalPoolStore) -> Self {
         Self {
             endpoint: None,
-            fallback: Some(local),
+            fallback: Some(Arc::new(local)),
         }
     }
 
@@ -619,6 +621,192 @@ impl VaporClient {
                 .record_handoff(receipt.clone())
         }
     }
+
+    /// Requests an earned-reset claim for `account_id` (`POST /v1/accounts/{id}/claim-reset`).
+    ///
+    /// In standalone mode or when `vapord` is unreachable, returns a `ClaimResetResponse`
+    /// with `ClaimResetStatus::Unavailable` and reason `"vapord daemon not reachable"`.
+    pub async fn claim_reset(&self, account_id: &AccountId) -> Result<ClaimResetResponse, String> {
+        let Some(ep) = &self.endpoint else {
+            return Ok(self.unavailable_claim_reset(account_id));
+        };
+        let path = format!(
+            "/v1/accounts/{}/claim-reset",
+            encode_path_segment(&account_id.0)
+        );
+        match http_request_async(ep, "POST", &path, None).await {
+            Ok(resp) if (200..300).contains(&resp.status) => serde_json::from_slice(&resp.body)
+                .map_err(|e| format!("invalid claim-reset JSON from vapord: {e}")),
+            Ok(resp) => Err(format!("vapord {path} returned HTTP {}", resp.status)),
+            Err(_) => Ok(self.unavailable_claim_reset(account_id)),
+        }
+    }
+
+    /// Synchronous wrapper for `claim_reset` (used by blocking PTY loops without a Tokio runtime).
+    pub fn claim_reset_sync(&self, account_id: &AccountId) -> Result<ClaimResetResponse, String> {
+        let Some(ep) = &self.endpoint else {
+            return Ok(self.unavailable_claim_reset(account_id));
+        };
+        let path = format!(
+            "/v1/accounts/{}/claim-reset",
+            encode_path_segment(&account_id.0)
+        );
+        match http_request_sync(ep, "POST", &path, None) {
+            Ok(resp) if (200..300).contains(&resp.status) => serde_json::from_slice(&resp.body)
+                .map_err(|e| format!("invalid claim-reset JSON from vapord: {e}")),
+            Ok(resp) => Err(format!("vapord {path} returned HTTP {}", resp.status)),
+            Err(_) => Ok(self.unavailable_claim_reset(account_id)),
+        }
+    }
+
+    /// Lists discovered lifecycle plugins (`GET /v1/plugins`).
+    ///
+    /// Returns an empty list if `vapord` is unreachable or not configured.
+    pub async fn list_plugins(&self) -> Result<Vec<PluginInfo>, String> {
+        let Some(ep) = &self.endpoint else {
+            return Ok(Vec::new());
+        };
+        match http_request_async(ep, "GET", "/v1/plugins", None).await {
+            Ok(resp) if (200..300).contains(&resp.status) => parse_plugin_list(&resp.body),
+            Ok(resp) => Err(format!("vapord /v1/plugins returned HTTP {}", resp.status)),
+            Err(_) => Ok(Vec::new()),
+        }
+    }
+
+    /// Runs a synthetic test dispatch against a plugin (`POST /v1/plugins/{name}/test`)
+    /// and returns the `"output"` field from the JSON response.
+    pub async fn test_plugin(&self, name: &str) -> Result<String, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .ok_or_else(|| "vapord daemon not reachable".to_string())?;
+        let path = format!("/v1/plugins/{}/test", encode_path_segment(name));
+        let resp = http_request_async(ep, "POST", &path, None).await?;
+        if !(200..300).contains(&resp.status) {
+            let detail = String::from_utf8_lossy(&resp.body);
+            let detail = detail.trim();
+            return if detail.is_empty() {
+                Err(format!("vapord {path} returned HTTP {}", resp.status))
+            } else {
+                Err(format!(
+                    "vapord {path} returned HTTP {}: {detail}",
+                    resp.status
+                ))
+            };
+        }
+        let val: serde_json::Value = serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("invalid plugin test JSON from vapord: {e}"))?;
+        if let Some(output) = val.get("output").and_then(serde_json::Value::as_str) {
+            Ok(output.to_string())
+        } else {
+            serde_json::to_string_pretty(&val)
+                .map_err(|e| format!("failed to format plugin test response: {e}"))
+        }
+    }
+
+    /// Publishes a lifecycle `PoolEvent` to `vapord` (`POST /v1/events/emit`).
+    ///
+    /// Best-effort no-op if `vapord` is unreachable or not configured.
+    pub async fn emit_event(&self, event: &PoolEvent) -> Result<(), String> {
+        let Some(ep) = &self.endpoint else {
+            return Ok(());
+        };
+        let payload = EmitEventRequest {
+            event: event.clone(),
+        };
+        let body = serde_json::to_vec(&payload)
+            .map_err(|e| format!("failed to serialize pool event: {e}"))?;
+        match http_request_async(ep, "POST", "/v1/events/emit", Some(&body)).await {
+            Ok(resp) if (200..300).contains(&resp.status) => Ok(()),
+            Ok(resp) => Err(format!(
+                "vapord /v1/events/emit returned HTTP {}",
+                resp.status
+            )),
+            Err(_) => Ok(()),
+        }
+    }
+
+    /// Synchronous best-effort wrapper for `emit_event`.
+    pub fn emit_event_sync(&self, event: &PoolEvent) -> Result<(), String> {
+        let Some(ep) = &self.endpoint else {
+            return Ok(());
+        };
+        let payload = EmitEventRequest {
+            event: event.clone(),
+        };
+        let body = serde_json::to_vec(&payload)
+            .map_err(|e| format!("failed to serialize pool event: {e}"))?;
+        match http_request_sync(ep, "POST", "/v1/events/emit", Some(&body)) {
+            Ok(resp) if (200..300).contains(&resp.status) => Ok(()),
+            Ok(resp) => Err(format!(
+                "vapord /v1/events/emit returned HTTP {}",
+                resp.status
+            )),
+            Err(_) => Ok(()),
+        }
+    }
+
+    fn unavailable_claim_reset(&self, account_id: &AccountId) -> ClaimResetResponse {
+        let provider = self
+            .fallback
+            .as_ref()
+            .and_then(|fb| fb.list_accounts().ok())
+            .and_then(|accounts| {
+                accounts
+                    .into_iter()
+                    .find(|a| &a.id == account_id)
+                    .map(|a| a.provider)
+            })
+            .unwrap_or_else(|| infer_provider_from_id(&account_id.0));
+        ClaimResetResponse {
+            account_id: account_id.clone(),
+            provider,
+            status: ClaimResetStatus::Unavailable,
+            reason: Some("vapord daemon not reachable".to_string()),
+            claim_url: None,
+            source: "local".to_string(),
+        }
+    }
+}
+
+fn infer_provider_from_id(id: &str) -> ProviderKind {
+    let lower = id.to_ascii_lowercase();
+    if lower.starts_with("codex") {
+        ProviderKind::Codex
+    } else if lower.starts_with("agy") || lower.starts_with("antigravity") {
+        ProviderKind::Antigravity
+    } else {
+        ProviderKind::Claude
+    }
+}
+
+fn encode_path_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        let safe = byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~' | b':');
+        if safe {
+            out.push(byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn parse_plugin_list(body: &[u8]) -> Result<Vec<PluginInfo>, String> {
+    if body.is_empty() {
+        return Ok(Vec::new());
+    }
+    if let Ok(list) = serde_json::from_slice::<Vec<PluginInfo>>(body) {
+        return Ok(list);
+    }
+    #[derive(Deserialize)]
+    struct PluginListWrapper {
+        plugins: Vec<PluginInfo>,
+    }
+    serde_json::from_slice::<PluginListWrapper>(body)
+        .map(|w| w.plugins)
+        .map_err(|e| format!("invalid plugins JSON from vapord: {e}"))
 }
 
 impl PoolTransport for VaporClient {
@@ -1167,6 +1355,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn new_endpoints_fallback_gracefully_in_standalone_and_offline_modes() {
+        let local = LocalPoolStore::in_memory();
+        let mut codex_acc = sample_account("codex:work");
+        codex_acc.provider = ProviderKind::Codex;
+        local.upsert_account(codex_acc).unwrap();
+
+        let standalone = VaporClient::standalone(local);
+        let claim = standalone
+            .claim_reset(&AccountId("codex:work".into()))
+            .await
+            .unwrap();
+        assert_eq!(claim.status, ClaimResetStatus::Unavailable);
+        assert_eq!(claim.provider, ProviderKind::Codex);
+        assert_eq!(claim.reason.as_deref(), Some("vapord daemon not reachable"));
+
+        assert!(standalone.list_plugins().await.unwrap().is_empty());
+        assert!(standalone.test_plugin("tokscale").await.is_err());
+        standalone
+            .emit_event(&PoolEvent::LimitHit {
+                session_id: SessionId("s1".into()),
+                account_id: AccountId("codex:work".into()),
+                provider: ProviderKind::Codex,
+                reason: "limit".into(),
+            })
+            .await
+            .unwrap();
+
+        // Offline daemon endpoint (port 1 unreachable) also falls back cleanly.
+        let offline = VaporClient::new("http://127.0.0.1:1", None).unwrap();
+        let offline_claim = offline
+            .claim_reset(&AccountId("codex:work".into()))
+            .await
+            .unwrap();
+        assert_eq!(offline_claim.status, ClaimResetStatus::Unavailable);
+        assert_eq!(
+            offline_claim.reason.as_deref(),
+            Some("vapord daemon not reachable")
+        );
+        assert!(offline.list_plugins().await.unwrap().is_empty());
+        offline
+            .emit_event(&PoolEvent::LimitHit {
+                session_id: SessionId("s1".into()),
+                account_id: AccountId("codex:work".into()),
+                provider: ProviderKind::Codex,
+                reason: "limit".into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn tcp_http_client_talks_to_mock_vapord() {
         let listener = match TcpListener::bind("127.0.0.1:0").await {
             Ok(l) => l,
@@ -1186,7 +1425,7 @@ mod tests {
         }
 
         let server = tokio::spawn(async move {
-            for _ in 0..8 {
+            for _ in 0..12 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap();
@@ -1210,6 +1449,16 @@ mod tests {
                         metadata: BTreeMap::new(),
                     };
                     ("200 OK", serde_json::to_string(&snap).unwrap())
+                } else if first_line.starts_with("POST /v1/accounts/codex:a/claim-reset ") {
+                    let resp = ClaimResetResponse {
+                        account_id: AccountId("codex:a".into()),
+                        provider: ProviderKind::Codex,
+                        status: ClaimResetStatus::Restored,
+                        reason: Some("redeemed earned reset".into()),
+                        claim_url: None,
+                        source: "native:codex".into(),
+                    };
+                    ("200 OK", serde_json::to_string(&resp).unwrap())
                 } else if first_line.starts_with("POST /v1/accounts ") {
                     (
                         "200 OK",
@@ -1233,6 +1482,21 @@ mod tests {
                     ("204 No Content", String::new())
                 } else if first_line.starts_with("POST /v1/handoffs ") {
                     ("201 Created", String::new())
+                } else if first_line.starts_with("GET /v1/plugins ") {
+                    let plugins = vec![PluginInfo {
+                        name: "tokscale".into(),
+                        mode: "hook".into(),
+                        events: vec!["session_ended".into()],
+                        capabilities: vec![],
+                        command: vec!["tokscale".into(), "sync".into()],
+                        manifest_path: "/tmp/plugins/tokscale/plugin.toml".into(),
+                        enabled: true,
+                    }];
+                    ("200 OK", serde_json::to_string(&plugins).unwrap())
+                } else if first_line.starts_with("POST /v1/plugins/tokscale/test ") {
+                    ("200 OK", r#"{"output":"synced 42 tokens"}"#.to_string())
+                } else if first_line.starts_with("POST /v1/events/emit ") {
+                    ("202 Accepted", String::new())
                 } else {
                     ("404 Not Found", String::new())
                 };
@@ -1282,6 +1546,31 @@ mod tests {
                 to_account: AccountId("claude:b".into()),
                 to_provider: ProviderKind::Claude,
                 committed_at_secs: 120,
+            })
+            .await
+            .unwrap();
+
+        let claim = client
+            .claim_reset(&AccountId("codex:a".into()))
+            .await
+            .unwrap();
+        assert_eq!(claim.status, ClaimResetStatus::Restored);
+        assert_eq!(claim.source, "native:codex");
+
+        let plugins = client.list_plugins().await.unwrap();
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].name, "tokscale");
+
+        let test_out = client.test_plugin("tokscale").await.unwrap();
+        assert_eq!(test_out, "synced 42 tokens");
+
+        client
+            .emit_event(&PoolEvent::SessionStarted {
+                session_id: SessionId("s1".into()),
+                account_id: AccountId("claude:a".into()),
+                provider: ProviderKind::Claude,
+                cwd: "/tmp".into(),
+                started_at_secs: 100,
             })
             .await
             .unwrap();

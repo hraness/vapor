@@ -206,7 +206,8 @@ pub struct PoolSnapshot {
     pub metadata: BTreeMap<String, String>,
 }
 
-/// Push events streamed over `vapord`'s WebSocket endpoint (`/v1/events`).
+/// Push events streamed over `vapord`'s WebSocket endpoint (`/v1/events`)
+/// and dispatched to subscribed lifecycle plugins.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum PoolEvent {
@@ -217,12 +218,126 @@ pub enum PoolEvent {
         session_id: SessionId,
     },
     AccountUpdated(AccountRecord),
+    UsageObserved {
+        account_id: AccountId,
+        provider: ProviderKind,
+        usage: UsageSnapshot,
+    },
+    SessionStarted {
+        session_id: SessionId,
+        account_id: AccountId,
+        provider: ProviderKind,
+        cwd: String,
+        started_at_secs: u64,
+    },
+    SessionEnded {
+        session_id: SessionId,
+        account_id: AccountId,
+        provider: ProviderKind,
+        cwd: String,
+        exit_code: i32,
+        transcript_path: Option<String>,
+        duration_secs: u64,
+    },
+    LimitHit {
+        session_id: SessionId,
+        account_id: AccountId,
+        provider: ProviderKind,
+        reason: String,
+    },
     HandoffCommitted(HandoffReceipt),
     ResetEligible {
         account_id: AccountId,
         provider: ProviderKind,
         claim_url: Option<String>,
     },
+}
+
+impl PoolEvent {
+    /// Returns the canonical snake_case event name used by plugin manifests (`events = [...]`).
+    pub fn event_name(&self) -> &'static str {
+        match self {
+            Self::Snapshot(_) => "snapshot",
+            Self::LeaseAcquired(_) => "lease_acquired",
+            Self::LeaseReleased { .. } => "lease_released",
+            Self::AccountUpdated(_) => "account_updated",
+            Self::UsageObserved { .. } => "usage_observed",
+            Self::SessionStarted { .. } => "session_started",
+            Self::SessionEnded { .. } => "session_ended",
+            Self::LimitHit { .. } => "limit_hit",
+            Self::HandoffCommitted(_) => "handoff_committed",
+            Self::ResetEligible { .. } => "reset_eligible",
+        }
+    }
+}
+
+/// Outcome of a native or plugin-backed earned-reset claim attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaimResetStatus {
+    /// Quota recovery was directly confirmed by the provider (e.g., Codex RPC).
+    Restored,
+    /// A claim action was submitted (e.g., by an external plugin); `vapord` will
+    /// re-probe natively to verify quota recovery before marking the account Ready.
+    Submitted,
+    /// No reset was claimed (e.g., not offered, session needs sign-in, or transient issue).
+    NotClaimed,
+    /// Provider explicitly reported no earned-reset credit/offer available.
+    NotOffered,
+    /// No native claimer or capability plugin is configured for this provider.
+    Unavailable,
+}
+
+/// Response returned by `POST /v1/accounts/{id}/claim-reset`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimResetResponse {
+    pub account_id: AccountId,
+    pub provider: ProviderKind,
+    pub status: ClaimResetStatus,
+    pub reason: Option<String>,
+    pub claim_url: Option<String>,
+    /// Name of the handler that served the request (e.g., `"native:codex"` or `"plugin:claude-reset"`).
+    pub source: String,
+}
+
+/// Stdin JSON payload sent by `vapord` to a capability plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum PluginActionRequest {
+    ClaimReset {
+        idempotency_key: String,
+        account: AccountRecord,
+        claim_url: Option<String>,
+    },
+}
+
+/// Stdout JSON payload returned by a capability plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginActionResponse {
+    pub status: ClaimResetStatus,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub claim_url: Option<String>,
+}
+
+/// Public summary of a discovered plugin returned by `GET /v1/plugins`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginInfo {
+    pub name: String,
+    pub mode: String,
+    pub events: Vec<String>,
+    pub capabilities: Vec<String>,
+    pub command: Vec<String>,
+    pub manifest_path: String,
+    pub enabled: bool,
+}
+
+/// Request payload for `POST /v1/events/emit` (used by `vapor` CLI to publish
+/// session lifecycle events like `session_started`, `session_ended`, and `limit_hit`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EmitEventRequest {
+    pub event: PoolEvent,
 }
 
 /// Request payload for acquiring a lease from `vapord`.

@@ -3,12 +3,15 @@
 //! - For [`ProviderKind::Antigravity`]: runs `agy usage --json` with a 5-second timeout
 //!   and `AGY_CLI_DISABLE_AUTO_UPDATE=true`, parsing output via
 //!   [`vapor_providers::antigravity::parse_agy_usage_json`].
-//! - For [`ProviderKind::Claude`] and [`ProviderKind::Codex`]: reads optional external
-//!   usage snapshots from `<home_dir>/.config/vapor/usage.json` if present, extracting
-//!   5h/7d percentages and reset timestamps without failing when absent.
+//! - For [`ProviderKind::Claude`]: runs native zero-turn `/usage` probing via
+//!   [`vapor_providers::claude_usage::probe_claude_usage_sync`] (10s timeout), falling
+//!   back to `<home_dir>/.config/vapor/usage.json` if the native probe fails.
+//! - For [`ProviderKind::Codex`]: runs native `app-server` JSON-RPC probing via
+//!   [`vapor_providers::codex_rpc::probe_codex_usage_sync`] (10s timeout), falling
+//!   back to `<home_dir>/.config/vapor/usage.json` if the native probe fails.
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -18,8 +21,11 @@ use vapor_proto::{AccountRecord, BasisPoints, ProviderKind, QuotaWindow, UsageSn
 use vapor_providers::antigravity::{
     FIVE_HOUR_WINDOW_SECS, WEEKLY_WINDOW_SECS, parse_agy_usage_json,
 };
+use vapor_providers::claude_usage::probe_claude_usage_sync;
+use vapor_providers::codex_rpc::probe_codex_usage_sync;
 
 const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const NATIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Probes local usage for enrolled accounts and returns only the accounts whose usage
 /// snapshot was updated.
@@ -29,14 +35,27 @@ pub async fn probe_local_usage(
     now_secs: u64,
 ) -> Vec<AccountRecord> {
     let agy_bin = resolve_agy_bin();
-    probe_local_usage_with_agy_bin(accounts, home_dir, now_secs, &agy_bin).await
+    let claude_bin = resolve_claude_bin();
+    let codex_bin = resolve_codex_bin();
+    probe_local_usage_with_bins(
+        accounts,
+        home_dir,
+        now_secs,
+        &agy_bin,
+        &claude_bin,
+        &codex_bin,
+    )
+    .await
 }
 
-async fn probe_local_usage_with_agy_bin(
+/// Probes local usage using explicit binary paths for Antigravity, Claude, and Codex.
+pub async fn probe_local_usage_with_bins(
     accounts: &[AccountRecord],
     home_dir: &Path,
     now_secs: u64,
     agy_bin: &str,
+    claude_bin: &str,
+    codex_bin: &str,
 ) -> Vec<AccountRecord> {
     let mut updated = Vec::new();
 
@@ -60,10 +79,31 @@ async fn probe_local_usage_with_agy_bin(
                     updated.push(next);
                 }
             }
-            ProviderKind::Claude | ProviderKind::Codex => {
-                if let Some(ref root) = capacity_root
-                    && let Some(usage) = extract_capacity_usage(root, account, now_secs)
-                {
+            ProviderKind::Claude => {
+                let native =
+                    probe_claude_usage_native(claude_bin, account.config_dir.as_deref(), now_secs)
+                        .await;
+                let usage = native.or_else(|| {
+                    capacity_root
+                        .as_ref()
+                        .and_then(|root| extract_capacity_usage(root, account, now_secs))
+                });
+                if let Some(usage) = usage {
+                    let mut next = account.clone();
+                    next.usage = Some(usage);
+                    updated.push(next);
+                }
+            }
+            ProviderKind::Codex => {
+                let native =
+                    probe_codex_usage_native(codex_bin, account.config_dir.as_deref(), now_secs)
+                        .await;
+                let usage = native.or_else(|| {
+                    capacity_root
+                        .as_ref()
+                        .and_then(|root| extract_capacity_usage(root, account, now_secs))
+                });
+                if let Some(usage) = usage {
                     let mut next = account.clone();
                     next.usage = Some(usage);
                     updated.push(next);
@@ -75,7 +115,7 @@ async fn probe_local_usage_with_agy_bin(
     updated
 }
 
-fn resolve_agy_bin() -> String {
+pub(crate) fn resolve_agy_bin() -> String {
     for key in ["VAPOR_AGY_BIN", "OH_AGY_BIN"] {
         if let Ok(val) = std::env::var(key) {
             let trimmed = val.trim();
@@ -85,6 +125,58 @@ fn resolve_agy_bin() -> String {
         }
     }
     "agy".to_string()
+}
+
+pub(crate) fn resolve_claude_bin() -> String {
+    if let Ok(val) = std::env::var("VAPOR_CLAUDE_BIN") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "claude".to_string()
+}
+
+pub(crate) fn resolve_codex_bin() -> String {
+    if let Ok(val) = std::env::var("VAPOR_CODEX_BIN") {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    "codex".to_string()
+}
+
+async fn probe_claude_usage_native(
+    claude_bin: &str,
+    config_dir: Option<&str>,
+    now_secs: u64,
+) -> Option<UsageSnapshot> {
+    let bin = claude_bin.to_string();
+    let cfg = config_dir.map(PathBuf::from);
+    tokio::task::spawn_blocking(move || {
+        probe_claude_usage_sync(&bin, cfg.as_deref(), now_secs, NATIVE_PROBE_TIMEOUT)
+    })
+    .await
+    .ok()?
+    .ok()
+    .map(|report| report.snapshot)
+}
+
+async fn probe_codex_usage_native(
+    codex_bin: &str,
+    config_dir: Option<&str>,
+    now_secs: u64,
+) -> Option<UsageSnapshot> {
+    let bin = codex_bin.to_string();
+    let cfg = config_dir.map(PathBuf::from);
+    tokio::task::spawn_blocking(move || {
+        probe_codex_usage_sync(&bin, cfg.as_deref(), now_secs, NATIVE_PROBE_TIMEOUT)
+    })
+    .await
+    .ok()?
+    .ok()
+    .map(|reading| reading.usage)
 }
 
 async fn probe_antigravity_usage(agy_bin: &str, now_secs: u64) -> Option<UsageSnapshot> {
@@ -618,9 +710,15 @@ mod tests {
             sample_account("codex:unknown", "unknown", ProviderKind::Codex),
         ];
 
-        let updated =
-            probe_local_usage_with_agy_bin(&accounts, &home, 1_700_000_050, "nonexistent-agy")
-                .await;
+        let updated = probe_local_usage_with_bins(
+            &accounts,
+            &home,
+            1_700_000_050,
+            "nonexistent-agy",
+            "nonexistent-claude",
+            "nonexistent-codex",
+        )
+        .await;
         assert_eq!(updated.len(), 2);
 
         let claude = updated
@@ -671,15 +769,29 @@ mod tests {
     async fn missing_or_invalid_capacity_json_is_non_fatal() {
         let home = unique_temp_dir("missing-capacity");
         let accounts = vec![sample_account("claude:a", "a", ProviderKind::Claude)];
-        let updated =
-            probe_local_usage_with_agy_bin(&accounts, &home, 100, "nonexistent-agy").await;
+        let updated = probe_local_usage_with_bins(
+            &accounts,
+            &home,
+            100,
+            "nonexistent-agy",
+            "nonexistent-claude",
+            "nonexistent-codex",
+        )
+        .await;
         assert!(updated.is_empty());
 
         let vapor_cfg = home.join(".config/vapor");
         fs::create_dir_all(&vapor_cfg).unwrap();
         fs::write(vapor_cfg.join("usage.json"), "not json").unwrap();
-        let updated =
-            probe_local_usage_with_agy_bin(&accounts, &home, 100, "nonexistent-agy").await;
+        let updated = probe_local_usage_with_bins(
+            &accounts,
+            &home,
+            100,
+            "nonexistent-agy",
+            "nonexistent-claude",
+            "nonexistent-codex",
+        )
+        .await;
         assert!(updated.is_empty());
 
         let _ = fs::remove_dir_all(&home);
@@ -712,9 +824,15 @@ exit 1
         );
         agy.pinned_host = Some(HostId("local".to_string()));
 
-        let updated =
-            probe_local_usage_with_agy_bin(&[agy], &home, 1_700_000_123, script.to_str().unwrap())
-                .await;
+        let updated = probe_local_usage_with_bins(
+            &[agy],
+            &home,
+            1_700_000_123,
+            script.to_str().unwrap(),
+            "nonexistent-claude",
+            "nonexistent-codex",
+        )
+        .await;
         assert_eq!(updated.len(), 1);
         let usage = updated[0].usage.as_ref().expect("agy usage");
         assert_eq!(usage.observed_at_secs, 1_700_000_123);
@@ -755,7 +873,15 @@ exit 1
             .unwrap();
 
         let mut rx = state.subscribe();
-        let snapshot = state.probe_local_usage_with_home(&home).await.unwrap();
+        let snapshot = state
+            .probe_local_usage_with_home_and_bins(
+                &home,
+                "nonexistent-agy",
+                "nonexistent-claude",
+                "nonexistent-codex",
+            )
+            .await
+            .unwrap();
 
         let updated = snapshot
             .accounts
@@ -786,6 +912,20 @@ exit 1
             other => panic!("expected AccountUpdated, got {other:?}"),
         }
 
+        let obs_event = rx.try_recv().expect("UsageObserved broadcast");
+        match obs_event {
+            PoolEvent::UsageObserved {
+                account_id,
+                provider,
+                usage,
+            } => {
+                assert_eq!(account_id, AccountId("codex:work".to_string()));
+                assert_eq!(provider, ProviderKind::Codex);
+                assert_eq!(usage.five_hour.as_ref().unwrap().used, BasisPoints(2_000));
+            }
+            other => panic!("expected UsageObserved, got {other:?}"),
+        }
+
         let persisted = load_snapshot(&state_path).expect("load persisted pool.json");
         assert_eq!(
             persisted.accounts[0]
@@ -797,6 +937,154 @@ exit 1
                 .unwrap()
                 .used,
             BasisPoints(2_000)
+        );
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probes_native_claude_and_codex_with_json_fallback() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = unique_temp_dir("native-probe");
+        let vapor_cfg = home.join(".config/vapor");
+        fs::create_dir_all(&vapor_cfg).unwrap();
+        // Fallback usage.json has different percentages so we can distinguish native vs fallback.
+        fs::write(
+            vapor_cfg.join("usage.json"),
+            r#"{
+                "providers": {
+                    "claude": {
+                        "accounts": [
+                            { "id": "native-c", "five_hour": { "usedPercent": 99.0 } }
+                        ]
+                    },
+                    "codex": {
+                        "accounts": [
+                            { "id": "fallback-x", "five_hour": { "usedPercent": 88.0 } }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let fake_claude = home.join("fake-claude");
+        fs::write(
+            &fake_claude,
+            r#"#!/bin/sh
+printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"result":"Current session: 42%% used (resets 4pm)\\nCurrent week (all models): 71%% used (resets Dec 10, 12pm)"}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let fake_codex = home.join("fake-codex");
+        fs::write(
+            &fake_codex,
+            r#"#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    *'"id":1'*)
+      printf '{"id":1,"result":{"account":{"type":"chatgpt","accountId":"acct-1","email":"u@example.com"}}}\n'
+      ;;
+    *'"id":2'*)
+      printf '{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":15.5,"resetsAt":1700010000,"windowDurationMins":300},"secondary":{"usedPercent":30.0,"resetsAt":1700500000,"windowDurationMins":10080}}}}\n'
+      ;;
+    *'"id":3'*)
+      printf '{"id":3,"result":{"account":{"type":"chatgpt","accountId":"acct-1","email":"u@example.com"}}}\n'
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&fake_codex, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let accounts = vec![
+            sample_account("claude:native-c", "native-c", ProviderKind::Claude),
+            sample_account("codex:native-x", "native-x", ProviderKind::Codex),
+        ];
+
+        // 1. Native Claude and Codex succeed and take precedence over usage.json.
+        let updated = probe_local_usage_with_bins(
+            &accounts,
+            &home,
+            1_700_000_000,
+            "nonexistent-agy",
+            fake_claude.to_str().unwrap(),
+            fake_codex.to_str().unwrap(),
+        )
+        .await;
+        assert_eq!(updated.len(), 2);
+
+        let claude = updated
+            .iter()
+            .find(|a| a.id == AccountId("claude:native-c".to_string()))
+            .unwrap();
+        assert_eq!(
+            claude
+                .usage
+                .as_ref()
+                .unwrap()
+                .five_hour
+                .as_ref()
+                .unwrap()
+                .used,
+            BasisPoints(4_200)
+        );
+        assert_eq!(
+            claude.usage.as_ref().unwrap().weekly.as_ref().unwrap().used,
+            BasisPoints(7_100)
+        );
+
+        let codex = updated
+            .iter()
+            .find(|a| a.id == AccountId("codex:native-x".to_string()))
+            .unwrap();
+        assert_eq!(
+            codex
+                .usage
+                .as_ref()
+                .unwrap()
+                .five_hour
+                .as_ref()
+                .unwrap()
+                .used,
+            BasisPoints(1_550)
+        );
+        assert_eq!(
+            codex.usage.as_ref().unwrap().weekly.as_ref().unwrap().used,
+            BasisPoints(3_000)
+        );
+
+        // 2. When codex binary is missing, gracefully falls back to usage.json.
+        let fallback_accounts = vec![sample_account(
+            "codex:fallback-x",
+            "fallback-x",
+            ProviderKind::Codex,
+        )];
+        let fallback = probe_local_usage_with_bins(
+            &fallback_accounts,
+            &home,
+            1_700_000_000,
+            "nonexistent-agy",
+            "nonexistent-claude",
+            "nonexistent-codex",
+        )
+        .await;
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(
+            fallback[0]
+                .usage
+                .as_ref()
+                .unwrap()
+                .five_hour
+                .as_ref()
+                .unwrap()
+                .used,
+            BasisPoints(8_800)
         );
 
         let _ = fs::remove_dir_all(&home);

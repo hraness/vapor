@@ -1,10 +1,13 @@
 use std::env;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use vapor::client::{DAEMON_URL_ENV, DEFAULT_DAEMON_URL, VaporClient};
 use vapor::rex::{RexEnv, open_url_via_rex, rex_status_summary};
 use vapor::swap::{PtySessionRunner, RunnerConfig};
-use vapor_proto::{AccountId, AccountReadiness, AccountRecord, HostId, ProviderKind};
+use vapor_proto::{
+    AccountId, AccountReadiness, AccountRecord, ClaimResetStatus, HostId, PluginInfo, ProviderKind,
+};
 use vapor_providers::discover_local_accounts;
 use vapor_tui::{TuiAction, TuiConfig, run_tui};
 
@@ -31,6 +34,13 @@ enum Command {
     },
     PoolImport,
     PoolStatus,
+    PoolClaimReset {
+        account_id: String,
+    },
+    PluginLs,
+    PluginTest {
+        name: String,
+    },
     RexStatus,
 }
 
@@ -62,6 +72,7 @@ where
             extra_args: iter.collect(),
         }),
         "pool" => parse_pool_args(iter),
+        "plugin" | "plugins" => parse_plugin_args(iter),
         "rex" => parse_rex_args(iter),
         other => Err(format!(
             "unknown subcommand `{other}` (run `vapor --help` for usage)"
@@ -92,13 +103,30 @@ where
     I: Iterator<Item = String>,
 {
     let Some(sub) = iter.next() else {
-        return Err("missing `pool` subcommand (expected: ls, add, import, status)".to_string());
+        return Err(
+            "missing `pool` subcommand (expected: ls, add, import, status, claim-reset)"
+                .to_string(),
+        );
     };
 
     match sub.as_str() {
         "ls" | "list" => Ok(Command::PoolLs),
         "import" => Ok(Command::PoolImport),
         "status" => Ok(Command::PoolStatus),
+        "claim-reset" => {
+            let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
+                return Err("missing `<account-id>` for `vapor pool claim-reset`".to_string());
+            };
+            if matches!(account_id.as_str(), "-h" | "--help") {
+                return Ok(Command::Help);
+            }
+            if let Some(extra) = iter.next() {
+                return Err(format!(
+                    "unexpected argument `{extra}` for `vapor pool claim-reset`"
+                ));
+            }
+            Ok(Command::PoolClaimReset { account_id })
+        }
         "add" => {
             let mut id: Option<String> = None;
             let mut provider: Option<ProviderKind> = None;
@@ -148,7 +176,37 @@ where
         }
         "-h" | "--help" => Ok(Command::Help),
         other => Err(format!(
-            "unknown `pool` subcommand `{other}` (expected: ls, add, import, status)"
+            "unknown `pool` subcommand `{other}` (expected: ls, add, import, status, claim-reset)"
+        )),
+    }
+}
+
+fn parse_plugin_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let Some(sub) = iter.next() else {
+        return Err("missing `plugin` subcommand (expected: ls, test)".to_string());
+    };
+    match sub.as_str() {
+        "ls" | "list" => Ok(Command::PluginLs),
+        "test" => {
+            let Some(name) = iter.next().filter(|v| !v.is_empty()) else {
+                return Err("missing `<name>` for `vapor plugin test`".to_string());
+            };
+            if matches!(name.as_str(), "-h" | "--help") {
+                return Ok(Command::Help);
+            }
+            if let Some(extra) = iter.next() {
+                return Err(format!(
+                    "unexpected argument `{extra}` for `vapor plugin test`"
+                ));
+            }
+            Ok(Command::PluginTest { name })
+        }
+        "-h" | "--help" => Ok(Command::Help),
+        other => Err(format!(
+            "unknown `plugin` subcommand `{other}` (expected: ls, test)"
         )),
     }
 }
@@ -204,6 +262,9 @@ USAGE:
   vapor pool add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>]
   vapor pool import
   vapor pool status
+  vapor pool claim-reset <account-id>
+  vapor plugin ls
+  vapor plugin test <name>
   vapor rex status
   vapor --help | --version
 
@@ -415,19 +476,98 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("Active leases:  {}", snap.leases.len());
             Ok(0)
         }
+        Command::PoolClaimReset { account_id } => {
+            let client = VaporClient::from_env()?;
+            let resp = client.claim_reset(&AccountId(account_id)).await?;
+            println!(
+                "Account:   {} ({})",
+                resp.account_id.0,
+                resp.provider.as_str()
+            );
+            println!("Status:    {}", format_claim_reset_status(resp.status));
+            println!("Source:    {}", resp.source);
+            if let Some(reason) = &resp.reason {
+                println!("Reason:    {reason}");
+            }
+            if let Some(url) = &resp.claim_url {
+                println!("Claim URL: {url}");
+            }
+            Ok(0)
+        }
+        Command::PluginLs => {
+            let client = VaporClient::from_env()?;
+            let daemon_healthy = client.health().await.unwrap_or(false);
+            let plugins = if daemon_healthy {
+                client.list_plugins().await?
+            } else {
+                let home = env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("."));
+                scan_local_plugins(&home)
+            };
+
+            if plugins.is_empty() {
+                println!(
+                    "No plugins found. Add manifests under ~/.config/vapor/plugins/<name>/plugin.toml."
+                );
+                return Ok(0);
+            }
+            println!(
+                "{:<20} {:<8} {:<8} {:<28} CAPABILITIES",
+                "NAME", "MODE", "ENABLED", "EVENTS"
+            );
+            for p in &plugins {
+                let events = if p.events.is_empty() {
+                    "-".to_string()
+                } else {
+                    p.events.join(",")
+                };
+                let caps = if p.capabilities.is_empty() {
+                    "-".to_string()
+                } else {
+                    p.capabilities.join(",")
+                };
+                let enabled = if p.enabled { "yes" } else { "no" };
+                println!(
+                    "{:<20} {:<8} {:<8} {:<28} {caps}",
+                    p.name, p.mode, enabled, events
+                );
+            }
+            Ok(0)
+        }
+        Command::PluginTest { name } => {
+            let client = VaporClient::from_env()?;
+            let output = client.test_plugin(&name).await?;
+            println!("{output}");
+            Ok(0)
+        }
         Command::RunProvider {
             provider,
             extra_args,
         } => {
             let client = VaporClient::from_env()?;
+            let handle = tokio::runtime::Handle::current();
             let cwd = env::current_dir()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| ".".to_string());
             let mut config = RunnerConfig::new(provider, cwd);
             config.extra_args = extra_args;
 
+            let event_client = client.clone();
+            let event_handle = handle.clone();
+            let reset_client = client.clone();
+            let reset_handle = handle.clone();
+
             let outcome = tokio::task::spawn_blocking(move || {
-                let runner = PtySessionRunner::new(config, client);
+                let runner = PtySessionRunner::new(config, client)
+                    .with_event_callback(move |event| {
+                        let _ = event_handle.block_on(event_client.emit_event(&event));
+                    })
+                    .with_claim_reset_callback(move |account| {
+                        reset_handle
+                            .block_on(reset_client.claim_reset(&account.id))
+                            .ok()
+                    });
                 runner.run_interactive()
             })
             .await
@@ -445,6 +585,240 @@ fn format_readiness(readiness: &AccountReadiness) -> &'static str {
         AccountReadiness::Held { .. } => "held",
         AccountReadiness::SignedOut => "signed_out",
     }
+}
+
+fn format_claim_reset_status(status: ClaimResetStatus) -> &'static str {
+    match status {
+        ClaimResetStatus::Restored => "restored",
+        ClaimResetStatus::Submitted => "submitted",
+        ClaimResetStatus::NotClaimed => "not_claimed",
+        ClaimResetStatus::NotOffered => "not_offered",
+        ClaimResetStatus::Unavailable => "unavailable",
+    }
+}
+
+fn scan_local_plugins(home: &Path) -> Vec<PluginInfo> {
+    let dir = home.join(".config").join("vapor").join("plugins");
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut subdirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_dir())
+        .collect();
+    subdirs.sort();
+
+    let mut plugins = Vec::new();
+    for subdir in subdirs {
+        let toml_path = subdir.join("plugin.toml");
+        if toml_path.is_file()
+            && let Ok(raw) = fs::read_to_string(&toml_path)
+            && let Some(info) = parse_local_plugin_toml(&raw, &toml_path)
+        {
+            plugins.push(info);
+            continue;
+        }
+        let json_path = subdir.join("plugin.json");
+        if json_path.is_file()
+            && let Ok(raw) = fs::read_to_string(&json_path)
+            && let Some(info) = parse_local_plugin_json(&raw, &json_path)
+        {
+            plugins.push(info);
+        }
+    }
+    plugins
+}
+
+fn parse_local_plugin_json(raw: &str, manifest_path: &Path) -> Option<PluginInfo> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let name = val.get("name")?.as_str()?.trim().to_string();
+    if name.is_empty() {
+        return None;
+    }
+    let command = json_string_array(val.get("command")?);
+    if command.is_empty() {
+        return None;
+    }
+    let mode = val
+        .get("mode")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("hook")
+        .to_string();
+    let events = val.get("events").map(json_string_array).unwrap_or_default();
+    let capabilities = val
+        .get("capabilities")
+        .map(json_string_array)
+        .unwrap_or_default();
+    let enabled = val
+        .get("enabled")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true);
+    Some(PluginInfo {
+        name,
+        mode,
+        events,
+        capabilities,
+        command,
+        manifest_path: manifest_path.display().to_string(),
+        enabled,
+    })
+}
+
+fn json_string_array(val: &serde_json::Value) -> Vec<String> {
+    val.as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(serde_json::Value::as_str)
+                .map(ToString::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn parse_local_plugin_toml(raw: &str, manifest_path: &Path) -> Option<PluginInfo> {
+    let mut name: Option<String> = None;
+    let mut mode = "hook".to_string();
+    let mut events = Vec::new();
+    let mut capabilities = Vec::new();
+    let mut command = Vec::new();
+    let mut enabled = true;
+
+    let lines: Vec<&str> = raw.lines().collect();
+    let mut idx = 0;
+    while idx < lines.len() {
+        let line = strip_toml_comment(lines[idx]).trim();
+        idx += 1;
+        if line.is_empty() || line.starts_with('[') {
+            continue;
+        }
+        let Some((k, v_start)) = line.split_once('=') else {
+            continue;
+        };
+        let key = k.trim();
+        let mut value = v_start.trim().to_string();
+        if value.starts_with('[') && !value.contains(']') {
+            while idx < lines.len() {
+                let next_part = strip_toml_comment(lines[idx]).trim();
+                idx += 1;
+                value.push(' ');
+                value.push_str(next_part);
+                if next_part.contains(']') {
+                    break;
+                }
+            }
+        }
+        match key {
+            "name" => name = parse_toml_string(&value),
+            "mode" => {
+                if let Some(m) = parse_toml_string(&value) {
+                    mode = m;
+                }
+            }
+            "enabled" => {
+                if value == "true" {
+                    enabled = true;
+                } else if value == "false" {
+                    enabled = false;
+                }
+            }
+            "events" => events = parse_toml_string_array(&value),
+            "capabilities" => capabilities = parse_toml_string_array(&value),
+            "command" => command = parse_toml_string_array(&value),
+            _ => {}
+        }
+    }
+
+    let name = name.filter(|s| !s.trim().is_empty())?;
+    if command.is_empty() {
+        return None;
+    }
+    Some(PluginInfo {
+        name,
+        mode,
+        events,
+        capabilities,
+        command,
+        manifest_path: manifest_path.display().to_string(),
+        enabled,
+    })
+}
+
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for (idx, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '#' && !in_double && !in_single {
+            return &line[..idx];
+        }
+    }
+    line
+}
+
+fn parse_toml_string(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        serde_json::from_str::<String>(trimmed).ok()
+    } else if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+        Some(trimmed[1..trimmed.len() - 1].to_string())
+    } else {
+        None
+    }
+}
+
+fn parse_toml_string_array(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            current.push(ch);
+            escaped = true;
+            continue;
+        }
+        if ch == '"' && !in_single {
+            in_double = !in_double;
+            current.push(ch);
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+            current.push(ch);
+        } else if ch == ',' && !in_double && !in_single {
+            if let Some(s) = parse_toml_string(&current) {
+                items.push(s);
+            }
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    if let Some(s) = parse_toml_string(&current) {
+        items.push(s);
+    }
+    items
 }
 
 #[cfg(test)]
@@ -525,6 +899,22 @@ mod tests {
             Command::PoolStatus
         );
         assert_eq!(
+            parse_args(vec_s(&["pool", "claim-reset", "codex:work"])).unwrap(),
+            Command::PoolClaimReset {
+                account_id: "codex:work".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["plugin", "ls"])).unwrap(),
+            Command::PluginLs
+        );
+        assert_eq!(
+            parse_args(vec_s(&["plugin", "test", "tokscale"])).unwrap(),
+            Command::PluginTest {
+                name: "tokscale".to_string(),
+            }
+        );
+        assert_eq!(
             parse_args(vec_s(&["rex", "status"])).unwrap(),
             Command::RexStatus
         );
@@ -562,6 +952,51 @@ mod tests {
         assert!(parse_args(vec_s(&["unknown"])).is_err());
         assert!(parse_args(vec_s(&["pool"])).is_err());
         assert!(parse_args(vec_s(&["pool", "add", "--id", "only-id"])).is_err());
+        assert!(parse_args(vec_s(&["pool", "claim-reset"])).is_err());
+        assert!(parse_args(vec_s(&["plugin"])).is_err());
+        assert!(parse_args(vec_s(&["plugin", "test"])).is_err());
+        assert!(parse_args(vec_s(&["plugin", "nope"])).is_err());
         assert!(parse_args(vec_s(&["rex", "nope"])).is_err());
+    }
+
+    #[test]
+    fn scans_local_plugin_toml_and_json_manifests() {
+        let dir = std::env::temp_dir().join(format!("vapor-plugin-scan-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let p1 = dir.join(".config/vapor/plugins/tokscale");
+        let p2 = dir.join(".config/vapor/plugins/custom-reset");
+        fs::create_dir_all(&p1).unwrap();
+        fs::create_dir_all(&p2).unwrap();
+
+        fs::write(
+            p1.join("plugin.toml"),
+            "name = \"tokscale\"\n\
+             mode = \"hook\"\n\
+             events = [\n\
+               \"session_ended\",\n\
+               \"handoff_committed\",\n\
+             ]\n\
+             command = [\"tokscale\", \"sync\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            p2.join("plugin.json"),
+            r#"{"name":"custom-reset","mode":"hook","capabilities":["claim_reset"],"command":["/bin/true"],"enabled":false}"#,
+        )
+        .unwrap();
+
+        let plugins = scan_local_plugins(&dir);
+        assert_eq!(plugins.len(), 2);
+        assert_eq!(plugins[0].name, "custom-reset");
+        assert_eq!(plugins[0].capabilities, vec!["claim_reset"]);
+        assert!(!plugins[0].enabled);
+        assert_eq!(plugins[1].name, "tokscale");
+        assert_eq!(
+            plugins[1].events,
+            vec!["session_ended", "handoff_committed"]
+        );
+        assert!(plugins[1].enabled);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
