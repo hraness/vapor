@@ -19,6 +19,18 @@
       "unit": "MB/s",
       "goal": 200,
       "note": "Minimum vapor-vt ANSI byte-stream parsing throughput (release; ratcheted 80 -> 110 MB/s; measured ~144-284 MB/s)."
+    },
+    "vapor_bin_mb": {
+      "max": 5.0,
+      "unit": "MB",
+      "goal": 3.0,
+      "note": "Stripped thin-LTO release binary size for vapor CLI (measured 2.31 MB on arm64 macOS)."
+    },
+    "vapord_bin_mb": {
+      "max": 6.0,
+      "unit": "MB",
+      "goal": 3.5,
+      "note": "Stripped thin-LTO release binary size for vapord daemon (measured 2.82 MB on arm64 macOS)."
     }
   }
 }

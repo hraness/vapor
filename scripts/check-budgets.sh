@@ -15,6 +15,11 @@ ELAPSED_MS=$((END_MS - START_MS))
 PERF_OUT="$(cargo test --manifest-path "$ROOT_DIR/Cargo.toml" -p vapor-sim --release --test perf_budgets -- --nocapture)"
 printf '%s\n' "$PERF_OUT"
 
+cargo build --manifest-path "$ROOT_DIR/Cargo.toml" --release --bins --quiet
+VAPOR_BIN_MB="$(python3 -c "import os,sys; print(round(os.path.getsize(sys.argv[1])/(1024*1024), 2))" "$ROOT_DIR/target/release/vapor")"
+VAPORD_BIN_MB="$(python3 -c "import os,sys; print(round(os.path.getsize(sys.argv[1])/(1024*1024), 2))" "$ROOT_DIR/target/release/vapord")"
+PERF_OUT="$(printf '%s\nPERF_METRIC vapor_bin_mb=%s\nPERF_METRIC vapord_bin_mb=%s\n' "$PERF_OUT" "$VAPOR_BIN_MB" "$VAPORD_BIN_MB")"
+
 python3 - "$ROOT_DIR/budgets.json" "$ELAPSED_MS" "$PERF_OUT" <<'PY'
 import json, os, re, sys
 
