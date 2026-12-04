@@ -20,8 +20,39 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    name: Detect changed scopes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tla: ${{ steps.filter.outputs.tla }}
+      lean: ${{ steps.filter.outputs.lean }}
+      kani: ${{ steps.filter.outputs.kani }}
+      macos: ${{ steps.filter.outputs.macos }}
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - id: filter
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "tla=true" >> "$GITHUB_OUTPUT"
+            echo "lean=true" >> "$GITHUB_OUTPUT"
+            echo "kani=true" >> "$GITHUB_OUTPUT"
+            echo "macos=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          DIFF="$(git diff --name-only "$BASE" "$HEAD")"
+          echo "$DIFF" | grep -Eq '^(specs/|crates/vapor-core/|\.github/workflows/ci\.yml)' && echo "tla=true" >> "$GITHUB_OUTPUT" || echo "tla=false" >> "$GITHUB_OUTPUT"
+          echo "$DIFF" | grep -Eq '^(proofs/|crates/vapor-core/|\.github/workflows/ci\.yml)' && echo "lean=true" >> "$GITHUB_OUTPUT" || echo "lean=false" >> "$GITHUB_OUTPUT"
+          echo "$DIFF" | grep -Eq '^(crates/vapor-vt/|\.github/workflows/ci\.yml)' && echo "kani=true" >> "$GITHUB_OUTPUT" || echo "kani=false" >> "$GITHUB_OUTPUT"
+          echo "$DIFF" | grep -Eq '^(crates/(vapor|vapord)/|Cargo\.(toml|lock)|\.github/workflows/ci\.yml)' && echo "macos=true" >> "$GITHUB_OUTPUT" || echo "macos=false" >> "$GITHUB_OUTPUT"
+
   fast:
-    name: Fast (Linux fmt + clippy + unit + PBT + DST)
+    name: Fast (Linux fmt + clippy + unit + PBT + DST + budgets)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -36,12 +67,13 @@ jobs:
         run: bash scripts/verify-repo.sh
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - name: Enforce performance & test-time budgets
+      - name: Run workspace tests & enforce performance budgets
         run: bash scripts/check-budgets.sh
 
   formal-tla:
     name: Formal (TLA+ model check & trace validation)
+    needs: changes
+    if: needs.changes.outputs.tla == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -63,6 +95,8 @@ jobs:
 
   formal-lean:
     name: Formal (Lean 4 proofs)
+    needs: changes
+    if: needs.changes.outputs.lean == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -92,6 +126,8 @@ jobs:
 
   formal-kani:
     name: Formal (Kani vapor-vt bounds)
+    needs: changes
+    if: needs.changes.outputs.kani == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -124,6 +160,8 @@ jobs:
 
   macos-smoke:
     name: macOS Smoke Test
+    needs: changes
+    if: needs.changes.outputs.macos == 'true'
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
