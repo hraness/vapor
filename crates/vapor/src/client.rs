@@ -1258,9 +1258,9 @@ impl PoolTransport for VaporClient {
 }
 
 #[derive(Debug)]
-struct HttpResponse {
-    status: u16,
-    body: Vec<u8>,
+pub(crate) struct HttpResponse {
+    pub(crate) status: u16,
+    pub(crate) body: Vec<u8>,
 }
 
 fn build_http_request(
@@ -1293,40 +1293,51 @@ async fn http_request_async(
     path: &str,
     body: Option<&[u8]>,
 ) -> Result<HttpResponse, String> {
+    http_request_async_timeouts(endpoint, method, path, body, CONNECT_TIMEOUT, IO_TIMEOUT).await
+}
+
+pub(crate) async fn http_request_async_with_timeout(
+    endpoint: &DaemonEndpoint,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<HttpResponse, String> {
+    http_request_async_timeouts(endpoint, method, path, body, timeout, timeout).await
+}
+
+async fn http_request_async_timeouts(
+    endpoint: &DaemonEndpoint,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<HttpResponse, String> {
     let raw_req = build_http_request(endpoint, method, path, body);
 
     match endpoint {
         DaemonEndpoint::Tcp { host, port, .. } => {
             let addr = format!("{host}:{port}");
-            let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
+            let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(&addr))
                 .await
-                .map_err(|_| format!("connect timeout to vapord at {addr}"))?
-                .map_err(|e| format!("failed to connect to vapord at {addr}: {e}"))?;
-            tokio::time::timeout(IO_TIMEOUT, exchange_http_async(stream, &raw_req))
+                .map_err(|_| format!("connect timeout to {addr}"))?
+                .map_err(|e| format!("failed to connect to {addr}: {e}"))?;
+            tokio::time::timeout(io_timeout, exchange_http_async(stream, &raw_req))
                 .await
-                .map_err(|_| format!("I/O timeout talking to vapord at {addr}"))?
+                .map_err(|_| format!("I/O timeout talking to {addr}"))?
         }
         #[cfg(unix)]
         DaemonEndpoint::Unix {
             path: sock_path, ..
         } => {
-            let stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(sock_path))
+            let stream = tokio::time::timeout(connect_timeout, UnixStream::connect(sock_path))
                 .await
-                .map_err(|_| format!("connect timeout to vapord socket {}", sock_path.display()))?
-                .map_err(|e| {
-                    format!(
-                        "failed to connect to vapord socket {}: {e}",
-                        sock_path.display()
-                    )
-                })?;
-            tokio::time::timeout(IO_TIMEOUT, exchange_http_async(stream, &raw_req))
+                .map_err(|_| format!("connect timeout to socket {}", sock_path.display()))?
+                .map_err(|e| format!("failed to connect to socket {}: {e}", sock_path.display()))?;
+            tokio::time::timeout(io_timeout, exchange_http_async(stream, &raw_req))
                 .await
-                .map_err(|_| {
-                    format!(
-                        "I/O timeout talking to vapord socket {}",
-                        sock_path.display()
-                    )
-                })?
+                .map_err(|_| format!("I/O timeout talking to socket {}", sock_path.display()))?
         }
     }
 }
