@@ -3,22 +3,22 @@
   "ratchetHeadroomRatio": 0.2,
   "budgets": {
     "workspace_test_ms": {
-      "max": 15000,
+      "max": 10000,
       "unit": "ms",
       "goal": 4000,
-      "note": "Warm cargo test --workspace wall-clock duration."
+      "note": "Warm cargo test --workspace wall-clock duration (ratcheted 15000 -> 10000 ms; measured ~6.5s)."
     },
     "route_dispatch_us_p99": {
-      "max": 25,
+      "max": 10,
       "unit": "us",
-      "goal": 10,
-      "note": "p99 latency of route_dispatch across 100 active Rex sessions (release)."
+      "goal": 5,
+      "note": "p99 latency of route_dispatch across 100 active Rex sessions (release; ratcheted 25 -> 10 us; measured ~2.6 us)."
     },
     "vt_parse_mb_per_sec": {
-      "min": 80,
+      "min": 110,
       "unit": "MB/s",
       "goal": 200,
-      "note": "Minimum vapor-vt ANSI byte-stream parsing throughput (release)."
+      "note": "Minimum vapor-vt ANSI byte-stream parsing throughput (release; ratcheted 80 -> 110 MB/s; measured ~144-284 MB/s)."
     }
   }
 }
