@@ -33,9 +33,10 @@ fn dst_100_seeds_fast() {
     }
 
     let elapsed = start.elapsed();
+    let max_secs = if cfg!(debug_assertions) { 5.0 } else { 2.0 };
     assert!(
-        elapsed.as_secs_f64() < 2.0,
-        "100 seeds x 200 ticks took {:.3}s (must be < 2.0s)",
+        elapsed.as_secs_f64() < max_secs,
+        "100 seeds x 200 ticks took {:.3}s (must be < {max_secs:.1}s)",
         elapsed.as_secs_f64()
     );
 

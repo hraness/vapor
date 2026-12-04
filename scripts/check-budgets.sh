@@ -4,6 +4,9 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
+# Pre-compile workspace tests so workspace_test_ms measures warm test execution time, not rustc compilation.
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --no-run --quiet
+
 START_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
 cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --quiet
 END_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
