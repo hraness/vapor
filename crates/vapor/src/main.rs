@@ -7,6 +7,7 @@ use vapor::daemon::{
     DEFAULT_LISTEN_ADDR, InstallOptions, install_daemon, start_daemon, status_daemon, stop_daemon,
     uninstall_daemon,
 };
+use vapor::doctor::{collect_doctor_report, format_doctor_report};
 use vapor::rex::{RexEnv, open_url_via_rex, rex_status_summary};
 use vapor::swap::{PtySessionRunner, RunnerConfig};
 use vapor_proto::{
@@ -69,6 +70,9 @@ enum Command {
         prompt: String,
     },
     Tasks,
+    Doctor {
+        json: bool,
+    },
 }
 
 fn parse_args<I>(args: I) -> Result<Command, String>
@@ -112,6 +116,7 @@ where
             }
             Ok(Command::Tasks)
         }
+        "doctor" => parse_doctor_args(iter),
         other => Err(format!(
             "unknown subcommand `{other}` (run `vapor --help` for usage)"
         )),
@@ -134,6 +139,23 @@ where
         }
     }
     Ok(Command::Tui { override_graphics })
+}
+
+fn parse_doctor_args<I>(iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut json = false;
+    for flag in iter {
+        match flag.as_str() {
+            "--json" => json = true,
+            "-h" | "--help" => return Ok(Command::Help),
+            other => {
+                return Err(format!("unknown flag `{other}` for `vapor doctor`"));
+            }
+        }
+    }
+    Ok(Command::Doctor { json })
 }
 
 fn parse_pool_args<I>(mut iter: I) -> Result<Command, String>
@@ -499,10 +521,12 @@ USAGE:
   vapor plugin ls
   vapor plugin test <name>
   vapor rex status
+  vapor doctor [--json]
   vapor --help | --version
 
 ENVIRONMENT:
-  VAPOR_DAEMON_URL   vapord URL (default: http://127.0.0.1:7845, or unix:///path/to/vapord.sock)"
+  VAPOR_DAEMON_URL   vapord URL (default: http://127.0.0.1:7845, or unix:///path/to/vapord.sock)
+  VAPOR_BROWSER_URL  vapor-browser URL (default: http://127.0.0.1:7846)"
     );
 }
 
@@ -872,6 +896,17 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                     t.title,
                     t.headline
                 );
+            }
+            Ok(0)
+        }
+        Command::Doctor { json } => {
+            let report = collect_doctor_report().await;
+            if json {
+                let pretty = serde_json::to_string_pretty(&report)
+                    .map_err(|e| format!("failed to serialize doctor report: {e}"))?;
+                println!("{pretty}");
+            } else {
+                print!("{}", format_doctor_report(&report));
             }
             Ok(0)
         }
@@ -1412,6 +1447,23 @@ mod tests {
         assert!(parse_args(vec_s(&["dispatch"])).is_err());
         assert!(parse_args(vec_s(&["dispatch", "--unknown", "hi"])).is_err());
         assert!(parse_args(vec_s(&["tasks", "extra"])).is_err());
+        assert!(parse_args(vec_s(&["doctor", "--unknown"])).is_err());
+    }
+
+    #[test]
+    fn parses_doctor_command() {
+        assert_eq!(
+            parse_args(vec_s(&["doctor"])).unwrap(),
+            Command::Doctor { json: false }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["doctor", "--json"])).unwrap(),
+            Command::Doctor { json: true }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["doctor", "--help"])).unwrap(),
+            Command::Help
+        );
     }
 
     #[test]
