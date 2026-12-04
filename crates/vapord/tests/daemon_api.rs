@@ -9,9 +9,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use vapor_core::RoutingPolicy;
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, ClaimResetResponse,
-    ClaimResetStatus, EmitEventRequest, HandoffReceipt, HostId, Lease, LeaseToken, ModelTier,
-    PluginInfo, PoolEvent, PoolSnapshot, ProviderKind, SessionId, SwapEpoch, UsageSnapshot,
+    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, BasisPoints,
+    ClaimResetResponse, ClaimResetStatus, EmitEventRequest, HandoffReceipt, HostId,
+    ImportAccountsResponse, Lease, LeaseToken, ModelTier, PluginInfo, PoolEvent, PoolSnapshot,
+    ProviderKind, QuotaWindow, RemoveAccountConflict, RemoveAccountResponse, SessionId, SwapEpoch,
+    UsageSnapshot,
 };
 use vapord::http::{
     HealthResponse, ReleaseLeaseRequest, ReleaseLeaseResponse, RenewLeaseRequest,
@@ -759,6 +761,228 @@ printf '{"status":"submitted","reason":"clicked claim","claim_url":"https://clau
         resp.claim_url.as_deref(),
         Some("https://claude.ai/settings/usage")
     );
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn import_accounts_is_insert_only_and_preserves_existing_state() {
+    let home = unique_temp_dir("import-home");
+    let state_path = home.join("state/pool.json");
+
+    let claude_dir = home.join(".claude");
+    std::fs::create_dir_all(&claude_dir).unwrap();
+    std::fs::write(
+        home.join(".claude.json"),
+        r#"{"oauthAccount":{"emailAddress":"dev@example.com"}}"#,
+    )
+    .unwrap();
+
+    let codex_dir = home.join(".codex");
+    std::fs::create_dir_all(&codex_dir).unwrap();
+    std::fs::write(
+        codex_dir.join("auth.json"),
+        r#"{"email":"codex@example.com"}"#,
+    )
+    .unwrap();
+
+    let state = DaemonState::new(RoutingPolicy::default(), Some(state_path.clone()), None)
+        .with_home_dir(home.clone());
+    let mut rx = state.subscribe();
+
+    // Pre-enroll an account with a custom ID and Held readiness pointing to the same claude_dir.
+    let mut existing = make_account("claude:custom", ProviderKind::Claude);
+    existing.label = "My Custom Claude".to_string();
+    existing.config_dir = Some(claude_dir.to_string_lossy().into_owned());
+    existing.readiness = AccountReadiness::Held {
+        reason: "keep-held".to_string(),
+    };
+    existing.usage = Some(UsageSnapshot {
+        observed_at_secs: 1_700_000_000,
+        five_hour: Some(QuotaWindow {
+            used: BasisPoints(4_200),
+            resets_at_secs: Some(1_700_010_000),
+            window_secs: 18_000,
+        }),
+        weekly: None,
+        groups: vec![],
+        earned_reset_available: false,
+    });
+    state.upsert_account(existing.clone()).await.unwrap();
+    let _ = rx.recv().await; // drain pre-enroll AccountUpdated
+
+    let (addr, handle) = spawn_test_server(state.clone()).await;
+
+    // First import: skips claude (same config_dir), imports codex.
+    let (status, body) = http_request(addr, "POST", "/v1/accounts/import", None).await;
+    assert_eq!(status, 200);
+    let resp: ImportAccountsResponse = serde_json::from_str(&body).expect("parse import resp");
+    assert_eq!(resp.imported.len(), 1);
+    assert_eq!(resp.imported[0].provider, ProviderKind::Codex);
+    assert_eq!(resp.skipped.len(), 1);
+
+    // Broadcasts AccountUpdated for the newly imported account.
+    let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev,
+        PoolEvent::AccountUpdated(a) if a.provider == ProviderKind::Codex
+    ));
+
+    // Existing claude account was NOT clobbered.
+    let snap = state.snapshot().await;
+    let stored = snap
+        .accounts
+        .iter()
+        .find(|a| a.id == AccountId("claude:custom".into()))
+        .expect("custom account still present");
+    assert_eq!(stored.label, "My Custom Claude");
+    assert_eq!(stored.readiness, existing.readiness);
+    assert_eq!(stored.usage, existing.usage);
+
+    // Second import: skips everything.
+    let (status, body) = http_request(addr, "POST", "/v1/accounts/import", None).await;
+    assert_eq!(status, 200);
+    let resp2: ImportAccountsResponse = serde_json::from_str(&body).expect("parse import resp 2");
+    assert!(resp2.imported.is_empty());
+    assert_eq!(resp2.skipped.len(), 2);
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[tokio::test]
+async fn hold_unhold_and_delete_account_endpoints() {
+    let dir = unique_temp_dir("hold-delete");
+    let state_path = dir.join("pool.json");
+    let profile_dir = dir.join("profile-claude-a");
+    std::fs::create_dir_all(&profile_dir).unwrap();
+    std::fs::write(profile_dir.join("sentinel.txt"), "do-not-delete").unwrap();
+
+    let state = DaemonState::new(RoutingPolicy::default(), Some(state_path.clone()), None);
+    let mut rx = state.subscribe();
+    let (addr, handle) = spawn_test_server(state.clone()).await;
+
+    // 404 on unknown account for hold, unhold, and delete.
+    let (status, _) = http_request(addr, "POST", "/v1/accounts/missing/hold", None).await;
+    assert_eq!(status, 404);
+    let (status, _) = http_request(addr, "POST", "/v1/accounts/missing/unhold", None).await;
+    assert_eq!(status, 404);
+    let (status, _) = http_request(addr, "DELETE", "/v1/accounts/missing", None).await;
+    assert_eq!(status, 404);
+
+    // Enroll an account with usage and config_dir.
+    let mut acc = make_account("claude:a", ProviderKind::Claude);
+    acc.config_dir = Some(profile_dir.to_string_lossy().into_owned());
+    acc.usage = Some(UsageSnapshot {
+        observed_at_secs: 1_700_000_000,
+        five_hour: Some(QuotaWindow {
+            used: BasisPoints(2_000),
+            resets_at_secs: Some(1_700_018_000),
+            window_secs: 18_000,
+        }),
+        weekly: None,
+        groups: vec![],
+        earned_reset_available: false,
+    });
+    state.upsert_account(acc.clone()).await.unwrap();
+    let _ = rx.recv().await;
+
+    // Hold with omitted body -> default reason "held by operator", preserves usage.
+    let (status, body) = http_request(addr, "POST", "/v1/accounts/claude:a/hold", None).await;
+    assert_eq!(status, 200);
+    let held: AccountRecord = serde_json::from_str(&body).expect("parse held");
+    assert_eq!(
+        held.readiness,
+        AccountReadiness::Held {
+            reason: "held by operator".to_string()
+        }
+    );
+    assert_eq!(held.usage, acc.usage);
+    let ev = rx.recv().await.unwrap();
+    assert!(matches!(
+        ev,
+        PoolEvent::AccountUpdated(a) if a.readiness == AccountReadiness::Held { reason: "held by operator".into() }
+    ));
+
+    // Hold with explicit reason.
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/accounts/claude:a/hold",
+        Some(r#"{"reason":"quota audit"}"#),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let held2: AccountRecord = serde_json::from_str(&body).expect("parse held2");
+    assert_eq!(
+        held2.readiness,
+        AccountReadiness::Held {
+            reason: "quota audit".to_string()
+        }
+    );
+    assert_eq!(held2.usage, acc.usage);
+    let _ = rx.recv().await;
+
+    // Unhold -> Ready, preserves usage.
+    let (status, body) = http_request(addr, "POST", "/v1/accounts/claude:a/unhold", None).await;
+    assert_eq!(status, 200);
+    let unheld: AccountRecord = serde_json::from_str(&body).expect("parse unheld");
+    assert_eq!(unheld.readiness, AccountReadiness::Ready);
+    assert_eq!(unheld.usage, acc.usage);
+    let _ = rx.recv().await;
+
+    // Acquire a lease on claude:a so active_sessions == 1.
+    let lease_req = AcquireLeaseRequest {
+        session_id: SessionId("sess-del".into()),
+        host_id: HostId("host-1".into()),
+        provider: ProviderKind::Claude,
+        tier: ModelTier::Frontier,
+        exclude_accounts: vec![],
+        allow_model_fallback: true,
+        allow_cross_provider: true,
+        has_queued_images: false,
+        ttl_secs: 60,
+    };
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/v1/leases/acquire",
+        Some(&serde_json::to_string(&lease_req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let _ = rx.recv().await; // LeaseAcquired
+
+    // DELETE without force -> 409 Conflict with active_sessions == 1.
+    let (status, body) = http_request(addr, "DELETE", "/v1/accounts/claude:a", None).await;
+    assert_eq!(status, 409);
+    let conflict: RemoveAccountConflict = serde_json::from_str(&body).expect("parse conflict");
+    assert_eq!(conflict.error, "account has active sessions");
+    assert_eq!(conflict.active_sessions, 1);
+
+    // DELETE with ?force=true -> 200 OK, revokes lease, removes account, broadcasts Snapshot.
+    let (status, body) =
+        http_request(addr, "DELETE", "/v1/accounts/claude:a?force=true", None).await;
+    assert_eq!(status, 200);
+    let removed: RemoveAccountResponse = serde_json::from_str(&body).expect("parse removed");
+    assert!(removed.removed);
+    assert_eq!(removed.revoked_leases, 1);
+
+    let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev,
+        PoolEvent::Snapshot(s) if s.accounts.is_empty() && s.leases.is_empty()
+    ));
+
+    // Profile directory on disk must NEVER be deleted!
+    assert!(profile_dir.join("sentinel.txt").is_file());
 
     handle.abort();
     let _ = std::fs::remove_dir_all(&dir);

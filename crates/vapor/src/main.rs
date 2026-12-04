@@ -3,12 +3,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use vapor::client::{DAEMON_URL_ENV, DEFAULT_DAEMON_URL, VaporClient};
+use vapor::daemon::{
+    DEFAULT_LISTEN_ADDR, InstallOptions, install_daemon, start_daemon, status_daemon, stop_daemon,
+    uninstall_daemon,
+};
 use vapor::rex::{RexEnv, open_url_via_rex, rex_status_summary};
 use vapor::swap::{PtySessionRunner, RunnerConfig};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, ClaimResetStatus, HostId, PluginInfo, ProviderKind,
 };
-use vapor_providers::discover_local_accounts;
 use vapor_tui::{TuiAction, TuiConfig, run_tui};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -34,9 +37,25 @@ enum Command {
     },
     PoolImport,
     PoolStatus,
+    PoolHold {
+        account_id: String,
+        reason: Option<String>,
+    },
+    PoolUnhold {
+        account_id: String,
+    },
+    PoolRm {
+        account_id: String,
+        force: bool,
+    },
     PoolClaimReset {
         account_id: String,
     },
+    DaemonInstall(InstallOptions),
+    DaemonStart,
+    DaemonStop,
+    DaemonUninstall,
+    DaemonStatus,
     PluginLs,
     PluginTest {
         name: String,
@@ -72,6 +91,7 @@ where
             extra_args: iter.collect(),
         }),
         "pool" => parse_pool_args(iter),
+        "daemon" => parse_daemon_args(iter),
         "plugin" | "plugins" => parse_plugin_args(iter),
         "rex" => parse_rex_args(iter),
         other => Err(format!(
@@ -104,7 +124,7 @@ where
 {
     let Some(sub) = iter.next() else {
         return Err(
-            "missing `pool` subcommand (expected: ls, add, import, status, claim-reset)"
+            "missing `pool` subcommand (expected: ls, add, import, status, hold, unhold, rm, claim-reset)"
                 .to_string(),
         );
     };
@@ -113,6 +133,66 @@ where
         "ls" | "list" => Ok(Command::PoolLs),
         "import" => Ok(Command::PoolImport),
         "status" => Ok(Command::PoolStatus),
+        "hold" => {
+            let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
+                return Err("missing `<account-id>` for `vapor pool hold`".to_string());
+            };
+            if matches!(account_id.as_str(), "-h" | "--help") {
+                return Ok(Command::Help);
+            }
+            let mut reason: Option<String> = None;
+            while let Some(flag) = iter.next() {
+                match flag.as_str() {
+                    "--reason" => {
+                        reason = Some(next_flag_value(&mut iter, "--reason")?);
+                    }
+                    "-h" | "--help" => return Ok(Command::Help),
+                    other => {
+                        return Err(format!("unknown flag `{other}` for `vapor pool hold`"));
+                    }
+                }
+            }
+            Ok(Command::PoolHold { account_id, reason })
+        }
+        "unhold" => {
+            let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
+                return Err("missing `<account-id>` for `vapor pool unhold`".to_string());
+            };
+            if matches!(account_id.as_str(), "-h" | "--help") {
+                return Ok(Command::Help);
+            }
+            if let Some(extra) = iter.next() {
+                return Err(format!(
+                    "unexpected argument `{extra}` for `vapor pool unhold`"
+                ));
+            }
+            Ok(Command::PoolUnhold { account_id })
+        }
+        "rm" | "remove" => {
+            let mut account_id: Option<String> = None;
+            let mut force = false;
+            for arg in iter {
+                match arg.as_str() {
+                    "--force" | "-f" => force = true,
+                    "-h" | "--help" => return Ok(Command::Help),
+                    other if other.starts_with('-') => {
+                        return Err(format!("unknown flag `{other}` for `vapor pool rm`"));
+                    }
+                    other => {
+                        if account_id.is_some() {
+                            return Err(format!(
+                                "unexpected argument `{other}` for `vapor pool rm`"
+                            ));
+                        }
+                        account_id = Some(other.to_string());
+                    }
+                }
+            }
+            let account_id = account_id
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| "missing `<account-id>` for `vapor pool rm`".to_string())?;
+            Ok(Command::PoolRm { account_id, force })
+        }
         "claim-reset" => {
             let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
                 return Err("missing `<account-id>` for `vapor pool claim-reset`".to_string());
@@ -176,7 +256,55 @@ where
         }
         "-h" | "--help" => Ok(Command::Help),
         other => Err(format!(
-            "unknown `pool` subcommand `{other}` (expected: ls, add, import, status, claim-reset)"
+            "unknown `pool` subcommand `{other}` (expected: ls, add, import, status, hold, unhold, rm, claim-reset)"
+        )),
+    }
+}
+
+fn parse_daemon_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let Some(sub) = iter.next() else {
+        return Err(
+            "missing `daemon` subcommand (expected: install, start, stop, uninstall, status)"
+                .to_string(),
+        );
+    };
+
+    match sub.as_str() {
+        "install" => {
+            let mut opts = InstallOptions {
+                listen: DEFAULT_LISTEN_ADDR.to_string(),
+                state: None,
+                force: false,
+            };
+            while let Some(flag) = iter.next() {
+                match flag.as_str() {
+                    "--listen" => {
+                        opts.listen = next_flag_value(&mut iter, "--listen")?;
+                    }
+                    "--state" => {
+                        opts.state = Some(next_flag_value(&mut iter, "--state")?);
+                    }
+                    "--force" => {
+                        opts.force = true;
+                    }
+                    "-h" | "--help" => return Ok(Command::Help),
+                    other => {
+                        return Err(format!("unknown flag `{other}` for `vapor daemon install`"));
+                    }
+                }
+            }
+            Ok(Command::DaemonInstall(opts))
+        }
+        "start" => Ok(Command::DaemonStart),
+        "stop" => Ok(Command::DaemonStop),
+        "uninstall" => Ok(Command::DaemonUninstall),
+        "status" => Ok(Command::DaemonStatus),
+        "-h" | "--help" => Ok(Command::Help),
+        other => Err(format!(
+            "unknown `daemon` subcommand `{other}` (expected: install, start, stop, uninstall, status)"
         )),
     }
 }
@@ -262,7 +390,12 @@ USAGE:
   vapor pool add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>]
   vapor pool import
   vapor pool status
+  vapor pool hold <account-id> [--reason <reason>]
+  vapor pool unhold <account-id>
+  vapor pool rm <account-id> [--force]
   vapor pool claim-reset <account-id>
+  vapor daemon install [--listen 127.0.0.1:7845] [--state ~/.config/vapor/pool.json] [--force]
+  vapor daemon start | stop | uninstall | status
   vapor plugin ls
   vapor plugin test <name>
   vapor rex status
@@ -428,32 +561,86 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             Ok(0)
         }
         Command::PoolImport => {
-            let home = env::var_os("HOME")
-                .map(PathBuf::from)
-                .ok_or_else(|| "HOME environment variable is not set".to_string())?;
-            let discovered = discover_local_accounts(&home);
-            if discovered.is_empty() {
+            let client = VaporClient::from_env()?;
+            let resp = client.import_accounts().await?;
+            if resp.imported.is_empty() && resp.skipped.is_empty() {
                 println!(
-                    "No existing Claude (~/.claude), Codex (~/.codex), or Antigravity (~/.gemini/antigravity-cli) sign-ins found under {}.",
-                    home.display()
+                    "No existing Claude (~/.claude), Codex (~/.codex), or Antigravity (~/.gemini/antigravity-cli) sign-ins found."
                 );
                 return Ok(0);
             }
-            let client = VaporClient::from_env()?;
-            let mut imported = 0usize;
-            for acc in &discovered {
-                let stored = client.upsert_account(acc).await?;
+            for stored in &resp.imported {
                 println!(
                     "Imported `{}` ({}) -> {}",
                     stored.id.0,
                     stored.provider.as_str(),
                     stored.config_dir.as_deref().unwrap_or("-")
                 );
-                imported += 1;
             }
-            println!("Imported {imported} account(s).");
+            for skipped in &resp.skipped {
+                println!("Skipped  `{}` (already enrolled)", skipped.0);
+            }
+            println!(
+                "Imported {} account(s), skipped {} existing.",
+                resp.imported.len(),
+                resp.skipped.len()
+            );
             Ok(0)
         }
+        Command::PoolHold { account_id, reason } => {
+            let client = VaporClient::from_env()?;
+            let updated = client
+                .hold_account(&AccountId(account_id), reason.as_deref())
+                .await?;
+            let held_reason = match &updated.readiness {
+                AccountReadiness::Held { reason } => reason.as_str(),
+                _ => "held",
+            };
+            println!("Held `{}` ({held_reason})", updated.id.0);
+            Ok(0)
+        }
+        Command::PoolUnhold { account_id } => {
+            let client = VaporClient::from_env()?;
+            let updated = client.unhold_account(&AccountId(account_id)).await?;
+            println!(
+                "Unheld `{}` (state: {})",
+                updated.id.0,
+                format_readiness(&updated.readiness)
+            );
+            Ok(0)
+        }
+        Command::PoolRm { account_id, force } => {
+            let client = VaporClient::from_env()?;
+            let resp = client
+                .remove_account(&AccountId(account_id.clone()), force)
+                .await?;
+            if resp.revoked_leases > 0 {
+                println!(
+                    "Removed `{account_id}` from pool (revoked {} active lease(s); disk profile untouched).",
+                    resp.revoked_leases
+                );
+            } else {
+                println!("Removed `{account_id}` from pool (disk profile untouched).");
+            }
+            Ok(0)
+        }
+        Command::DaemonInstall(opts) => {
+            install_daemon(&opts)?;
+            Ok(0)
+        }
+        Command::DaemonStart => {
+            start_daemon()?;
+            Ok(0)
+        }
+        Command::DaemonStop => {
+            stop_daemon()?;
+            Ok(0)
+        }
+        Command::DaemonUninstall => {
+            uninstall_daemon()?;
+            Ok(0)
+        }
+        Command::DaemonStatus => status_daemon().await,
         Command::PoolStatus => {
             let client = VaporClient::from_env()?;
             let daemon_healthy = client.health().await.unwrap_or(false);
@@ -905,6 +1092,80 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_args(vec_s(&["pool", "hold", "claude:work"])).unwrap(),
+            Command::PoolHold {
+                account_id: "claude:work".to_string(),
+                reason: None,
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&[
+                "pool",
+                "hold",
+                "claude:work",
+                "--reason",
+                "quota audit"
+            ]))
+            .unwrap(),
+            Command::PoolHold {
+                account_id: "claude:work".to_string(),
+                reason: Some("quota audit".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["pool", "unhold", "claude:work"])).unwrap(),
+            Command::PoolUnhold {
+                account_id: "claude:work".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["pool", "rm", "claude:work"])).unwrap(),
+            Command::PoolRm {
+                account_id: "claude:work".to_string(),
+                force: false,
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["pool", "rm", "claude:work", "--force"])).unwrap(),
+            Command::PoolRm {
+                account_id: "claude:work".to_string(),
+                force: true,
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&[
+                "daemon",
+                "install",
+                "--listen",
+                "127.0.0.1:7846",
+                "--state",
+                "~/.config/vapor/custom.json",
+                "--force"
+            ]))
+            .unwrap(),
+            Command::DaemonInstall(InstallOptions {
+                listen: "127.0.0.1:7846".to_string(),
+                state: Some("~/.config/vapor/custom.json".to_string()),
+                force: true,
+            })
+        );
+        assert_eq!(
+            parse_args(vec_s(&["daemon", "start"])).unwrap(),
+            Command::DaemonStart
+        );
+        assert_eq!(
+            parse_args(vec_s(&["daemon", "stop"])).unwrap(),
+            Command::DaemonStop
+        );
+        assert_eq!(
+            parse_args(vec_s(&["daemon", "uninstall"])).unwrap(),
+            Command::DaemonUninstall
+        );
+        assert_eq!(
+            parse_args(vec_s(&["daemon", "status"])).unwrap(),
+            Command::DaemonStatus
+        );
+        assert_eq!(
             parse_args(vec_s(&["plugin", "ls"])).unwrap(),
             Command::PluginLs
         );
@@ -953,6 +1214,12 @@ mod tests {
         assert!(parse_args(vec_s(&["pool"])).is_err());
         assert!(parse_args(vec_s(&["pool", "add", "--id", "only-id"])).is_err());
         assert!(parse_args(vec_s(&["pool", "claim-reset"])).is_err());
+        assert!(parse_args(vec_s(&["pool", "hold"])).is_err());
+        assert!(parse_args(vec_s(&["pool", "unhold"])).is_err());
+        assert!(parse_args(vec_s(&["pool", "rm"])).is_err());
+        assert!(parse_args(vec_s(&["daemon"])).is_err());
+        assert!(parse_args(vec_s(&["daemon", "nope"])).is_err());
+        assert!(parse_args(vec_s(&["daemon", "install", "--unknown"])).is_err());
         assert!(parse_args(vec_s(&["plugin"])).is_err());
         assert!(parse_args(vec_s(&["plugin", "test"])).is_err());
         assert!(parse_args(vec_s(&["plugin", "nope"])).is_err());

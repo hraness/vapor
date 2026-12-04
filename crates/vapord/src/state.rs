@@ -7,11 +7,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::{Mutex, RwLock, broadcast};
-use vapor_core::{PoolLedger, RoutingPolicy};
+use vapor_core::{PoolLedger, RemoveAccountError, RoutingPolicy};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, ClaimResetResponse,
-    ClaimResetStatus, HandoffReceipt, Lease, LeaseToken, PluginActionRequest, PluginInfo,
-    PoolEvent, PoolSnapshot, ProviderKind,
+    ClaimResetStatus, HandoffReceipt, ImportAccountsResponse, Lease, LeaseToken,
+    PluginActionRequest, PluginInfo, PoolEvent, PoolSnapshot, ProviderKind,
 };
 
 use crate::plugins::{PluginRegistry, default_plugins_dir};
@@ -32,6 +32,13 @@ fn default_plugin_registry() -> Arc<PluginRegistry> {
     Arc::new(PluginRegistry::load_from_dir(&dir))
 }
 
+/// Error returned by [`DaemonState::remove_account`].
+#[derive(Debug)]
+pub enum RemoveAccountStateError {
+    Ledger(RemoveAccountError),
+    Io(io::Error),
+}
+
 /// Thread-safe, cheaply cloneable coordinator state shared across HTTP/WS handlers and background tasks.
 #[derive(Clone)]
 pub struct DaemonState {
@@ -45,6 +52,7 @@ struct DaemonStateInner {
     state_path: Option<PathBuf>,
     reset_hook: Option<String>,
     plugins: Arc<PluginRegistry>,
+    home_dir: Option<PathBuf>,
     persist_lock: Arc<Mutex<()>>,
 }
 
@@ -64,6 +72,7 @@ impl DaemonState {
                 state_path,
                 reset_hook,
                 plugins: default_plugin_registry(),
+                home_dir: None,
                 persist_lock: Arc::new(Mutex::new(())),
             }),
         }
@@ -97,6 +106,7 @@ impl DaemonState {
                 state_path,
                 reset_hook,
                 plugins: default_plugin_registry(),
+                home_dir: None,
                 persist_lock: Arc::new(Mutex::new(())),
             }),
         })
@@ -112,9 +122,30 @@ impl DaemonState {
                 state_path: self.inner.state_path.clone(),
                 reset_hook: self.inner.reset_hook.clone(),
                 plugins: Arc::new(plugins),
+                home_dir: self.inner.home_dir.clone(),
                 persist_lock: Arc::clone(&self.inner.persist_lock),
             }),
         }
+    }
+
+    /// Overrides the home directory used for local account discovery and probing (useful in tests).
+    pub fn with_home_dir(self, home_dir: PathBuf) -> Self {
+        Self {
+            inner: Arc::new(DaemonStateInner {
+                ledger: Arc::clone(&self.inner.ledger),
+                policy: self.inner.policy.clone(),
+                events: self.inner.events.clone(),
+                state_path: self.inner.state_path.clone(),
+                reset_hook: self.inner.reset_hook.clone(),
+                plugins: Arc::clone(&self.inner.plugins),
+                home_dir: Some(home_dir),
+                persist_lock: Arc::clone(&self.inner.persist_lock),
+            }),
+        }
+    }
+
+    fn effective_home_dir(&self) -> PathBuf {
+        self.inner.home_dir.clone().unwrap_or_else(default_home_dir)
     }
 
     /// Current Unix timestamp in seconds.
@@ -212,11 +243,118 @@ impl DaemonState {
         Ok(stored)
     }
 
+    /// Insert-only discovery and import of local accounts under the daemon's home directory.
+    ///
+    /// Skips any discovered account whose `id` OR `config_dir` is already present in the ledger.
+    /// Persists `pool.json`, broadcasts `PoolEvent::AccountUpdated` for each newly imported
+    /// account, and triggers a background usage probe if at least one account was imported.
+    pub async fn import_local_accounts(&self) -> io::Result<ImportAccountsResponse> {
+        let home = self.effective_home_dir();
+        self.import_local_accounts_from_home(&home).await
+    }
+
+    /// Like [`Self::import_local_accounts`], using an explicit `home_dir`.
+    pub async fn import_local_accounts_from_home(
+        &self,
+        home_dir: &Path,
+    ) -> io::Result<ImportAccountsResponse> {
+        let home = home_dir.to_path_buf();
+        let discovered =
+            tokio::task::spawn_blocking(move || vapor_providers::discover_local_accounts(&home))
+                .await
+                .map_err(io::Error::other)?;
+
+        let (imported, skipped) = {
+            let mut ledger = self.inner.ledger.write().await;
+            ledger.import_accounts(discovered)
+        };
+
+        if !imported.is_empty() {
+            self.persist().await?;
+            for acc in &imported {
+                self.emit_event(PoolEvent::AccountUpdated(acc.clone()));
+            }
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let state = self.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = state.probe_local_usage().await {
+                        eprintln!("vapord: background probe after account import failed: {err}");
+                    }
+                });
+            }
+        }
+
+        Ok(ImportAccountsResponse { imported, skipped })
+    }
+
+    /// Marks an account as `AccountReadiness::Held { reason }` without clobbering `usage` or
+    /// racing with background probes.
+    pub async fn hold_account(
+        &self,
+        account_id: &AccountId,
+        reason: String,
+    ) -> io::Result<Option<AccountRecord>> {
+        let updated = {
+            let mut ledger = self.inner.ledger.write().await;
+            ledger.set_account_readiness(account_id, AccountReadiness::Held { reason })
+        };
+
+        if let Some(ref stored) = updated {
+            self.persist().await?;
+            self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
+        }
+
+        Ok(updated)
+    }
+
+    /// Marks an account as `AccountReadiness::Ready` without clobbering `usage` or racing
+    /// with background probes.
+    pub async fn unhold_account(
+        &self,
+        account_id: &AccountId,
+    ) -> io::Result<Option<AccountRecord>> {
+        let updated = {
+            let mut ledger = self.inner.ledger.write().await;
+            ledger.set_account_readiness(account_id, AccountReadiness::Ready)
+        };
+
+        if let Some(ref stored) = updated {
+            self.persist().await?;
+            self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
+        }
+
+        Ok(updated)
+    }
+
+    /// Removes an account from the pool ledger (never deleting any profile directory on disk).
+    ///
+    /// Revokes active leases when `force == true` or returns `Err(RemoveAccountError::ActiveSessions(n))`
+    /// if active sessions exist and `force == false`. On success, persists `pool.json`, broadcasts
+    /// `PoolEvent::Snapshot`, and returns the number of revoked leases.
+    pub async fn remove_account(
+        &self,
+        account_id: &AccountId,
+        force: bool,
+    ) -> Result<u32, RemoveAccountStateError> {
+        let revoked = {
+            let mut ledger = self.inner.ledger.write().await;
+            ledger
+                .remove_account(account_id, force)
+                .map_err(RemoveAccountStateError::Ledger)?
+        };
+
+        self.persist().await.map_err(RemoveAccountStateError::Io)?;
+        let snapshot = self.snapshot().await;
+        self.emit_event(PoolEvent::Snapshot(snapshot));
+
+        Ok(revoked.len() as u32)
+    }
+
     /// Probes local usage for all enrolled accounts, upserts updated usage into the ledger,
     /// persists `pool.json`, broadcasts `PoolEvent::AccountUpdated` and `PoolEvent::UsageObserved`
     /// for each updated account, and returns the updated [`PoolSnapshot`].
     pub async fn probe_local_usage(&self) -> io::Result<PoolSnapshot> {
-        let home_dir = default_home_dir();
+        let home_dir = self.effective_home_dir();
         self.probe_local_usage_with_home(&home_dir).await
     }
 
@@ -252,10 +390,10 @@ impl DaemonState {
                 let mut ledger = self.inner.ledger.write().await;
                 let mut stored = Vec::with_capacity(updated.len());
                 for account in updated {
-                    let account_id = account.id.clone();
-                    ledger.upsert_account(account);
-                    if let Some(rec) = ledger.get_account(&account_id) {
-                        stored.push(rec.clone());
+                    if let Some(usage) = account.usage
+                        && let Some(rec) = ledger.update_account_usage(&account.id, usage)
+                    {
+                        stored.push(rec);
                     }
                 }
                 stored

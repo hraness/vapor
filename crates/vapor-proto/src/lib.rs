@@ -340,6 +340,41 @@ pub struct EmitEventRequest {
     pub event: PoolEvent,
 }
 
+/// Response payload for `GET /v1/health`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: String,
+    pub version: String,
+}
+
+/// Response payload for `POST /v1/accounts/import`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportAccountsResponse {
+    pub imported: Vec<AccountRecord>,
+    pub skipped: Vec<AccountId>,
+}
+
+/// Request payload for `POST /v1/accounts/{id}/hold`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct HoldAccountRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// Response payload for `DELETE /v1/accounts/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveAccountResponse {
+    pub removed: bool,
+    pub revoked_leases: u32,
+}
+
+/// Error payload returned with `409 Conflict` from `DELETE /v1/accounts/{id}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoveAccountConflict {
+    pub error: String,
+    pub active_sessions: u32,
+}
+
 /// Request payload for acquiring a lease from `vapord`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AcquireLeaseRequest {
@@ -352,4 +387,269 @@ pub struct AcquireLeaseRequest {
     pub allow_cross_provider: bool,
     pub has_queued_images: bool,
     pub ttl_secs: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+    struct GoldenFixturesV1 {
+        health_response: HealthResponse,
+        pool_snapshot: PoolSnapshot,
+        claim_reset_response: ClaimResetResponse,
+        import_accounts_response: ImportAccountsResponse,
+        pool_events: BTreeMap<String, PoolEvent>,
+    }
+
+    fn build_golden_fixtures_v1() -> GoldenFixturesV1 {
+        let ready_usage = UsageSnapshot {
+            observed_at_secs: 1_765_000_100,
+            five_hour: Some(QuotaWindow {
+                used: BasisPoints(3_250),
+                resets_at_secs: Some(1_765_014_400),
+                window_secs: 18_000,
+            }),
+            weekly: Some(QuotaWindow {
+                used: BasisPoints(5_400),
+                resets_at_secs: Some(1_765_500_000),
+                window_secs: 604_800,
+            }),
+            groups: vec![QuotaGroup {
+                name: "claude-opus".to_string(),
+                models: vec![
+                    "claude-opus-4-6".to_string(),
+                    "claude-sonnet-4-6".to_string(),
+                ],
+                five_hour: Some(QuotaWindow {
+                    used: BasisPoints(2_500),
+                    resets_at_secs: Some(1_765_014_400),
+                    window_secs: 18_000,
+                }),
+                weekly: Some(QuotaWindow {
+                    used: BasisPoints(4_000),
+                    resets_at_secs: Some(1_765_500_000),
+                    window_secs: 604_800,
+                }),
+            }],
+            earned_reset_available: true,
+        };
+
+        let ready_account = AccountRecord {
+            id: AccountId("claude:work".to_string()),
+            label: "work@example.com".to_string(),
+            provider: ProviderKind::Claude,
+            pinned_host: None,
+            config_dir: Some("/Users/dev/.config/vapor/profiles/claude/work".to_string()),
+            readiness: AccountReadiness::Ready,
+            usage: Some(ready_usage.clone()),
+            active_sessions: 1,
+            active_frontier_sessions: 1,
+            supports_images: true,
+        };
+
+        let limited_account = AccountRecord {
+            id: AccountId("codex:team".to_string()),
+            label: "team@example.com".to_string(),
+            provider: ProviderKind::Codex,
+            pinned_host: None,
+            config_dir: Some("/Users/dev/.codex".to_string()),
+            readiness: AccountReadiness::Limited {
+                resets_at_secs: Some(1_765_010_000),
+                reason: "5h rate limit reached".to_string(),
+            },
+            usage: Some(UsageSnapshot {
+                observed_at_secs: 1_765_000_050,
+                five_hour: Some(QuotaWindow {
+                    used: BasisPoints::FULL,
+                    resets_at_secs: Some(1_765_010_000),
+                    window_secs: 18_000,
+                }),
+                weekly: None,
+                groups: vec![],
+                earned_reset_available: false,
+            }),
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+
+        let held_account = AccountRecord {
+            id: AccountId("claude:personal".to_string()),
+            label: "personal@example.com".to_string(),
+            provider: ProviderKind::Claude,
+            pinned_host: None,
+            config_dir: Some("/Users/dev/.claude".to_string()),
+            readiness: AccountReadiness::Held {
+                reason: "held by operator".to_string(),
+            },
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        };
+
+        let signed_out_account = AccountRecord {
+            id: AccountId("antigravity:local".to_string()),
+            label: "Antigravity (local)".to_string(),
+            provider: ProviderKind::Antigravity,
+            pinned_host: Some(HostId("macbook-pro".to_string())),
+            config_dir: Some("/Users/dev/.gemini/antigravity-cli".to_string()),
+            readiness: AccountReadiness::SignedOut,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: false,
+        };
+
+        let lease = Lease {
+            token: LeaseToken(7),
+            session_id: SessionId("sess-01".to_string()),
+            host_id: HostId("macbook-pro".to_string()),
+            account_id: AccountId("claude:work".to_string()),
+            provider: ProviderKind::Claude,
+            tier: ModelTier::Frontier,
+            acquired_at_secs: 1_765_000_000,
+            expires_at_secs: 1_765_000_300,
+        };
+
+        let mut metadata = BTreeMap::new();
+        metadata.insert("daemon".to_string(), "vapord".to_string());
+
+        let pool_snapshot = PoolSnapshot {
+            generated_at_secs: 1_765_000_120,
+            accounts: vec![
+                ready_account.clone(),
+                limited_account.clone(),
+                held_account.clone(),
+                signed_out_account.clone(),
+            ],
+            leases: vec![lease.clone()],
+            metadata,
+        };
+
+        let claim_reset_response = ClaimResetResponse {
+            account_id: AccountId("codex:team".to_string()),
+            provider: ProviderKind::Codex,
+            status: ClaimResetStatus::Restored,
+            reason: Some("redeemed earned reset credit".to_string()),
+            claim_url: None,
+            source: "native:codex".to_string(),
+        };
+
+        let import_accounts_response = ImportAccountsResponse {
+            imported: vec![ready_account.clone()],
+            skipped: vec![AccountId("claude:personal".to_string())],
+        };
+
+        let events = [
+            PoolEvent::Snapshot(pool_snapshot.clone()),
+            PoolEvent::LeaseAcquired(lease.clone()),
+            PoolEvent::LeaseReleased {
+                token: LeaseToken(7),
+                session_id: SessionId("sess-01".to_string()),
+            },
+            PoolEvent::AccountUpdated(held_account.clone()),
+            PoolEvent::UsageObserved {
+                account_id: AccountId("claude:work".to_string()),
+                provider: ProviderKind::Claude,
+                usage: ready_usage,
+            },
+            PoolEvent::SessionStarted {
+                session_id: SessionId("sess-01".to_string()),
+                account_id: AccountId("claude:work".to_string()),
+                provider: ProviderKind::Claude,
+                cwd: "/Users/dev/src/vapor".to_string(),
+                started_at_secs: 1_765_000_000,
+            },
+            PoolEvent::SessionEnded {
+                session_id: SessionId("sess-01".to_string()),
+                account_id: AccountId("claude:work".to_string()),
+                provider: ProviderKind::Claude,
+                cwd: "/Users/dev/src/vapor".to_string(),
+                exit_code: 0,
+                transcript_path: Some(
+                    "/Users/dev/.claude/projects/vapor/sess-01.jsonl".to_string(),
+                ),
+                duration_secs: 120,
+            },
+            PoolEvent::LimitHit {
+                session_id: SessionId("sess-01".to_string()),
+                account_id: AccountId("codex:team".to_string()),
+                provider: ProviderKind::Codex,
+                reason: "5h rate limit reached".to_string(),
+            },
+            PoolEvent::HandoffCommitted(HandoffReceipt {
+                session_id: SessionId("sess-01".to_string()),
+                swap_epoch: SwapEpoch(1),
+                from_account: AccountId("codex:team".to_string()),
+                to_account: AccountId("claude:work".to_string()),
+                to_provider: ProviderKind::Claude,
+                committed_at_secs: 1_765_000_115,
+            }),
+            PoolEvent::ResetEligible {
+                account_id: AccountId("claude:work".to_string()),
+                provider: ProviderKind::Claude,
+                claim_url: Some("https://claude.ai/settings/usage".to_string()),
+            },
+        ];
+
+        let mut pool_events = BTreeMap::new();
+        for ev in events {
+            let key = ev.event_name().to_string();
+            let prev = pool_events.insert(key, ev);
+            assert!(prev.is_none(), "duplicate PoolEvent variant in fixture");
+        }
+        assert_eq!(
+            pool_events.len(),
+            10,
+            "all 10 PoolEvent variants must be covered"
+        );
+
+        GoldenFixturesV1 {
+            health_response: HealthResponse {
+                status: "ok".to_string(),
+                version: "0.1.0".to_string(),
+            },
+            pool_snapshot,
+            claim_reset_response,
+            import_accounts_response,
+            pool_events,
+        }
+    }
+
+    #[test]
+    fn golden_json_fixtures_v1_match_byte_for_byte() {
+        let fixtures = build_golden_fixtures_v1();
+        let mut rendered =
+            serde_json::to_string_pretty(&fixtures).expect("serialize golden fixtures");
+        rendered.push('\n');
+
+        let decoded: GoldenFixturesV1 =
+            serde_json::from_str(&rendered).expect("round-trip golden fixtures");
+        assert_eq!(decoded, fixtures);
+
+        let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/v1.json");
+        if std::env::var("UPDATE_FIXTURES").as_deref() == Ok("1") {
+            if let Some(parent) = fixture_path.parent() {
+                std::fs::create_dir_all(parent).expect("create fixtures dir");
+            }
+            std::fs::write(&fixture_path, &rendered).expect("write fixtures/v1.json");
+            return;
+        }
+
+        let expected = std::fs::read_to_string(&fixture_path).unwrap_or_else(|err| {
+            panic!(
+                "failed to read {}: {err} (run `UPDATE_FIXTURES=1 cargo test -p vapor-proto` to generate)",
+                fixture_path.display()
+            )
+        });
+        assert_eq!(
+            rendered,
+            expected,
+            "vapor-proto golden fixture drift detected in {}; run `UPDATE_FIXTURES=1 cargo test -p vapor-proto` if the schema change is intentional",
+            fixture_path.display()
+        );
+    }
 }

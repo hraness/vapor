@@ -12,12 +12,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use vapor_core::contracts::{PoolTransport, RoutingPolicy};
-use vapor_core::lease::PoolLedger;
+use vapor_core::lease::{PoolLedger, RemoveAccountError};
 use vapor_proto::{
-    AccountId, AccountRecord, AcquireLeaseRequest, ClaimResetResponse, ClaimResetStatus,
-    EmitEventRequest, HandoffReceipt, Lease, LeaseToken, PluginInfo, PoolEvent, PoolSnapshot,
-    ProviderKind,
+    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, ClaimResetResponse,
+    ClaimResetStatus, EmitEventRequest, HandoffReceipt, HealthResponse, HoldAccountRequest,
+    ImportAccountsResponse, Lease, LeaseToken, PluginInfo, PoolEvent, PoolSnapshot, ProviderKind,
+    RemoveAccountConflict, RemoveAccountResponse,
 };
+use vapor_providers::discover_local_accounts;
 
 #[cfg(unix)]
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -245,6 +247,77 @@ impl LocalPoolStore {
         Ok(stored)
     }
 
+    /// Insert-only import of discovered accounts into the local pool.
+    pub fn import_accounts(
+        &self,
+        discovered: Vec<AccountRecord>,
+    ) -> Result<ImportAccountsResponse, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "pool mutex poisoned".to_string())?;
+        let (imported, skipped) = guard.ledger.import_accounts(discovered);
+        if !imported.is_empty() {
+            self.persist_locked(&guard)?;
+        }
+        Ok(ImportAccountsResponse { imported, skipped })
+    }
+
+    /// Marks an account as `Held` in the local pool without clobbering `usage`.
+    pub fn hold_account(&self, id: &AccountId, reason: String) -> Result<AccountRecord, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "pool mutex poisoned".to_string())?;
+        let updated = guard
+            .ledger
+            .set_account_readiness(id, AccountReadiness::Held { reason })
+            .ok_or_else(|| format!("account `{}` not found", id.0))?;
+        self.persist_locked(&guard)?;
+        Ok(updated)
+    }
+
+    /// Marks an account as `Ready` in the local pool without clobbering `usage`.
+    pub fn unhold_account(&self, id: &AccountId) -> Result<AccountRecord, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "pool mutex poisoned".to_string())?;
+        let updated = guard
+            .ledger
+            .set_account_readiness(id, AccountReadiness::Ready)
+            .ok_or_else(|| format!("account `{}` not found", id.0))?;
+        self.persist_locked(&guard)?;
+        Ok(updated)
+    }
+
+    /// Removes an account from the local pool (never touching disk profiles).
+    pub fn remove_account(
+        &self,
+        id: &AccountId,
+        force: bool,
+    ) -> Result<RemoveAccountResponse, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "pool mutex poisoned".to_string())?;
+        let revoked = guard
+            .ledger
+            .remove_account(id, force)
+            .map_err(|err| match err {
+                RemoveAccountError::NotFound => format!("account `{}` not found", id.0),
+                RemoveAccountError::ActiveSessions(n) => format!(
+                    "account `{}` has {n} active session(s) (pass `--force` to revoke and remove)",
+                    id.0
+                ),
+            })?;
+        self.persist_locked(&guard)?;
+        Ok(RemoveAccountResponse {
+            removed: true,
+            revoked_leases: revoked.len() as u32,
+        })
+    }
+
     /// Returns a current `PoolSnapshot`.
     pub fn snapshot(&self) -> Result<PoolSnapshot, String> {
         let mut guard = self
@@ -407,30 +480,41 @@ impl VaporClient {
         self.endpoint.as_ref()
     }
 
-    /// Checks whether `vapord` is reachable and healthy (`GET /healthz`).
+    /// Checks whether `vapord` is reachable and healthy (`GET /v1/health`).
     pub async fn health(&self) -> Result<bool, String> {
+        Ok(self.health_info().await?.is_some())
+    }
+
+    /// Fetches `GET /v1/health` from `vapord`, returning `Ok(None)` if unreachable or non-2xx.
+    pub async fn health_info(&self) -> Result<Option<HealthResponse>, String> {
         let Some(ep) = &self.endpoint else {
-            return Ok(false);
+            return Ok(None);
         };
-        match http_request_async(ep, "GET", "/healthz", None).await {
-            Ok(resp) => Ok((200..300).contains(&resp.status)),
-            Err(_) => Ok(false),
+        match http_request_async(ep, "GET", "/v1/health", None).await {
+            Ok(resp) if (200..300).contains(&resp.status) => {
+                if let Ok(parsed) = serde_json::from_slice::<HealthResponse>(&resp.body) {
+                    Ok(Some(parsed))
+                } else {
+                    Ok(Some(HealthResponse {
+                        status: "ok".to_string(),
+                        version: "unknown".to_string(),
+                    }))
+                }
+            }
+            Ok(_) | Err(_) => Ok(None),
         }
     }
 
-    /// Fetches the current `PoolSnapshot` (`GET /v1/pool/snapshot`), falling back locally if configured.
+    /// Fetches the current `PoolSnapshot` (`GET /v1/snapshot`), falling back locally if configured.
     pub async fn snapshot(&self) -> Result<PoolSnapshot, String> {
         if let Some(ep) = &self.endpoint {
-            match http_request_async(ep, "GET", "/v1/pool/snapshot", None).await {
+            match http_request_async(ep, "GET", "/v1/snapshot", None).await {
                 Ok(resp) if (200..300).contains(&resp.status) => {
                     return serde_json::from_slice(&resp.body)
                         .map_err(|e| format!("invalid snapshot JSON from vapord: {e}"));
                 }
                 Ok(resp) => {
-                    return Err(format!(
-                        "vapord /v1/pool/snapshot returned HTTP {}",
-                        resp.status
-                    ));
+                    return Err(format!("vapord /v1/snapshot returned HTTP {}", resp.status));
                 }
                 Err(err) => {
                     if let Some(fb) = &self.fallback {
@@ -500,6 +584,167 @@ impl VaporClient {
             .as_ref()
             .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
             .upsert_account(account.clone())
+    }
+
+    /// Triggers insert-only local account discovery and import (`POST /v1/accounts/import`),
+    /// falling back locally if `vapord` is unreachable.
+    pub async fn import_accounts(&self) -> Result<ImportAccountsResponse, String> {
+        if let Some(ep) = &self.endpoint {
+            match http_request_async(ep, "POST", "/v1/accounts/import", None).await {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    return serde_json::from_slice(&resp.body)
+                        .map_err(|e| format!("invalid import JSON from vapord: {e}"));
+                }
+                Ok(resp) => {
+                    return Err(format!(
+                        "vapord /v1/accounts/import returned HTTP {}",
+                        resp.status
+                    ));
+                }
+                Err(err) => {
+                    if let Some(fb) = &self.fallback {
+                        let home = std::env::var_os("HOME")
+                            .map(PathBuf::from)
+                            .ok_or_else(|| "HOME environment variable is not set".to_string())?;
+                        let discovered = discover_local_accounts(&home);
+                        return fb.import_accounts(discovered);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .ok_or_else(|| "HOME environment variable is not set".to_string())?;
+        let discovered = discover_local_accounts(&home);
+        self.fallback
+            .as_ref()
+            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
+            .import_accounts(discovered)
+    }
+
+    /// Places an account into `Held` state (`POST /v1/accounts/{id}/hold`), falling back locally.
+    pub async fn hold_account(
+        &self,
+        account_id: &AccountId,
+        reason: Option<&str>,
+    ) -> Result<AccountRecord, String> {
+        let resolved_reason = reason
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .unwrap_or("held by operator")
+            .to_string();
+
+        if let Some(ep) = &self.endpoint {
+            let path = format!("/v1/accounts/{}/hold", encode_path_segment(&account_id.0));
+            let body = serde_json::to_vec(&HoldAccountRequest {
+                reason: Some(resolved_reason.clone()),
+            })
+            .map_err(|e| format!("failed to serialize hold request: {e}"))?;
+            match http_request_async(ep, "POST", &path, Some(&body)).await {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    return serde_json::from_slice(&resp.body)
+                        .map_err(|e| format!("invalid account JSON from vapord: {e}"));
+                }
+                Ok(resp) if resp.status == 404 => {
+                    return Err(format!("account `{}` not found", account_id.0));
+                }
+                Ok(resp) => {
+                    return Err(format!("vapord {path} returned HTTP {}", resp.status));
+                }
+                Err(err) => {
+                    if let Some(fb) = &self.fallback {
+                        return fb.hold_account(account_id, resolved_reason);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.fallback
+            .as_ref()
+            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
+            .hold_account(account_id, resolved_reason)
+    }
+
+    /// Restores an account to `Ready` state (`POST /v1/accounts/{id}/unhold`), falling back locally.
+    pub async fn unhold_account(&self, account_id: &AccountId) -> Result<AccountRecord, String> {
+        if let Some(ep) = &self.endpoint {
+            let path = format!("/v1/accounts/{}/unhold", encode_path_segment(&account_id.0));
+            match http_request_async(ep, "POST", &path, None).await {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    return serde_json::from_slice(&resp.body)
+                        .map_err(|e| format!("invalid account JSON from vapord: {e}"));
+                }
+                Ok(resp) if resp.status == 404 => {
+                    return Err(format!("account `{}` not found", account_id.0));
+                }
+                Ok(resp) => {
+                    return Err(format!("vapord {path} returned HTTP {}", resp.status));
+                }
+                Err(err) => {
+                    if let Some(fb) = &self.fallback {
+                        return fb.unhold_account(account_id);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.fallback
+            .as_ref()
+            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
+            .unhold_account(account_id)
+    }
+
+    /// Removes an account from the pool (`DELETE /v1/accounts/{id}[?force=true]`), falling back locally.
+    pub async fn remove_account(
+        &self,
+        account_id: &AccountId,
+        force: bool,
+    ) -> Result<RemoveAccountResponse, String> {
+        if let Some(ep) = &self.endpoint {
+            let base = format!("/v1/accounts/{}", encode_path_segment(&account_id.0));
+            let path = if force {
+                format!("{base}?force=true")
+            } else {
+                base
+            };
+            match http_request_async(ep, "DELETE", &path, None).await {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    return serde_json::from_slice(&resp.body)
+                        .map_err(|e| format!("invalid remove response JSON from vapord: {e}"));
+                }
+                Ok(resp) if resp.status == 404 => {
+                    return Err(format!("account `{}` not found", account_id.0));
+                }
+                Ok(resp) if resp.status == 409 => {
+                    if let Ok(conflict) =
+                        serde_json::from_slice::<RemoveAccountConflict>(&resp.body)
+                    {
+                        return Err(format!(
+                            "account `{}` has {} active session(s) (pass `--force` to revoke and remove)",
+                            account_id.0, conflict.active_sessions
+                        ));
+                    }
+                    return Err(format!(
+                        "account `{}` has active sessions (pass `--force` to revoke and remove)",
+                        account_id.0
+                    ));
+                }
+                Ok(resp) => {
+                    return Err(format!("vapord {path} returned HTTP {}", resp.status));
+                }
+                Err(err) => {
+                    if let Some(fb) = &self.fallback {
+                        return fb.remove_account(account_id, force);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.fallback
+            .as_ref()
+            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
+            .remove_account(account_id, force)
     }
 
     /// Acquires a lease from `vapord` (`POST /v1/leases/acquire`), falling back locally.
@@ -909,17 +1154,14 @@ impl PoolTransport for VaporClient {
 
     fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
         if let Some(ep) = &self.endpoint {
-            match http_request_sync(ep, "GET", "/v1/pool/snapshot", None) {
+            match http_request_sync(ep, "GET", "/v1/snapshot", None) {
                 Ok(resp) if (200..300).contains(&resp.status) => {
                     let snap: PoolSnapshot = serde_json::from_slice(&resp.body)
                         .map_err(|e| format!("invalid snapshot JSON from vapord: {e}"))?;
                     return Ok(snap.accounts);
                 }
                 Ok(resp) => {
-                    return Err(format!(
-                        "vapord /v1/pool/snapshot returned HTTP {}",
-                        resp.status
-                    ));
+                    return Err(format!("vapord /v1/snapshot returned HTTP {}", resp.status));
                 }
                 Err(err) => {
                     if let Some(fb) = &self.fallback {
@@ -1271,7 +1513,7 @@ mod tests {
     #[tokio::test]
     async fn http_exchange_round_trips_over_duplex_stream() {
         let ep = DaemonEndpoint::parse("http://127.0.0.1:7845").unwrap();
-        let req_bytes = build_http_request(&ep, "GET", "/v1/pool/snapshot", None);
+        let req_bytes = build_http_request(&ep, "GET", "/v1/snapshot", None);
 
         let snap = PoolSnapshot {
             generated_at_secs: 100,
@@ -1290,7 +1532,7 @@ mod tests {
             let mut buf = vec![0u8; 4096];
             let n = server_io.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]);
-            assert!(req.starts_with("GET /v1/pool/snapshot HTTP/1.1\r\n"));
+            assert!(req.starts_with("GET /v1/snapshot HTTP/1.1\r\n"));
             assert!(req.contains("Host: 127.0.0.1:7845\r\n"));
             server_io.write_all(raw_resp.as_bytes()).await.unwrap();
             server_io.shutdown().await.unwrap();
@@ -1425,15 +1667,15 @@ mod tests {
         }
 
         let server = tokio::spawn(async move {
-            for _ in 0..12 {
+            for _ in 0..16 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]);
                 let first_line = req.lines().next().unwrap_or("");
-                let (status, body) = if first_line.starts_with("GET /healthz ") {
-                    ("200 OK", r#"{"status":"ok"}"#.to_string())
-                } else if first_line.starts_with("GET /v1/pool/snapshot ") {
+                let (status, body) = if first_line.starts_with("GET /v1/health ") {
+                    ("200 OK", r#"{"status":"ok","version":"0.1.0"}"#.to_string())
+                } else if first_line.starts_with("GET /v1/snapshot ") {
                     let snap = PoolSnapshot {
                         generated_at_secs: 100,
                         accounts: vec![sample_account("claude:a")],
@@ -1449,6 +1691,29 @@ mod tests {
                         metadata: BTreeMap::new(),
                     };
                     ("200 OK", serde_json::to_string(&snap).unwrap())
+                } else if first_line.starts_with("POST /v1/accounts/import ") {
+                    let resp = ImportAccountsResponse {
+                        imported: vec![sample_account("claude:a")],
+                        skipped: vec![AccountId("codex:existing".into())],
+                    };
+                    ("200 OK", serde_json::to_string(&resp).unwrap())
+                } else if first_line.starts_with("POST /v1/accounts/claude:a/hold ") {
+                    let mut acc = sample_account("claude:a");
+                    acc.readiness = AccountReadiness::Held {
+                        reason: "maintenance".into(),
+                    };
+                    ("200 OK", serde_json::to_string(&acc).unwrap())
+                } else if first_line.starts_with("POST /v1/accounts/claude:a/unhold ") {
+                    (
+                        "200 OK",
+                        serde_json::to_string(&sample_account("claude:a")).unwrap(),
+                    )
+                } else if first_line.starts_with("DELETE /v1/accounts/claude:a?force=true ") {
+                    let resp = RemoveAccountResponse {
+                        removed: true,
+                        revoked_leases: 1,
+                    };
+                    ("200 OK", serde_json::to_string(&resp).unwrap())
                 } else if first_line.starts_with("POST /v1/accounts/codex:a/claim-reset ") {
                     let resp = ClaimResetResponse {
                         account_id: AccountId("codex:a".into()),
@@ -1574,6 +1839,34 @@ mod tests {
             })
             .await
             .unwrap();
+
+        let imported = client.import_accounts().await.unwrap();
+        assert_eq!(imported.imported.len(), 1);
+        assert_eq!(imported.skipped, vec![AccountId("codex:existing".into())]);
+
+        let held = client
+            .hold_account(&AccountId("claude:a".into()), Some("maintenance"))
+            .await
+            .unwrap();
+        assert_eq!(
+            held.readiness,
+            AccountReadiness::Held {
+                reason: "maintenance".into()
+            }
+        );
+
+        let unheld = client
+            .unhold_account(&AccountId("claude:a".into()))
+            .await
+            .unwrap();
+        assert_eq!(unheld.readiness, AccountReadiness::Ready);
+
+        let removed = client
+            .remove_account(&AccountId("claude:a".into()), true)
+            .await
+            .unwrap();
+        assert!(removed.removed);
+        assert_eq!(removed.revoked_leases, 1);
 
         server.await.unwrap();
     }
