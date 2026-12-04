@@ -1,11 +1,12 @@
 use std::env;
 use std::path::PathBuf;
 use std::process::ExitCode;
-use vapor::client::VaporClient;
-use vapor::rex::rex_status_summary;
+use vapor::client::{DAEMON_URL_ENV, DEFAULT_DAEMON_URL, VaporClient};
+use vapor::rex::{RexEnv, open_url_via_rex, rex_status_summary};
 use vapor::swap::{PtySessionRunner, RunnerConfig};
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, HostId, ProviderKind};
 use vapor_providers::discover_legacy_accounts;
+use vapor_tui::{TuiAction, TuiConfig, run_tui};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -13,6 +14,9 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 enum Command {
     Help,
     Version,
+    Tui {
+        override_graphics: Option<bool>,
+    },
     RunProvider {
         provider: ProviderKind,
         extra_args: Vec<String>,
@@ -36,12 +40,15 @@ where
 {
     let mut iter = args.into_iter();
     let Some(first) = iter.next() else {
-        return Ok(Command::Help);
+        return Ok(Command::Tui {
+            override_graphics: None,
+        });
     };
 
     match first.as_str() {
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
+        "tui" => parse_tui_args(iter),
         "claude" => Ok(Command::RunProvider {
             provider: ProviderKind::Claude,
             extra_args: iter.collect(),
@@ -60,6 +67,24 @@ where
             "unknown subcommand `{other}` (run `vapor --help` for usage)"
         )),
     }
+}
+
+fn parse_tui_args<I>(iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut override_graphics: Option<bool> = None;
+    for flag in iter {
+        match flag.as_str() {
+            "--no-graphics" => override_graphics = Some(false),
+            "--graphics" => override_graphics = Some(true),
+            "-h" | "--help" => return Ok(Command::Help),
+            other => {
+                return Err(format!("unknown flag `{other}` for `vapor tui`"));
+            }
+        }
+    }
+    Ok(Command::Tui { override_graphics })
 }
 
 fn parse_pool_args<I>(mut iter: I) -> Result<Command, String>
@@ -170,6 +195,8 @@ fn print_help() {
 vapor {VERSION} — Subscription router and in-place PTY swap wrapper
 
 USAGE:
+  vapor                                   Launch interactive pool TUI
+  vapor tui [--no-graphics | --graphics]  Launch interactive TUI with graphics override
   vapor claude [args...]
   vapor codex [args...]
   vapor agy [args...]
@@ -213,6 +240,70 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         }
         Command::Version => {
             println!("vapor {VERSION}");
+            Ok(0)
+        }
+        Command::Tui { override_graphics } => {
+            let client = VaporClient::from_env()?;
+            let daemon_healthy = client.health().await.unwrap_or(false);
+            let initial_snapshot = client.snapshot().await?;
+            let daemon_label = if daemon_healthy {
+                env::var(DAEMON_URL_ENV).unwrap_or_else(|_| DEFAULT_DAEMON_URL.to_string())
+            } else {
+                "local".to_string()
+            };
+            let rex_env = RexEnv::detect();
+            let rex_summary = if rex_env.is_inside_rex() {
+                format!(
+                    "rex: {}",
+                    rex_env
+                        .server
+                        .as_deref()
+                        .or(rex_env.session.as_deref())
+                        .unwrap_or("active")
+                )
+            } else {
+                "rex: standalone".to_string()
+            };
+
+            let config = TuiConfig {
+                initial_snapshot,
+                override_graphics,
+                rex_summary,
+                daemon_label,
+                ..TuiConfig::default()
+            };
+
+            let handle = tokio::runtime::Handle::current();
+            tokio::task::spawn_blocking(move || {
+                run_tui(config, |action, state| match action {
+                    Some(TuiAction::ProbeNow) => match handle.block_on(client.probe()) {
+                        Ok(snap) => {
+                            state.update_snapshot(snap);
+                            state.status_message = Some("Pool probe complete.".to_string());
+                        }
+                        Err(err) => {
+                            state.status_message = Some(format!("Probe failed: {err}"));
+                        }
+                    },
+                    Some(TuiAction::OpenResetUrl(url)) => match open_url_via_rex(&url) {
+                        Ok(()) => {
+                            state.status_message = Some(format!("Opened reset URL via Rex: {url}"));
+                        }
+                        Err(err) => {
+                            state.status_message = Some(format!("Open URL failed: {err}"));
+                        }
+                    },
+                    None => {
+                        if let Ok(snap) = handle.block_on(client.snapshot()) {
+                            state.update_snapshot(snap);
+                        }
+                    }
+                })
+                .map_err(|e| format!("TUI failed: {e}"))
+            })
+            .await
+            .map_err(|e| format!("TUI task panicked: {e}"))??;
+
             Ok(0)
         }
         Command::RexStatus => {
@@ -362,6 +453,39 @@ mod tests {
 
     fn vec_s(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_tui_commands() {
+        assert_eq!(
+            parse_args(vec_s(&[])).unwrap(),
+            Command::Tui {
+                override_graphics: None,
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["tui"])).unwrap(),
+            Command::Tui {
+                override_graphics: None,
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["tui", "--no-graphics"])).unwrap(),
+            Command::Tui {
+                override_graphics: Some(false),
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["tui", "--graphics"])).unwrap(),
+            Command::Tui {
+                override_graphics: Some(true),
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["tui", "--help"])).unwrap(),
+            Command::Help
+        );
+        assert!(parse_args(vec_s(&["tui", "--unknown"])).is_err());
     }
 
     #[test]

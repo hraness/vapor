@@ -1,0 +1,536 @@
+//! Ratatui layout and Kitty Graphics Protocol overlay renderer for Vapor.
+
+use ratatui::{
+    Frame,
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::{Line, Span},
+    widgets::{Block, BorderType, Borders, Cell, Paragraph, Row, Table, TableState},
+};
+use vapor_core::rank_accounts;
+use vapor_proto::{AccountReadiness, AccountRecord, BasisPoints, ModelTier, ProviderKind};
+
+use crate::{
+    app::{ActivePane, TuiState},
+    graphics::{GraphicsMode, encode_kitty_png, render_capacity_gauge_pixmap, usage_gradient_rgb},
+};
+
+// Sleek dark modern palette.
+const BG_SURFACE: Color = Color::Rgb(0x0f, 0x11, 0x17);
+const BG_PANEL: Color = Color::Rgb(0x16, 0x19, 0x25);
+const BG_SELECTED: Color = Color::Rgb(0x23, 0x28, 0x3b);
+const BORDER_DIM: Color = Color::Rgb(0x2a, 0x30, 0x45);
+const ACCENT: Color = Color::Rgb(0x7a, 0xa2, 0xf7);
+const READY: Color = Color::Rgb(0x9e, 0xce, 0x6a);
+const WARN: Color = Color::Rgb(0xe0, 0xaf, 0x68);
+const LIMITED: Color = Color::Rgb(0xf7, 0x76, 0x8e);
+const TEXT_PRIMARY: Color = Color::Rgb(0xc0, 0xca, 0xf5);
+const TEXT_MUTED: Color = Color::Rgb(0x78, 0x7c, 0x99);
+const PILL_CLAUDE: Color = Color::Rgb(0xd9, 0x77, 0x57);
+const PILL_CODEX: Color = Color::Rgb(0x73, 0xda, 0xca);
+const PILL_AGY: Color = Color::Rgb(0xbb, 0x9a, 0xf7);
+
+const KITTY_HEADER_GAUGE_ID: u32 = 1;
+const KITTY_GAUGE_COLS: u16 = 20;
+
+/// Renders a complete Ratatui frame for the current [`TuiState`].
+pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
+    let area = frame.area();
+    frame.render_widget(
+        Block::default().style(Style::default().bg(BG_SURFACE)),
+        area,
+    );
+
+    let root = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(6),
+            Constraint::Length(2),
+        ])
+        .split(area);
+
+    draw_header(frame, root[0], state);
+    draw_main_split(frame, root[1], state);
+    draw_footer(frame, root[2], state);
+}
+
+/// Emits a positioned Kitty Graphics Protocol overlay (an anti-aliased `tiny-skia` pooled
+/// capacity gauge in the header) when `state.graphics_mode == GraphicsMode::KittyGraphics`.
+pub fn render_kitty_overlay(state: &TuiState, area: Rect) -> Option<String> {
+    if state.graphics_mode != GraphicsMode::KittyGraphics || area.width < 48 || area.height < 6 {
+        return None;
+    }
+
+    let pooled_used_bps = compute_pooled_usage_bps(&state.snapshot.accounts);
+    let pixmap = render_capacity_gauge_pixmap(220, 22, pooled_used_bps, [0x7a, 0xa2, 0xf7])?;
+    let encoded = encode_kitty_png(KITTY_HEADER_GAUGE_ID, &pixmap, KITTY_GAUGE_COLS, 1).ok()?;
+
+    // Place inside the right side of the 3-row header border (1-based ANSI cursor coordinates).
+    let row = area.y.saturating_add(2);
+    let col = area
+        .x
+        .saturating_add(area.width)
+        .saturating_sub(KITTY_GAUGE_COLS + 1);
+
+    Some(format!("\x1b[s\x1b[{row};{col}H{encoded}\x1b[u"))
+}
+
+fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let total_accounts = state.snapshot.accounts.len();
+    let ready_accounts = state
+        .snapshot
+        .accounts
+        .iter()
+        .filter(|a| a.readiness == AccountReadiness::Ready)
+        .count();
+    let active_sessions = state.snapshot.leases.len();
+    let pooled_bps = compute_pooled_usage_bps(&state.snapshot.accounts);
+
+    let gfx_style = match state.graphics_mode {
+        GraphicsMode::KittyGraphics => Style::default()
+            .fg(BG_SURFACE)
+            .bg(ACCENT)
+            .add_modifier(Modifier::BOLD),
+        GraphicsMode::UnicodeTruecolor => Style::default()
+            .fg(TEXT_PRIMARY)
+            .bg(BORDER_DIM)
+            .add_modifier(Modifier::BOLD),
+    };
+
+    let mut spans = vec![
+        Span::styled(
+            " VAPOR ",
+            Style::default()
+                .fg(BG_SURFACE)
+                .bg(ACCENT)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(&state.rex_summary, Style::default().fg(TEXT_PRIMARY)),
+        Span::styled(" · ", Style::default().fg(TEXT_MUTED)),
+        Span::styled(
+            format!(" {} ", state.daemon_label),
+            Style::default().fg(READY).bg(BG_SELECTED),
+        ),
+        Span::raw(" "),
+        Span::styled(format!(" {} ", state.graphics_mode.badge()), gfx_style),
+        Span::styled(" · ", Style::default().fg(TEXT_MUTED)),
+        Span::styled(
+            format!("{ready_accounts}/{total_accounts} ready"),
+            Style::default().fg(if ready_accounts > 0 { READY } else { WARN }),
+        ),
+        Span::styled(" · ", Style::default().fg(TEXT_MUTED)),
+        Span::styled(
+            format!("{active_sessions} sess"),
+            Style::default().fg(ACCENT),
+        ),
+    ];
+
+    // Show a crisp Unicode pooled capacity bar when in Unicode fallback mode.
+    if state.graphics_mode == GraphicsMode::UnicodeTruecolor && area.width >= 64 {
+        let pct = pooled_bps / 100;
+        let color = bps_color(pooled_bps);
+        spans.push(Span::styled(" · ", Style::default().fg(TEXT_MUTED)));
+        spans.push(Span::styled(
+            format!("pool {} {:>3}%", unicode_bar(pooled_bps, 8), pct),
+            Style::default().fg(color),
+        ));
+    }
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .style(Style::default().bg(BG_PANEL));
+
+    let header = Paragraph::new(Line::from(spans)).block(block);
+    frame.render_widget(header, area);
+}
+
+fn draw_main_split(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let chunks = if area.width >= 155 {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .split(area)
+    } else {
+        Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+            .split(area)
+    };
+
+    draw_pool_table(frame, chunks[0], state);
+    draw_sessions_table(frame, chunks[1], state);
+}
+
+fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let is_active = state.active_pane == ActivePane::Pool;
+    let border_color = if is_active { ACCENT } else { BORDER_DIM };
+
+    let block = Block::default()
+        .title(Span::styled(
+            " Account Pool & Quota ",
+            Style::default()
+                .fg(if is_active { ACCENT } else { TEXT_PRIMARY })
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(BG_PANEL));
+
+    let ranked = rank_accounts(&state.snapshot.accounts, state.snapshot.generated_at_secs);
+    if ranked.is_empty() {
+        let empty = Paragraph::new(Line::from(Span::styled(
+            "No accounts enrolled in pool.",
+            Style::default().fg(TEXT_MUTED),
+        )))
+        .alignment(Alignment::Center)
+        .block(block);
+        frame.render_widget(empty, area);
+        return;
+    }
+
+    let header_cells = [
+        "#",
+        "Provider",
+        "Account",
+        "Readiness",
+        "5h Usage",
+        "7d Usage",
+        "Sess",
+        "Reset",
+    ]
+    .into_iter()
+    .map(|h| Cell::from(h).style(Style::default().fg(TEXT_MUTED).add_modifier(Modifier::BOLD)));
+    let header = Row::new(header_cells).height(1);
+
+    let rows: Vec<Row> = ranked
+        .iter()
+        .enumerate()
+        .map(|(idx, acc)| build_account_row(idx + 1, acc))
+        .collect();
+
+    let widths = [
+        Constraint::Length(3),
+        Constraint::Length(9),
+        Constraint::Min(12),
+        Constraint::Length(10),
+        Constraint::Length(14),
+        Constraint::Length(14),
+        Constraint::Length(6),
+        Constraint::Length(6),
+    ];
+
+    let highlight_style = if is_active {
+        Style::default()
+            .bg(BG_SELECTED)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().bg(Color::Rgb(0x1b, 0x1f, 0x2e))
+    };
+
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(block)
+        .row_highlight_style(highlight_style);
+
+    let mut table_state = TableState::default();
+    table_state.select(Some(state.selected_account.min(ranked.len() - 1)));
+    frame.render_stateful_widget(table, area, &mut table_state);
+}
+
+fn build_account_row<'a>(rank: usize, acc: &'a AccountRecord) -> Row<'a> {
+    let rank_cell = Cell::from(format!("{rank:>2}")).style(Style::default().fg(TEXT_MUTED));
+    let provider_cell = provider_pill_cell(acc.provider);
+    let label_cell = Cell::from(acc.label.as_str()).style(Style::default().fg(TEXT_PRIMARY));
+    let readiness_cell = readiness_badge_cell(&acc.readiness);
+
+    let five_h_cell = quota_cell(
+        acc.usage
+            .as_ref()
+            .and_then(|u| u.five_hour.as_ref())
+            .map(|w| w.used),
+    );
+    let weekly_cell = quota_cell(
+        acc.usage
+            .as_ref()
+            .and_then(|u| u.weekly.as_ref())
+            .map(|w| w.used),
+    );
+
+    let sess_str = if acc.active_frontier_sessions > 0 {
+        format!("{}({}F)", acc.active_sessions, acc.active_frontier_sessions)
+    } else {
+        acc.active_sessions.to_string()
+    };
+    let sess_cell = Cell::from(sess_str).style(Style::default().fg(if acc.active_sessions > 0 {
+        ACCENT
+    } else {
+        TEXT_MUTED
+    }));
+
+    let has_reset = acc.usage.as_ref().is_some_and(|u| u.earned_reset_available);
+    let reset_cell = if has_reset {
+        Cell::from("RESET").style(
+            Style::default()
+                .fg(BG_SURFACE)
+                .bg(WARN)
+                .add_modifier(Modifier::BOLD),
+        )
+    } else {
+        Cell::from("—").style(Style::default().fg(TEXT_MUTED))
+    };
+
+    Row::new([
+        rank_cell,
+        provider_cell,
+        label_cell,
+        readiness_cell,
+        five_h_cell,
+        weekly_cell,
+        sess_cell,
+        reset_cell,
+    ])
+}
+
+fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let is_active = state.active_pane == ActivePane::Sessions;
+    let border_color = if is_active { ACCENT } else { BORDER_DIM };
+
+    let block = Block::default()
+        .title(Span::styled(
+            " Active Sessions ",
+            Style::default()
+                .fg(if is_active { ACCENT } else { TEXT_PRIMARY })
+                .add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(BG_PANEL));
+
+    if state.snapshot.leases.is_empty() {
+        let empty = Paragraph::new(Line::from(Span::styled(
+            "No active sessions.",
+            Style::default().fg(TEXT_MUTED),
+        )))
+        .alignment(Alignment::Center)
+        .block(block);
+        frame.render_widget(empty, area);
+        return;
+    }
+
+    let header = Row::new(
+        ["Session", "Host", "Provider", "Account", "Tier", "TTL"]
+            .into_iter()
+            .map(|h| {
+                Cell::from(h).style(Style::default().fg(TEXT_MUTED).add_modifier(Modifier::BOLD))
+            }),
+    )
+    .height(1);
+
+    let now = state.snapshot.generated_at_secs;
+    let rows: Vec<Row> = state
+        .snapshot
+        .leases
+        .iter()
+        .map(|lease| {
+            let ttl_secs = lease.expires_at_secs.saturating_sub(now);
+            let ttl_text = format_ttl(ttl_secs);
+            let ttl_color = if ttl_secs == 0 {
+                LIMITED
+            } else if ttl_secs < 60 {
+                WARN
+            } else {
+                READY
+            };
+
+            let tier_label = match lease.tier {
+                ModelTier::Frontier => "Frontier",
+                ModelTier::Standard => "Standard",
+                ModelTier::Hydrogen => "Hydrogen",
+            };
+
+            Row::new([
+                Cell::from(lease.session_id.0.as_str()).style(Style::default().fg(TEXT_PRIMARY)),
+                Cell::from(lease.host_id.0.as_str()).style(Style::default().fg(TEXT_MUTED)),
+                provider_pill_cell(lease.provider),
+                Cell::from(lease.account_id.0.as_str()).style(Style::default().fg(TEXT_PRIMARY)),
+                Cell::from(tier_label).style(Style::default().fg(ACCENT)),
+                Cell::from(ttl_text).style(Style::default().fg(ttl_color)),
+            ])
+        })
+        .collect();
+
+    let widths = [
+        Constraint::Min(8),
+        Constraint::Length(8),
+        Constraint::Length(8),
+        Constraint::Min(10),
+        Constraint::Length(8),
+        Constraint::Length(6),
+    ];
+
+    let highlight_style = if is_active {
+        Style::default()
+            .bg(BG_SELECTED)
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().bg(Color::Rgb(0x1b, 0x1f, 0x2e))
+    };
+
+    let table = Table::new(rows, widths)
+        .header(header)
+        .block(block)
+        .row_highlight_style(highlight_style);
+
+    let mut table_state = TableState::default();
+    table_state.select(Some(
+        state.selected_session.min(state.snapshot.leases.len() - 1),
+    ));
+    frame.render_stateful_widget(table, area, &mut table_state);
+}
+
+fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .split(area);
+
+    let status_text = state
+        .status_message
+        .as_deref()
+        .unwrap_or("Ready · Live pool snapshot synchronized");
+    let status_line = Paragraph::new(Line::from(vec![
+        Span::styled(" ● ", Style::default().fg(READY)),
+        Span::styled(status_text, Style::default().fg(TEXT_PRIMARY)),
+    ]))
+    .style(Style::default().bg(BG_SURFACE));
+    frame.render_widget(status_line, rows[0]);
+
+    let keys = Paragraph::new(Line::from(vec![
+        Span::styled(
+            " j/k",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" nav · ", Style::default().fg(TEXT_MUTED)),
+        Span::styled(
+            "Tab",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" pane · ", Style::default().fg(TEXT_MUTED)),
+        Span::styled(
+            "p",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" probe · ", Style::default().fg(TEXT_MUTED)),
+        Span::styled(
+            "r",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" reset · ", Style::default().fg(TEXT_MUTED)),
+        Span::styled(
+            "g",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" gfx · ", Style::default().fg(TEXT_MUTED)),
+        Span::styled(
+            "q",
+            Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(" quit", Style::default().fg(TEXT_MUTED)),
+    ]))
+    .style(Style::default().bg(BG_SURFACE));
+    frame.render_widget(keys, rows[1]);
+}
+
+fn provider_pill_cell(provider: ProviderKind) -> Cell<'static> {
+    let (label, color) = match provider {
+        ProviderKind::Claude => (" CLAUDE ", PILL_CLAUDE),
+        ProviderKind::Codex => (" CODEX  ", PILL_CODEX),
+        ProviderKind::Antigravity => ("  AGY   ", PILL_AGY),
+    };
+    Cell::from(label).style(
+        Style::default()
+            .fg(BG_SURFACE)
+            .bg(color)
+            .add_modifier(Modifier::BOLD),
+    )
+}
+
+fn readiness_badge_cell(readiness: &AccountReadiness) -> Cell<'static> {
+    match readiness {
+        AccountReadiness::Ready => {
+            Cell::from("READY").style(Style::default().fg(READY).add_modifier(Modifier::BOLD))
+        }
+        AccountReadiness::Limited { .. } => {
+            Cell::from("LIMITED").style(Style::default().fg(LIMITED).add_modifier(Modifier::BOLD))
+        }
+        AccountReadiness::Held { .. } => {
+            Cell::from("HELD").style(Style::default().fg(WARN).add_modifier(Modifier::BOLD))
+        }
+        AccountReadiness::SignedOut => {
+            Cell::from("SIGNED OUT").style(Style::default().fg(TEXT_MUTED))
+        }
+    }
+}
+
+fn quota_cell(used: Option<BasisPoints>) -> Cell<'static> {
+    let Some(bps) = used else {
+        return Cell::from("  n/a").style(Style::default().fg(TEXT_MUTED));
+    };
+    let val = bps.0.min(10_000);
+    let pct = val / 100;
+    let bar = unicode_bar(val, 8);
+    Cell::from(format!("{bar} {pct:>3}%")).style(Style::default().fg(bps_color(val)))
+}
+
+fn unicode_bar(used_bps: u16, width: usize) -> String {
+    let clamped = usize::from(used_bps.min(10_000));
+    let filled = (clamped * width + 5_000) / 10_000;
+    let filled = filled.min(width);
+    let mut s = String::with_capacity(width * 3);
+    for _ in 0..filled {
+        s.push('█');
+    }
+    for _ in filled..width {
+        s.push('░');
+    }
+    s
+}
+
+fn bps_color(used_bps: u16) -> Color {
+    let [r, g, b] = usage_gradient_rgb(used_bps);
+    Color::Rgb(r, g, b)
+}
+
+fn compute_pooled_usage_bps(accounts: &[AccountRecord]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut count: u32 = 0;
+    for acc in accounts {
+        if let Some(window) = acc
+            .usage
+            .as_ref()
+            .and_then(|u| u.five_hour.as_ref().or(u.weekly.as_ref()))
+        {
+            sum += u32::from(window.used.0.min(10_000));
+            count += 1;
+        }
+    }
+    sum.checked_div(count).unwrap_or(0) as u16
+}
+
+fn format_ttl(secs: u64) -> String {
+    if secs == 0 {
+        "exp".to_string()
+    } else if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m{:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}

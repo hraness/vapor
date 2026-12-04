@@ -1,0 +1,148 @@
+//! State-of-the-art hybrid Ratatui + `tiny-skia` Kitty Graphics Protocol TUI for Vapor.
+
+pub mod app;
+pub mod graphics;
+pub mod ui;
+
+use std::io::{self, Stdout, Write};
+use std::time::{Duration, Instant};
+
+use crossterm::{
+    cursor::{Hide, Show},
+    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    execute,
+    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+};
+use ratatui::{Terminal, backend::CrosstermBackend};
+use vapor_proto::PoolSnapshot;
+
+pub use app::{ActivePane, TuiAction, TuiState};
+pub use graphics::GraphicsMode;
+
+/// Configuration for launching the interactive Vapor TUI.
+#[derive(Debug, Clone)]
+pub struct TuiConfig {
+    pub initial_snapshot: PoolSnapshot,
+    pub override_graphics: Option<bool>,
+    pub rex_summary: String,
+    pub daemon_label: String,
+    pub tick_rate: Duration,
+    pub refresh_interval: Duration,
+}
+
+impl Default for TuiConfig {
+    fn default() -> Self {
+        Self {
+            initial_snapshot: PoolSnapshot::default(),
+            override_graphics: None,
+            rex_summary: "rex: local".to_string(),
+            daemon_label: "local".to_string(),
+            tick_rate: Duration::from_millis(250),
+            refresh_interval: Duration::from_secs(2),
+        }
+    }
+}
+
+/// Panic-safe RAII guard that enters raw mode + alternate screen and restores
+/// terminal state (including Kitty Graphics cleanup) on drop.
+struct TerminalGuard;
+
+impl TerminalGuard {
+    fn enter() -> io::Result<Self> {
+        enable_raw_mode()?;
+        let mut stdout = io::stdout();
+        if let Err(err) = execute!(stdout, EnterAlternateScreen, Hide) {
+            let _ = disable_raw_mode();
+            return Err(err);
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let mut stdout = io::stdout();
+        let _ = stdout.write_all(graphics::encode_kitty_delete_all().as_bytes());
+        let _ = stdout.write_all(graphics::SYNC_END.as_bytes());
+        let _ = execute!(stdout, Show, LeaveAlternateScreen);
+        let _ = stdout.flush();
+        let _ = disable_raw_mode();
+    }
+}
+
+/// Runs the interactive Vapor TUI event loop with DEC 2026 synchronized output,
+/// 250ms input polling, 2s auto-refresh, and clean Kitty Graphics cleanup on exit.
+///
+/// `on_tick_or_action` is invoked with `Some(action)` when the user triggers an action
+/// (`ProbeNow`, `OpenResetUrl`), and with `None` on each auto-refresh interval.
+pub fn run_tui<F>(config: TuiConfig, mut on_tick_or_action: F) -> io::Result<()>
+where
+    F: FnMut(Option<TuiAction>, &mut TuiState),
+{
+    let _guard = TerminalGuard::enter()?;
+    let backend = CrosstermBackend::new(io::stdout());
+    let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
+
+    let graphics_mode = graphics::detect_graphics_mode(config.override_graphics);
+    let mut state = TuiState::new(
+        config.initial_snapshot,
+        graphics_mode,
+        config.rex_summary,
+        config.daemon_label,
+    );
+    let mut last_refresh = Instant::now();
+    let mut kitty_active = false;
+
+    while !state.should_quit {
+        render_synchronized_frame(&mut terminal, &state, &mut kitty_active)?;
+
+        if event::poll(config.tick_rate)?
+            && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+                state.should_quit = true;
+            } else if let Some(action) = state.handle_key(key.code) {
+                on_tick_or_action(Some(action), &mut state);
+            }
+        }
+
+        if !state.should_quit && last_refresh.elapsed() >= config.refresh_interval {
+            on_tick_or_action(None, &mut state);
+            last_refresh = Instant::now();
+        }
+    }
+
+    Ok(())
+}
+
+fn render_synchronized_frame(
+    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
+    state: &TuiState,
+    kitty_active: &mut bool,
+) -> io::Result<()> {
+    terminal
+        .backend_mut()
+        .write_all(graphics::SYNC_BEGIN.as_bytes())?;
+
+    let mut frame_area = ratatui::layout::Rect::default();
+    terminal.draw(|frame| {
+        frame_area = frame.area();
+        ui::draw_frame(frame, state);
+    })?;
+
+    if let Some(overlay) = ui::render_kitty_overlay(state, frame_area) {
+        terminal.backend_mut().write_all(overlay.as_bytes())?;
+        *kitty_active = true;
+    } else if *kitty_active {
+        terminal
+            .backend_mut()
+            .write_all(graphics::encode_kitty_delete_all().as_bytes())?;
+        *kitty_active = false;
+    }
+
+    terminal
+        .backend_mut()
+        .write_all(graphics::SYNC_END.as_bytes())?;
+    terminal.backend_mut().flush()
+}

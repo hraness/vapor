@@ -177,10 +177,7 @@ pub(crate) fn is_account_eligible(
     {
         return false;
     }
-    if has_queued_images && !account.supports_images {
-        return false;
-    }
-    true
+    !(has_queued_images && !account.supports_images)
 }
 
 /// Returns `true` if `account` may accept an additional `ModelTier::Frontier` session.

@@ -9,6 +9,7 @@ vapor-proto = { workspace = true }
 vapor-core = { workspace = true }
 vapor-vt = { workspace = true }
 vapor-providers = { workspace = true }
+vapor-tui = { workspace = true }
 portable-pty = { workspace = true }
 tokio = { workspace = true }
 serde = { workspace = true }

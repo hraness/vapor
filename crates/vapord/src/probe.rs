@@ -1,0 +1,808 @@
+//! Local best-effort usage prober for `vapord` (`POST /v1/probe`).
+//!
+//! - For [`ProviderKind::Antigravity`]: runs `agy usage --json` with a 5-second timeout
+//!   and `AGY_CLI_DISABLE_AUTO_UPDATE=true`, parsing output via
+//!   [`vapor_providers::antigravity::parse_agy_usage_json`].
+//! - For [`ProviderKind::Claude`] and [`ProviderKind::Codex`]: reads cached usage from
+//!   `<home_dir>/.local/state/diocles/capacity.json` if present, extracting 5h/7d
+//!   percentages and reset timestamps without failing when absent or differently shaped.
+
+use std::fs;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::process::Command;
+use vapor_proto::{AccountRecord, BasisPoints, ProviderKind, QuotaWindow, UsageSnapshot};
+use vapor_providers::antigravity::{
+    FIVE_HOUR_WINDOW_SECS, WEEKLY_WINDOW_SECS, parse_agy_usage_json,
+};
+
+const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Probes local usage for enrolled accounts and returns only the accounts whose usage
+/// snapshot was updated.
+pub async fn probe_local_usage(
+    accounts: &[AccountRecord],
+    home_dir: &Path,
+    now_secs: u64,
+) -> Vec<AccountRecord> {
+    let agy_bin = resolve_agy_bin();
+    probe_local_usage_with_agy_bin(accounts, home_dir, now_secs, &agy_bin).await
+}
+
+async fn probe_local_usage_with_agy_bin(
+    accounts: &[AccountRecord],
+    home_dir: &Path,
+    now_secs: u64,
+    agy_bin: &str,
+) -> Vec<AccountRecord> {
+    let mut updated = Vec::new();
+
+    let has_antigravity = accounts
+        .iter()
+        .any(|a| a.provider == ProviderKind::Antigravity);
+    let agy_usage = if has_antigravity {
+        probe_antigravity_usage(agy_bin, now_secs).await
+    } else {
+        None
+    };
+
+    let capacity_root = load_diocles_capacity_json(home_dir);
+
+    for account in accounts {
+        match account.provider {
+            ProviderKind::Antigravity => {
+                if let Some(ref usage) = agy_usage {
+                    let mut next = account.clone();
+                    next.usage = Some(usage.clone());
+                    updated.push(next);
+                }
+            }
+            ProviderKind::Claude | ProviderKind::Codex => {
+                if let Some(ref root) = capacity_root
+                    && let Some(usage) = extract_capacity_usage(root, account, now_secs)
+                {
+                    let mut next = account.clone();
+                    next.usage = Some(usage);
+                    updated.push(next);
+                }
+            }
+        }
+    }
+
+    updated
+}
+
+fn resolve_agy_bin() -> String {
+    for key in ["VAPOR_AGY_BIN", "OH_AGY_BIN"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "agy".to_string()
+}
+
+async fn probe_antigravity_usage(agy_bin: &str, now_secs: u64) -> Option<UsageSnapshot> {
+    let mut cmd = Command::new(agy_bin);
+    cmd.args(["usage", "--json"])
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+
+    let output = tokio::time::timeout(AGY_PROBE_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    parse_agy_usage_json(stdout.trim(), now_secs).ok()
+}
+
+fn load_diocles_capacity_json(home_dir: &Path) -> Option<Value> {
+    let path = home_dir
+        .join(".local")
+        .join("state")
+        .join("diocles")
+        .join("capacity.json");
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn extract_capacity_usage(
+    root: &Value,
+    account: &AccountRecord,
+    now_secs: u64,
+) -> Option<UsageSnapshot> {
+    let provider_key = account.provider.as_str();
+    let observed_at = root
+        .get("checkedAt")
+        .or_else(|| root.get("checked_at"))
+        .or_else(|| root.get("observed_at_secs"))
+        .and_then(parse_timestamp_secs)
+        .unwrap_or(now_secs);
+
+    let mut entries: Vec<(Option<&str>, &Value)> = Vec::new();
+
+    if let Some(provider_obj) = root
+        .get("providers")
+        .and_then(|p| p.get(provider_key))
+        .or_else(|| root.get(provider_key))
+        && let Some(accts) = provider_obj.get("accounts")
+    {
+        collect_account_entries(accts, &mut entries);
+    }
+
+    if let Some(accts) = root.get("accounts") {
+        collect_account_entries(accts, &mut entries);
+    }
+
+    let matched = entries
+        .into_iter()
+        .find(|(key_hint, entry)| entry_matches_account(*key_hint, entry, account))?;
+
+    parse_capacity_entry_usage(matched.1, observed_at)
+}
+
+fn collect_account_entries<'a>(val: &'a Value, out: &mut Vec<(Option<&'a str>, &'a Value)>) {
+    match val {
+        Value::Array(arr) => {
+            for item in arr {
+                if item.is_object() {
+                    out.push((None, item));
+                }
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if v.is_object() {
+                    out.push((Some(k.as_str()), v));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn entry_matches_account(key_hint: Option<&str>, entry: &Value, account: &AccountRecord) -> bool {
+    let Some(obj) = entry.as_object() else {
+        return false;
+    };
+
+    if let Some(prov) = obj.get("provider").and_then(Value::as_str)
+        && !prov.eq_ignore_ascii_case(account.provider.as_str())
+    {
+        return false;
+    }
+
+    let id_full = account.id.0.as_str();
+    let id_stripped = id_full
+        .split_once(':')
+        .map(|(_, rest)| rest)
+        .unwrap_or(id_full);
+    let label = account.label.as_str();
+
+    let dir_hash = account.config_dir.as_deref().and_then(|dir| {
+        let p = Path::new(dir);
+        let name = p.file_name().and_then(|n| n.to_str());
+        match name {
+            Some("config" | "home") => p
+                .parent()
+                .and_then(|par| par.file_name())
+                .and_then(|n| n.to_str()),
+            other => other,
+        }
+    });
+
+    let mut account_keys: Vec<&str> = vec![id_full, id_stripped, label];
+    if let Some(hash) = dir_hash {
+        account_keys.push(hash);
+    }
+
+    let mut entry_keys: Vec<&str> = Vec::new();
+    if let Some(k) = key_hint {
+        entry_keys.push(k);
+    }
+    for field in [
+        "id",
+        "accountId",
+        "account_id",
+        "label",
+        "name",
+        "email",
+        "profileKey",
+        "profile_key",
+    ] {
+        if let Some(s) = obj.get(field).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                entry_keys.push(trimmed);
+            }
+        }
+    }
+
+    for ak in &account_keys {
+        for ek in &entry_keys {
+            if ak.eq_ignore_ascii_case(ek) {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+fn parse_capacity_entry_usage(entry: &Value, observed_at_secs: u64) -> Option<UsageSnapshot> {
+    let obj = entry.as_object()?;
+
+    let mut five_hour = [
+        "five_hour",
+        "fiveHour",
+        "5h",
+        "window5h",
+        "shortWindow",
+        "short_window",
+    ]
+    .into_iter()
+    .find_map(|k| obj.get(k))
+    .and_then(|v| parse_window_object(v, FIVE_HOUR_WINDOW_SECS));
+
+    let mut weekly = [
+        "weekly",
+        "seven_day",
+        "sevenDay",
+        "7d",
+        "window7d",
+        "longWindow",
+        "long_window",
+    ]
+    .into_iter()
+    .find_map(|k| obj.get(k))
+    .and_then(|v| parse_window_object(v, WEEKLY_WINDOW_SECS));
+
+    if five_hour.is_none()
+        && let Some(used) = [
+            "fiveHourUsedPercent",
+            "five_hour_used_percent",
+            "five_hour_percent",
+            "usedPercent5h",
+            "used_percent_5h",
+            "pct5h",
+        ]
+        .into_iter()
+        .find_map(|k| obj.get(k))
+        .and_then(parse_percent_to_bps)
+    {
+        let resets_at_secs = [
+            "fiveHourResetAt",
+            "five_hour_reset_at",
+            "fiveHourResetsAt",
+            "resetAt5h",
+            "resets_at_5h",
+        ]
+        .into_iter()
+        .find_map(|k| obj.get(k))
+        .and_then(parse_timestamp_secs);
+        five_hour = Some(QuotaWindow {
+            used,
+            resets_at_secs,
+            window_secs: FIVE_HOUR_WINDOW_SECS,
+        });
+    }
+
+    if weekly.is_none()
+        && let Some(used) = [
+            "weeklyUsedPercent",
+            "weekly_used_percent",
+            "weekly_percent",
+            "sevenDayUsedPercent",
+            "seven_day_used_percent",
+            "usedPercent7d",
+            "used_percent_7d",
+            "pct7d",
+        ]
+        .into_iter()
+        .find_map(|k| obj.get(k))
+        .and_then(parse_percent_to_bps)
+    {
+        let resets_at_secs = [
+            "weeklyResetAt",
+            "weekly_reset_at",
+            "sevenDayResetAt",
+            "seven_day_reset_at",
+            "resetAt7d",
+            "resets_at_7d",
+        ]
+        .into_iter()
+        .find_map(|k| obj.get(k))
+        .and_then(parse_timestamp_secs);
+        weekly = Some(QuotaWindow {
+            used,
+            resets_at_secs,
+            window_secs: WEEKLY_WINDOW_SECS,
+        });
+    }
+
+    // Fallback: single-window shape (e.g., Diocles codex account with usedPercent + resetAt + windowSeconds).
+    if five_hour.is_none()
+        && weekly.is_none()
+        && let Some(used) = ["usedPercent", "used_percent", "utilization", "percent"]
+            .into_iter()
+            .find_map(|k| obj.get(k))
+            .and_then(parse_percent_to_bps)
+    {
+        let resets_at_secs = [
+            "resetAt",
+            "resetsAt",
+            "reset_at",
+            "resets_at",
+            "resets_at_secs",
+        ]
+        .into_iter()
+        .find_map(|k| obj.get(k))
+        .and_then(parse_timestamp_secs);
+        let window_secs = ["windowSeconds", "window_secs", "windowSecs"]
+            .into_iter()
+            .find_map(|k| obj.get(k))
+            .and_then(Value::as_u64)
+            .unwrap_or(FIVE_HOUR_WINDOW_SECS);
+        let win = QuotaWindow {
+            used,
+            resets_at_secs,
+            window_secs,
+        };
+        if window_secs >= 86_400 {
+            weekly = Some(win);
+        } else {
+            five_hour = Some(win);
+        }
+    }
+
+    if five_hour.is_none() && weekly.is_none() {
+        return None;
+    }
+
+    let earned_reset_available = obj
+        .get("earned_reset_available")
+        .or_else(|| obj.get("earnedResetAvailable"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    Some(UsageSnapshot {
+        observed_at_secs,
+        five_hour,
+        weekly,
+        groups: Vec::new(),
+        earned_reset_available,
+    })
+}
+
+fn parse_window_object(val: &Value, default_window_secs: u64) -> Option<QuotaWindow> {
+    let obj = val.as_object()?;
+    let used = if let Some(bps) = obj.get("used_bps").and_then(Value::as_u64) {
+        BasisPoints(bps.min(10_000) as u16)
+    } else if let Some(pct) = ["usedPercent", "used_percent", "percent", "utilization"]
+        .into_iter()
+        .find_map(|k| obj.get(k))
+        .and_then(parse_percent_to_bps)
+    {
+        pct
+    } else if let Some(rem_pct) = ["remainingPercent", "remaining_percent"]
+        .into_iter()
+        .find_map(|k| obj.get(k))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+    {
+        percent_to_bps(100.0 - rem_pct.clamp(0.0, 100.0))
+    } else if let Some(frac) = obj
+        .get("used_fraction")
+        .or_else(|| obj.get("usedFraction"))
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite())
+    {
+        percent_to_bps(frac.clamp(0.0, 1.0) * 100.0)
+    } else {
+        let rem = obj
+            .get("remaining_fraction")
+            .or_else(|| obj.get("remainingFraction"))
+            .and_then(Value::as_f64)
+            .filter(|v| v.is_finite())?;
+        percent_to_bps((1.0 - rem.clamp(0.0, 1.0)) * 100.0)
+    };
+
+    let resets_at_secs = [
+        "resetAt",
+        "resetsAt",
+        "reset_at",
+        "resets_at",
+        "resets_at_secs",
+        "reset_time",
+        "resetTime",
+    ]
+    .into_iter()
+    .find_map(|k| obj.get(k))
+    .and_then(parse_timestamp_secs);
+
+    let window_secs = ["windowSeconds", "window_secs", "windowSecs"]
+        .into_iter()
+        .find_map(|k| obj.get(k))
+        .and_then(Value::as_u64)
+        .unwrap_or(default_window_secs);
+
+    Some(QuotaWindow {
+        used,
+        resets_at_secs,
+        window_secs,
+    })
+}
+
+fn parse_percent_to_bps(val: &Value) -> Option<BasisPoints> {
+    let n = val.as_f64()?;
+    if !n.is_finite() {
+        return None;
+    }
+    Some(percent_to_bps(n))
+}
+
+fn percent_to_bps(pct: f64) -> BasisPoints {
+    let clamped = pct.clamp(0.0, 100.0);
+    let bps = (clamped * 100.0).round() as u16;
+    BasisPoints(bps.min(10_000))
+}
+
+fn parse_timestamp_secs(val: &Value) -> Option<u64> {
+    if let Some(n) = val.as_u64() {
+        return Some(if n > 10_000_000_000 { n / 1_000 } else { n });
+    }
+    if let Some(s) = val.as_str() {
+        let trimmed = s.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(n) = trimmed.parse::<u64>() {
+            return Some(if n > 10_000_000_000 { n / 1_000 } else { n });
+        }
+        return parse_rfc3339_to_unix_secs(trimmed);
+    }
+    None
+}
+
+fn parse_rfc3339_to_unix_secs(input: &str) -> Option<u64> {
+    let bytes = input.as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || (bytes[10] != b'T' && bytes[10] != b't' && bytes[10] != b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+
+    let year: i64 = input[0..4].parse().ok()?;
+    let month: u32 = input[5..7].parse().ok()?;
+    let day: u32 = input[8..10].parse().ok()?;
+    let hour: u32 = input[11..13].parse().ok()?;
+    let minute: u32 = input[14..16].parse().ok()?;
+    let second: u32 = input[17..19].parse().ok()?;
+
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+
+    let mut idx = 19;
+    if idx < bytes.len() && bytes[idx] == b'.' {
+        idx += 1;
+        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
+            idx += 1;
+        }
+    }
+
+    let tz = &input[idx..];
+    let offset_secs: i64 = if tz.eq_ignore_ascii_case("Z") {
+        0
+    } else if tz.len() == 6
+        && (tz.starts_with('+') || tz.starts_with('-'))
+        && tz.as_bytes()[3] == b':'
+    {
+        let sign = if tz.starts_with('+') { 1i64 } else { -1i64 };
+        let tz_h: i64 = tz[1..3].parse().ok()?;
+        let tz_m: i64 = tz[4..6].parse().ok()?;
+        if tz_h > 23 || tz_m > 59 {
+            return None;
+        }
+        sign * (tz_h * 3600 + tz_m * 60)
+    } else {
+        return None;
+    };
+
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let m_adj = (month as i64) + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m_adj + 2) / 5 + (day as i64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add((hour as i64) * 3600 + (minute as i64) * 60 + (second as i64))?
+        .checked_sub(offset_secs)?;
+    u64::try_from(secs).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use vapor_proto::{AccountId, AccountReadiness, HostId};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "vapor-probe-test-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).expect("create temp dir");
+        dir
+    }
+
+    fn sample_account(id: &str, label: &str, provider: ProviderKind) -> AccountRecord {
+        AccountRecord {
+            id: AccountId(id.to_string()),
+            label: label.to_string(),
+            provider,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Ready,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: provider != ProviderKind::Antigravity,
+        }
+    }
+
+    #[tokio::test]
+    async fn probes_claude_and_codex_from_diocles_capacity_json() {
+        let home = unique_temp_dir("capacity");
+        let diocles_state = home.join(".local/state/diocles");
+        fs::create_dir_all(&diocles_state).unwrap();
+        fs::write(
+            diocles_state.join("capacity.json"),
+            r#"{
+                "checkedAt": 1700000000000,
+                "providers": {
+                    "claude": {
+                        "accounts": [
+                            {
+                                "id": "hraness",
+                                "five_hour": { "usedPercent": 32.5, "resetAt": 1700003600 },
+                                "weekly": { "usedPercent": 64.0, "resetAt": "2026-12-10T00:00:00Z" }
+                            }
+                        ]
+                    },
+                    "codex": {
+                        "accounts": [
+                            {
+                                "id": "team-codex",
+                                "label": "team-codex",
+                                "usedPercent": 45.0,
+                                "resetAt": 1700010000,
+                                "windowSeconds": 18000
+                            }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let accounts = vec![
+            sample_account("claude:hraness", "hraness", ProviderKind::Claude),
+            sample_account("codex:team-codex", "team-codex", ProviderKind::Codex),
+            sample_account("codex:unknown", "unknown", ProviderKind::Codex),
+        ];
+
+        let updated =
+            probe_local_usage_with_agy_bin(&accounts, &home, 1_700_000_050, "nonexistent-agy")
+                .await;
+        assert_eq!(updated.len(), 2);
+
+        let claude = updated
+            .iter()
+            .find(|a| a.id == AccountId("claude:hraness".to_string()))
+            .expect("updated claude");
+        let claude_usage = claude.usage.as_ref().expect("claude usage");
+        assert_eq!(claude_usage.observed_at_secs, 1_700_000_000);
+        assert_eq!(
+            claude_usage.five_hour.as_ref().unwrap().used,
+            BasisPoints(3_250)
+        );
+        assert_eq!(
+            claude_usage.five_hour.as_ref().unwrap().resets_at_secs,
+            Some(1_700_003_600)
+        );
+        assert_eq!(
+            claude_usage.weekly.as_ref().unwrap().used,
+            BasisPoints(6_400)
+        );
+        assert!(
+            claude_usage
+                .weekly
+                .as_ref()
+                .unwrap()
+                .resets_at_secs
+                .is_some()
+        );
+
+        let codex = updated
+            .iter()
+            .find(|a| a.id == AccountId("codex:team-codex".to_string()))
+            .expect("updated codex");
+        let codex_usage = codex.usage.as_ref().expect("codex usage");
+        assert_eq!(
+            codex_usage.five_hour.as_ref().unwrap().used,
+            BasisPoints(4_500)
+        );
+        assert_eq!(
+            codex_usage.five_hour.as_ref().unwrap().resets_at_secs,
+            Some(1_700_010_000)
+        );
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn missing_or_invalid_capacity_json_is_non_fatal() {
+        let home = unique_temp_dir("missing-capacity");
+        let accounts = vec![sample_account("claude:a", "a", ProviderKind::Claude)];
+        let updated =
+            probe_local_usage_with_agy_bin(&accounts, &home, 100, "nonexistent-agy").await;
+        assert!(updated.is_empty());
+
+        let diocles_state = home.join(".local/state/diocles");
+        fs::create_dir_all(&diocles_state).unwrap();
+        fs::write(diocles_state.join("capacity.json"), "not json").unwrap();
+        let updated =
+            probe_local_usage_with_agy_bin(&accounts, &home, 100, "nonexistent-agy").await;
+        assert!(updated.is_empty());
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probes_antigravity_via_agy_usage_json() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = unique_temp_dir("agy-probe");
+        let script = home.join("fake-agy");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+if [ "$1" = "usage" ] && [ "$2" = "--json" ] && [ "$AGY_CLI_DISABLE_AUTO_UPDATE" = "true" ]; then
+  printf '{"buckets":[{"id":"gemini-5h","remaining_fraction":0.75,"reset_time":1700005000},{"id":"gemini-weekly","remaining_fraction":0.5,"reset_time":1700500000}]}'
+  exit 0
+fi
+exit 1
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut agy = sample_account(
+            "antigravity:local",
+            "Antigravity (local)",
+            ProviderKind::Antigravity,
+        );
+        agy.pinned_host = Some(HostId("local".to_string()));
+
+        let updated =
+            probe_local_usage_with_agy_bin(&[agy], &home, 1_700_000_123, script.to_str().unwrap())
+                .await;
+        assert_eq!(updated.len(), 1);
+        let usage = updated[0].usage.as_ref().expect("agy usage");
+        assert_eq!(usage.observed_at_secs, 1_700_000_123);
+        assert_eq!(usage.five_hour.as_ref().unwrap().used, BasisPoints(2_500));
+        assert_eq!(usage.weekly.as_ref().unwrap().used, BasisPoints(5_000));
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn daemon_state_probe_upserts_persists_and_broadcasts() {
+        use crate::state::{DaemonState, load_snapshot};
+        use vapor_core::RoutingPolicy;
+        use vapor_proto::PoolEvent;
+
+        let home = unique_temp_dir("state-probe");
+        let diocles_state = home.join(".local/state/diocles");
+        fs::create_dir_all(&diocles_state).unwrap();
+        fs::write(
+            diocles_state.join("capacity.json"),
+            r#"{
+                "providers": {
+                    "codex": {
+                        "accounts": [
+                            { "id": "work", "usedPercent": 20.0, "resetAt": 1700020000, "windowSeconds": 18000 }
+                        ]
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let state_path = home.join("pool.json");
+        let state = DaemonState::new(RoutingPolicy::default(), Some(state_path.clone()), None);
+        state
+            .upsert_account(sample_account("codex:work", "work", ProviderKind::Codex))
+            .await
+            .unwrap();
+
+        let mut rx = state.subscribe();
+        let snapshot = state.probe_local_usage_with_home(&home).await.unwrap();
+
+        let updated = snapshot
+            .accounts
+            .iter()
+            .find(|a| a.id == AccountId("codex:work".to_string()))
+            .expect("codex:work in snapshot");
+        assert_eq!(
+            updated
+                .usage
+                .as_ref()
+                .unwrap()
+                .five_hour
+                .as_ref()
+                .unwrap()
+                .used,
+            BasisPoints(2_000)
+        );
+
+        let event = rx.try_recv().expect("AccountUpdated broadcast");
+        match event {
+            PoolEvent::AccountUpdated(rec) => {
+                assert_eq!(rec.id, AccountId("codex:work".to_string()));
+                assert_eq!(
+                    rec.usage.as_ref().unwrap().five_hour.as_ref().unwrap().used,
+                    BasisPoints(2_000)
+                );
+            }
+            other => panic!("expected AccountUpdated, got {other:?}"),
+        }
+
+        let persisted = load_snapshot(&state_path).expect("load persisted pool.json");
+        assert_eq!(
+            persisted.accounts[0]
+                .usage
+                .as_ref()
+                .unwrap()
+                .five_hour
+                .as_ref()
+                .unwrap()
+                .used,
+            BasisPoints(2_000)
+        );
+
+        let _ = fs::remove_dir_all(&home);
+    }
+}

@@ -61,6 +61,7 @@ pub fn router(state: DaemonState) -> Router {
         .route("/v1/leases/renew", post(renew_lease))
         .route("/v1/leases/release", post(release_lease))
         .route("/v1/handoffs", post(commit_handoff))
+        .route("/v1/probe", post(probe_usage))
         .route("/v1/events", get(events_ws))
         .with_state(state)
 }
@@ -166,6 +167,16 @@ async fn commit_handoff(
 ) -> Json<HandoffReceipt> {
     state.commit_handoff(receipt.clone());
     Json(receipt)
+}
+
+async fn probe_usage(
+    State(state): State<DaemonState>,
+) -> Result<Json<PoolSnapshot>, (StatusCode, String)> {
+    state
+        .probe_local_usage()
+        .await
+        .map(Json)
+        .map_err(internal_error)
 }
 
 async fn events_ws(ws: WebSocketUpgrade, State(state): State<DaemonState>) -> Response {

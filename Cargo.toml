@@ -5,6 +5,7 @@ members = [
     "crates/vapor-core",
     "crates/vapor-vt",
     "crates/vapor-providers",
+    "crates/vapor-tui",
     "crates/vapord",
     "crates/vapor",
     "crates/vapor-sim",
@@ -21,9 +22,14 @@ vapor-proto = { path = "crates/vapor-proto" }
 vapor-core = { path = "crates/vapor-core" }
 vapor-vt = { path = "crates/vapor-vt" }
 vapor-providers = { path = "crates/vapor-providers" }
+vapor-tui = { path = "crates/vapor-tui" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
+base64 = "0.22"
+ratatui = { version = "0.29", default-features = false, features = ["crossterm"] }
+crossterm = "0.28"
+tiny-skia = "0.11"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time", "process", "signal"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "ws", "tokio"] }
 portable-pty = "0.9"

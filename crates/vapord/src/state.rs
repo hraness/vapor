@@ -159,6 +159,59 @@ impl DaemonState {
         Ok(stored)
     }
 
+    /// Probes local usage for all enrolled accounts, upserts updated usage into the ledger,
+    /// persists `pool.json`, broadcasts `PoolEvent::AccountUpdated` for each updated account,
+    /// and returns the updated [`PoolSnapshot`].
+    pub async fn probe_local_usage(&self) -> io::Result<PoolSnapshot> {
+        let home_dir = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        self.probe_local_usage_with_home(&home_dir).await
+    }
+
+    /// Like [`Self::probe_local_usage`], using an explicit `home_dir`.
+    pub async fn probe_local_usage_with_home(&self, home_dir: &Path) -> io::Result<PoolSnapshot> {
+        let now = Self::now_secs();
+        let accounts = {
+            let ledger = self.inner.ledger.read().await;
+            ledger.snapshot(now).accounts
+        };
+
+        let updated = crate::probe::probe_local_usage(&accounts, home_dir, now).await;
+        if !updated.is_empty() {
+            let stored_accounts = {
+                let mut ledger = self.inner.ledger.write().await;
+                let mut stored = Vec::with_capacity(updated.len());
+                for account in updated {
+                    let account_id = account.id.clone();
+                    ledger.upsert_account(account);
+                    if let Some(rec) = ledger.get_account(&account_id) {
+                        stored.push(rec.clone());
+                    }
+                }
+                stored
+            };
+
+            self.persist().await?;
+            for stored in stored_accounts {
+                let _ = self
+                    .inner
+                    .events
+                    .send(PoolEvent::AccountUpdated(stored.clone()));
+                if stored
+                    .usage
+                    .as_ref()
+                    .is_some_and(|u| u.earned_reset_available)
+                {
+                    self.trigger_reset_hook(stored.id.clone(), stored.provider, None);
+                }
+            }
+        }
+
+        Ok(self.snapshot().await)
+    }
+
     /// Attempts to acquire a lease matching `req`, persisting and broadcasting on success.
     pub async fn acquire_lease(&self, req: AcquireLeaseRequest) -> io::Result<Option<Lease>> {
         let now = Self::now_secs();

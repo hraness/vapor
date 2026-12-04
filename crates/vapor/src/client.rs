@@ -444,6 +444,32 @@ impl VaporClient {
             .snapshot()
     }
 
+    /// Triggers an immediate probe on `vapord` (`POST /v1/probe`) and returns the refreshed
+    /// `PoolSnapshot`, falling back to `self.snapshot().await` if the daemon is unreachable.
+    pub async fn probe(&self) -> Result<PoolSnapshot, String> {
+        if let Some(ep) = &self.endpoint {
+            match http_request_async(ep, "POST", "/v1/probe", None).await {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    if resp.body.is_empty() {
+                        return self.snapshot().await;
+                    }
+                    return serde_json::from_slice(&resp.body)
+                        .map_err(|e| format!("invalid probe snapshot JSON from vapord: {e}"));
+                }
+                Ok(resp) => {
+                    return Err(format!("vapord /v1/probe returned HTTP {}", resp.status));
+                }
+                Err(err) => {
+                    if let Some(fb) = &self.fallback {
+                        return fb.snapshot();
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.snapshot().await
+    }
+
     /// Inserts or updates an account in `vapord` (`POST /v1/accounts`), falling back locally.
     pub async fn upsert_account(&self, account: &AccountRecord) -> Result<AccountRecord, String> {
         if let Some(ep) = &self.endpoint {
@@ -1105,6 +1131,9 @@ mod tests {
         let snap = client.snapshot().await.unwrap();
         assert_eq!(snap.accounts.len(), 1);
 
+        let probed = client.probe().await.unwrap();
+        assert_eq!(probed.accounts.len(), 1);
+
         let lease = client
             .acquire_lease(&AcquireLeaseRequest {
                 session_id: SessionId("s-local".into()),
@@ -1157,7 +1186,7 @@ mod tests {
         }
 
         let server = tokio::spawn(async move {
-            for _ in 0..7 {
+            for _ in 0..8 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap();
@@ -1168,6 +1197,14 @@ mod tests {
                 } else if first_line.starts_with("GET /v1/pool/snapshot ") {
                     let snap = PoolSnapshot {
                         generated_at_secs: 100,
+                        accounts: vec![sample_account("claude:a")],
+                        leases: vec![],
+                        metadata: BTreeMap::new(),
+                    };
+                    ("200 OK", serde_json::to_string(&snap).unwrap())
+                } else if first_line.starts_with("POST /v1/probe ") {
+                    let snap = PoolSnapshot {
+                        generated_at_secs: 101,
                         accounts: vec![sample_account("claude:a")],
                         leases: vec![],
                         metadata: BTreeMap::new(),
@@ -1211,6 +1248,8 @@ mod tests {
         assert!(client.health().await.unwrap());
         let snap = client.snapshot().await.unwrap();
         assert_eq!(snap.accounts.len(), 1);
+        let probed = client.probe().await.unwrap();
+        assert_eq!(probed.generated_at_secs, 101);
         let acc = client
             .upsert_account(&sample_account("claude:a"))
             .await
