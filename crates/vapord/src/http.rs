@@ -3,29 +3,27 @@
 use std::future::Future;
 use std::io;
 
+use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast::error::RecvError;
+use vapor_core::RemoveAccountError;
+pub use vapor_proto::HealthResponse;
 use vapor_proto::{
     AccountId, AccountRecord, AcquireLeaseRequest, ClaimResetResponse, EmitEventRequest,
-    HandoffReceipt, Lease, LeaseToken, PluginInfo, PoolEvent, PoolSnapshot,
+    HandoffReceipt, HoldAccountRequest, ImportAccountsResponse, Lease, LeaseToken, PluginInfo,
+    PoolEvent, PoolSnapshot, RemoveAccountConflict, RemoveAccountResponse,
 };
 
-use crate::state::DaemonState;
+use crate::state::{DaemonState, RemoveAccountStateError};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// Response payload for `GET /v1/health`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HealthResponse {
-    pub status: String,
-    pub version: String,
-}
+const DEFAULT_HOLD_REASON: &str = "held by operator";
 
 /// Request payload for `POST /v1/leases/renew`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,12 +50,31 @@ pub struct ReleaseLeaseResponse {
     pub released: bool,
 }
 
+/// Parses `force=true` / `force=1` from a raw URL query string.
+fn parse_force_query(raw: Option<&str>) -> bool {
+    let Some(query) = raw else {
+        return false;
+    };
+    query.split('&').any(|pair| {
+        let Some((key, value)) = pair.split_once('=') else {
+            return false;
+        };
+        key == "force" && matches!(value.to_ascii_lowercase().as_str(), "true" | "1" | "yes")
+    })
+}
+
 /// Builds the `axum::Router` exposing all `vapord` v1 HTTP and WebSocket endpoints.
 pub fn router(state: DaemonState) -> Router {
     Router::new()
         .route("/v1/health", get(health))
+        .route("/healthz", get(health))
         .route("/v1/snapshot", get(snapshot))
+        .route("/v1/pool/snapshot", get(snapshot))
         .route("/v1/accounts", post(upsert_account))
+        .route("/v1/accounts/import", post(import_accounts))
+        .route("/v1/accounts/{id}", delete(remove_account))
+        .route("/v1/accounts/{id}/hold", post(hold_account))
+        .route("/v1/accounts/{id}/unhold", post(unhold_account))
         .route("/v1/accounts/{id}/claim-reset", post(claim_reset))
         .route("/v1/leases/acquire", post(acquire_lease))
         .route("/v1/leases/renew", post(renew_lease))
@@ -131,6 +148,86 @@ async fn upsert_account(
         .await
         .map(Json)
         .map_err(internal_error)
+}
+
+async fn import_accounts(
+    State(state): State<DaemonState>,
+) -> Result<Json<ImportAccountsResponse>, (StatusCode, String)> {
+    state
+        .import_local_accounts()
+        .await
+        .map(Json)
+        .map_err(internal_error)
+}
+
+async fn hold_account(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<AccountRecord>, (StatusCode, String)> {
+    let reason = if body.trim_ascii().is_empty() {
+        DEFAULT_HOLD_REASON.to_string()
+    } else {
+        let req: HoldAccountRequest = serde_json::from_slice(&body)
+            .map_err(|err| (StatusCode::BAD_REQUEST, format!("invalid JSON body: {err}")))?;
+        req.reason
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| DEFAULT_HOLD_REASON.to_string())
+    };
+
+    match state
+        .hold_account(&AccountId(id.clone()), reason)
+        .await
+        .map_err(internal_error)?
+    {
+        Some(acc) => Ok(Json(acc)),
+        None => Err((StatusCode::NOT_FOUND, format!("account '{id}' not found"))),
+    }
+}
+
+async fn unhold_account(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+) -> Result<Json<AccountRecord>, (StatusCode, String)> {
+    match state
+        .unhold_account(&AccountId(id.clone()))
+        .await
+        .map_err(internal_error)?
+    {
+        Some(acc) => Ok(Json(acc)),
+        None => Err((StatusCode::NOT_FOUND, format!("account '{id}' not found"))),
+    }
+}
+
+async fn remove_account(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+    RawQuery(raw_query): RawQuery,
+) -> Response {
+    let force = parse_force_query(raw_query.as_deref());
+    match state.remove_account(&AccountId(id.clone()), force).await {
+        Ok(revoked_leases) => (
+            StatusCode::OK,
+            Json(RemoveAccountResponse {
+                removed: true,
+                revoked_leases,
+            }),
+        )
+            .into_response(),
+        Err(RemoveAccountStateError::Ledger(RemoveAccountError::NotFound)) => {
+            (StatusCode::NOT_FOUND, format!("account '{id}' not found")).into_response()
+        }
+        Err(RemoveAccountStateError::Ledger(RemoveAccountError::ActiveSessions(n))) => (
+            StatusCode::CONFLICT,
+            Json(RemoveAccountConflict {
+                error: "account has active sessions".to_string(),
+                active_sessions: n,
+            }),
+        )
+            .into_response(),
+        Err(RemoveAccountStateError::Io(err)) => internal_error(err).into_response(),
+    }
 }
 
 async fn acquire_lease(
