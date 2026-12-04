@@ -105,8 +105,13 @@ pub struct UsageSnapshot {
 #[serde(rename_all = "snake_case")]
 pub enum AccountReadiness {
     Ready,
-    Limited { resets_at_secs: Option<u64>, reason: String },
-    Held { reason: String },
+    Limited {
+        resets_at_secs: Option<u64>,
+        reason: String,
+    },
+    Held {
+        reason: String,
+    },
     SignedOut,
 }
 
@@ -207,10 +212,17 @@ pub struct PoolSnapshot {
 pub enum PoolEvent {
     Snapshot(PoolSnapshot),
     LeaseAcquired(Lease),
-    LeaseReleased { token: LeaseToken, session_id: SessionId },
+    LeaseReleased {
+        token: LeaseToken,
+        session_id: SessionId,
+    },
     AccountUpdated(AccountRecord),
     HandoffCommitted(HandoffReceipt),
-    ResetEligible { account_id: AccountId, provider: ProviderKind, claim_url: Option<String> },
+    ResetEligible {
+        account_id: AccountId,
+        provider: ProviderKind,
+        claim_url: Option<String>,
+    },
 }
 
 /// Request payload for acquiring a lease from `vapord`.

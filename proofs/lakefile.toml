@@ -1,0 +1,6 @@
+name = "vapor_proofs"
+version = "0.1.0"
+defaultTargets = ["VaporProofs"]
+
+[[lean_lib]]
+name = "VaporProofs"
