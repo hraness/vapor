@@ -10,11 +10,12 @@
 
 <h1 align="center">Vapor</h1>
 
-Subscription router and in-place PTY wrapper for **Claude Code**, **Codex**, and **Antigravity**. When an account hits a usage limit, Vapor verifies quota exhaustion, stages the handoff transcript, and swaps the child PTY in place so your terminal pane and scrollback never jump.
+Self-organizing **[Rex](https://superlogical.com)** task dispatcher and in-place subscription router for **Claude Code**, **Codex**, and **Antigravity**. Throw a prompt at `vapor dispatch` to route it into the right Rex session, window bucket, and calm 2-pane split—or run Vapor standalone in any terminal to pool local accounts and swap sessions in place when a quota cap hits.
 
 [![CI](https://github.com/hraness/vapor/actions/workflows/ci.yml/badge.svg)](https://github.com/hraness/vapor/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 &nbsp;·&nbsp; [vapor.town](https://vapor.town)
+&nbsp;·&nbsp; [vapor-mac](https://github.com/hraness/vapor-mac)
 &nbsp;·&nbsp; [vapor-browser](https://github.com/hraness/vapor-browser)
 &nbsp;·&nbsp; [vapor-plugin-claude-reset](https://github.com/hraness/vapor-plugin-claude-reset)
 
@@ -28,16 +29,23 @@ Subscription router and in-place PTY wrapper for **Claude Code**, **Codex**, and
 
 ## Why Vapor
 
-- **In-place PTY rotation:** Run `vapor claude`, `vapor codex`, or `vapor agy` inside any terminal or [Rex](https://superlogical.com) pane. On a rate limit, `vapor-vt` detects the boundary, stages the transcript, verifies the original session has not advanced or renewed quota before stopping it (`NoStaleOriginalStop`), and swaps the replacement child process in place—keeping scrollback, pane geometry, and `OSC 7501` status transitions intact.
-- **Native zero-browser quota probing & inline Codex resets:** `vapord` probes live quota windows directly via `claude -p /usage`, `codex app-server`, and `agy usage --json`. When a Codex account has an earned reset available, Vapor redeems it inline via `account/rateLimitResetCredit/consume` (or on demand with `vapor pool claim-reset`) without rotating away.
-- **Interactive Kitty Graphics & Unicode TUI:** Run `vapor` (or `vapor tui`) to inspect account readiness, quota windows, active leases, and live probes. Renders high-resolution charts via the Kitty Graphics Protocol in Rex and Ghostty, with automatic Unicode fallback everywhere else (`--graphics` / `--no-graphics`).
-- **Multi-machine pooling across macOS & Linux:** Run a single `vapord` coordinator over HTTP, WebSocket (`/v1/events`), or a Unix domain socket. Share account leases, usage telemetry, and fallback routing across machines over `rex forward` or Tailscale.
-- **Lifecycle plugin seam:** Drop `plugin.toml` (or `plugin.json`) manifests into `~/.config/vapor/plugins/<name>/` to react to pool events (`session_started`, `session_ended`, `limit_hit`, `handoff_committed`, `reset_eligible`) or provide capabilities like `claim_reset:<provider>`.
+- **Self-organizing Rex task dispatch (v0.2):** Run `vapor dispatch @project "fix flaky CI"` and Vapor's deterministic router (`route_dispatch`) resolves the project & working directory, classifies the window bucket (`ci`, `ui`, `auth`, `main`), respects a calm `max_panes_per_window = 2` split cap, spawns `vapor claude|codex|agy --task <id>` inside [Rex](https://superlogical.com), and tracks live state (`launching` → `working` → `waiting` → `idle` → `exited`) via `vapor tasks` and `/v1/tasks`.
+- **Built for Rex, loosely coupled as a standalone router:** Vapor pairs natively with Rex (sessions, split panes, `rex forward`, and desktop/iOS status via `OSC 7501`), while keeping subscription routing completely independent—run `vapor claude`, `vapor codex`, `vapor agy`, the Pool TUI (`vapor`), and [`Vapor.app`](https://github.com/hraness/vapor-mac) in Ghostty, Kitty, iTerm2, or any POSIX terminal without Rex.
+- **In-place PTY rotation:** On a 5-hour or weekly rate limit, `vapor-vt` detects the boundary, stages the transcript and queued prompts, verifies the original session has not advanced or renewed quota (`NoStaleOriginalStop`), and swaps the replacement child process in place—keeping scrollback and pane geometry intact.
+- **Native zero-browser quota probing & inline Codex resets:** `vapord` probes live quota windows directly via `claude -p /usage`, `codex app-server`, and `agy usage --json`, redeeming earned Codex resets inline before rotating away.
+- **macOS menu bar companion (`vapor-mac`) & Pool TUI:** Watch live quota bars, reset countdowns, and handoff notifications from the macOS menu bar with [`Vapor.app`](https://github.com/hraness/vapor-mac), or run bare `vapor` for high-resolution Kitty Graphics / Unicode pool telemetry.
+- **Multi-machine pooling & lifecycle plugins:** Share one `vapord` coordinator across machines over HTTP, WebSocket (`/v1/events`), or Unix socket, and extend lifecycle events via `~/.config/vapor/plugins/<name>/plugin.toml`.
 - **Formally verified core:** Pool ranking, lease conservation, rotation safety, and VT grid bounds are checked with Lean 4, TLA+, Kani, deterministic simulation testing, and property-based tests.
 
 ## Install
 
-### One-line installer (macOS ARM64, Linux x86_64 & ARM64)
+### macOS 14+ (`Vapor.app` menu bar companion + CLI)
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hraness/vapor-mac/main/scripts/install.sh | sh -s -- --with-vapor
+```
+
+### CLI & daemon only (macOS ARM64, Linux x86_64 & ARM64)
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hraness/vapor/main/scripts/install.sh | sh
