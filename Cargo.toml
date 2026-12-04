@@ -17,11 +17,11 @@ edition = "2024"
 license = "MIT"
 
 [workspace.dependencies]
-vapor-proto = { path = "crates/vapor-proto" }
-vapor-core = { path = "crates/vapor-core" }
-vapor-vt = { path = "crates/vapor-vt" }
-vapor-providers = { path = "crates/vapor-providers" }
-vapor-tui = { path = "crates/vapor-tui" }
+vapor-proto = { version = "0.1.0", path = "crates/vapor-proto" }
+vapor-core = { version = "0.1.0", path = "crates/vapor-core" }
+vapor-vt = { version = "0.1.0", path = "crates/vapor-vt" }
+vapor-providers = { version = "0.1.0", path = "crates/vapor-providers" }
+vapor-tui = { version = "0.1.0", path = "crates/vapor-tui" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
