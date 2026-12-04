@@ -1,0 +1,548 @@
+//! Integration tests for `vapord` HTTP/1.1, WebSocket, persistence, reaper, and reset hook.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use vapor_core::RoutingPolicy;
+use vapor_proto::{
+    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, HandoffReceipt, HostId, Lease,
+    LeaseToken, ModelTier, PoolEvent, PoolSnapshot, ProviderKind, SessionId, SwapEpoch,
+    UsageSnapshot,
+};
+use vapord::http::{
+    HealthResponse, ReleaseLeaseRequest, ReleaseLeaseResponse, RenewLeaseRequest,
+    RenewLeaseResponse, serve_tcp,
+};
+use vapord::state::DaemonState;
+
+static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let seq = TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir =
+        std::env::temp_dir().join(format!("vapord-test-{label}-{}-{seq}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn make_account(id: &str, provider: ProviderKind) -> AccountRecord {
+    AccountRecord {
+        id: AccountId(id.to_string()),
+        label: id.to_string(),
+        provider,
+        pinned_host: None,
+        config_dir: None,
+        readiness: AccountReadiness::Ready,
+        usage: None,
+        active_sessions: 0,
+        active_frontier_sessions: 0,
+        supports_images: true,
+    }
+}
+
+async fn spawn_test_server(state: DaemonState) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral port");
+    let addr = listener.local_addr().expect("local addr");
+    let handle = tokio::spawn(async move {
+        let _ = serve_tcp(listener, state).await;
+    });
+    (addr, handle)
+}
+
+/// Minimal raw HTTP/1.1 client over `TcpStream` (no `reqwest` dependency needed).
+async fn http_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> (u16, String) {
+    let mut stream = TcpStream::connect(addr).await.expect("connect to vapord");
+    let req = match body {
+        Some(payload) => format!(
+            "{method} {path} HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Content-Type: application/json\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n\
+             {payload}",
+            payload.len()
+        ),
+        None => format!(
+            "{method} {path} HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Connection: close\r\n\r\n"
+        ),
+    };
+    stream.write_all(req.as_bytes()).await.expect("write req");
+    stream.flush().await.expect("flush req");
+
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.expect("read resp");
+    let text = String::from_utf8(raw).expect("utf8 http response");
+    let (head, body_part) = text
+        .split_once("\r\n\r\n")
+        .expect("valid HTTP header/body separator");
+    let status_line = head.lines().next().expect("status line");
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .expect("status code token")
+        .parse()
+        .expect("numeric status code");
+    (status, body_part.to_string())
+}
+
+/// Reads one unmasked server-to-client WebSocket text frame from a raw stream.
+async fn read_ws_text_frame(stream: &mut TcpStream) -> String {
+    let mut hdr = [0u8; 2];
+    stream.read_exact(&mut hdr).await.expect("read ws header");
+    let opcode = hdr[0] & 0x0f;
+    assert_eq!(opcode, 0x1, "expected text frame opcode 1, got {opcode}");
+    assert_eq!(hdr[1] & 0x80, 0, "server frames must not be masked");
+
+    let len_byte = hdr[1] & 0x7f;
+    let payload_len: usize = match len_byte {
+        0..=125 => usize::from(len_byte),
+        126 => {
+            let mut ext = [0u8; 2];
+            stream.read_exact(&mut ext).await.expect("read 16-bit len");
+            usize::from(u16::from_be_bytes(ext))
+        }
+        127 => {
+            let mut ext = [0u8; 8];
+            stream.read_exact(&mut ext).await.expect("read 64-bit len");
+            usize::try_from(u64::from_be_bytes(ext)).expect("payload len fits usize")
+        }
+        _ => unreachable!(),
+    };
+
+    let mut payload = vec![0u8; payload_len];
+    stream
+        .read_exact(&mut payload)
+        .await
+        .expect("read ws payload");
+    String::from_utf8(payload).expect("valid utf8 ws payload")
+}
+
+#[tokio::test]
+async fn full_http_api_lifecycle() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let (addr, handle) = spawn_test_server(state).await;
+
+    // 1. Health check
+    let (status, body) = http_request(addr, "GET", "/v1/health", None).await;
+    assert_eq!(status, 200);
+    let health: HealthResponse = serde_json::from_str(&body).expect("parse health");
+    assert_eq!(health.status, "ok");
+    assert_eq!(health.version, "0.1.0");
+
+    // 2. Upsert accounts
+    let acc1 = make_account("claude-a", ProviderKind::Claude);
+    let acc2 = make_account("codex-a", ProviderKind::Codex);
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/accounts",
+        Some(&serde_json::to_string(&acc1).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let stored1: AccountRecord = serde_json::from_str(&body).expect("parse stored account");
+    assert_eq!(stored1.id, AccountId("claude-a".into()));
+
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/v1/accounts",
+        Some(&serde_json::to_string(&acc2).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    // 3. Snapshot lists both accounts and 0 leases
+    let (status, body) = http_request(addr, "GET", "/v1/snapshot", None).await;
+    assert_eq!(status, 200);
+    let snap: PoolSnapshot = serde_json::from_str(&body).expect("parse snapshot");
+    assert_eq!(snap.accounts.len(), 2);
+    assert!(snap.leases.is_empty());
+
+    // 4. Acquire lease
+    let req = AcquireLeaseRequest {
+        session_id: SessionId("sess-1".into()),
+        host_id: HostId("rex-home".into()),
+        provider: ProviderKind::Claude,
+        tier: ModelTier::Frontier,
+        exclude_accounts: vec![],
+        allow_model_fallback: true,
+        allow_cross_provider: true,
+        has_queued_images: false,
+        ttl_secs: 60,
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/leases/acquire",
+        Some(&serde_json::to_string(&req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let lease: Option<Lease> = serde_json::from_str(&body).expect("parse lease");
+    let lease = lease.expect("expected acquired lease");
+    assert_eq!(lease.account_id, AccountId("claude-a".into()));
+    assert_eq!(lease.token, LeaseToken(1));
+
+    // 5. Renew lease (valid & invalid token)
+    let renew_req = RenewLeaseRequest {
+        token: lease.token,
+        ttl_secs: 120,
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/leases/renew",
+        Some(&serde_json::to_string(&renew_req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let renew_resp: RenewLeaseResponse = serde_json::from_str(&body).expect("parse renew");
+    assert!(renew_resp.renewed);
+
+    let bad_renew = RenewLeaseRequest {
+        token: LeaseToken(999),
+        ttl_secs: 60,
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/leases/renew",
+        Some(&serde_json::to_string(&bad_renew).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let bad_resp: RenewLeaseResponse = serde_json::from_str(&body).expect("parse bad renew");
+    assert!(!bad_resp.renewed);
+
+    // 6. Commit handoff receipt
+    let receipt = HandoffReceipt {
+        session_id: SessionId("sess-1".into()),
+        swap_epoch: SwapEpoch(1),
+        from_account: AccountId("claude-a".into()),
+        to_account: AccountId("codex-a".into()),
+        to_provider: ProviderKind::Codex,
+        committed_at_secs: DaemonState::now_secs(),
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/handoffs",
+        Some(&serde_json::to_string(&receipt).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let returned: HandoffReceipt = serde_json::from_str(&body).expect("parse handoff");
+    assert_eq!(returned, receipt);
+
+    // 7. Release lease (first succeeds, second returns false)
+    let release_req = ReleaseLeaseRequest { token: lease.token };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/leases/release",
+        Some(&serde_json::to_string(&release_req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let rel_resp: ReleaseLeaseResponse = serde_json::from_str(&body).expect("parse release");
+    assert!(rel_resp.released);
+
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/leases/release",
+        Some(&serde_json::to_string(&release_req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let rel_resp2: ReleaseLeaseResponse = serde_json::from_str(&body).expect("parse release 2");
+    assert!(!rel_resp2.released);
+
+    // Snapshot now shows 0 active leases and 0 active_sessions on claude-a.
+    let (status, body) = http_request(addr, "GET", "/v1/snapshot", None).await;
+    assert_eq!(status, 200);
+    let snap: PoolSnapshot = serde_json::from_str(&body).expect("parse final snapshot");
+    assert!(snap.leases.is_empty());
+    let claude = snap
+        .accounts
+        .iter()
+        .find(|a| a.id == AccountId("claude-a".into()))
+        .unwrap();
+    assert_eq!(claude.active_sessions, 0);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn state_persistence_round_trip() {
+    let dir = unique_temp_dir("persist");
+    let state_path = dir.join("pool.json");
+
+    {
+        let state =
+            DaemonState::load_or_new(RoutingPolicy::default(), Some(state_path.clone()), None)
+                .expect("init empty state");
+        let (addr, handle) = spawn_test_server(state).await;
+
+        let acc = make_account("claude-persist", ProviderKind::Claude);
+        let (status, _) = http_request(
+            addr,
+            "POST",
+            "/v1/accounts",
+            Some(&serde_json::to_string(&acc).unwrap()),
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        handle.abort();
+    }
+
+    // Verify pool.json exists and no leftover temp files remain.
+    assert!(state_path.exists());
+    let entries: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["pool.json"]);
+
+    // Reload a fresh DaemonState from pool.json and verify account is restored.
+    let reloaded =
+        DaemonState::load_or_new(RoutingPolicy::default(), Some(state_path.clone()), None)
+            .expect("reload state");
+    let snap = reloaded.snapshot().await;
+    assert_eq!(snap.accounts.len(), 1);
+    assert_eq!(snap.accounts[0].id, AccountId("claude-persist".into()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn websocket_pushes_initial_snapshot_and_live_events() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let (addr, handle) = spawn_test_server(state).await;
+
+    // Upgrade a raw TcpStream to WebSocket at /v1/events.
+    let mut ws = TcpStream::connect(addr).await.expect("connect ws");
+    let upgrade_req = format!(
+        "GET /v1/events HTTP/1.1\r\n\
+         Host: {addr}\r\n\
+         Upgrade: websocket\r\n\
+         Connection: Upgrade\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Version: 13\r\n\r\n"
+    );
+    ws.write_all(upgrade_req.as_bytes())
+        .await
+        .expect("write ws upgrade");
+
+    // Read HTTP 101 response headers byte-by-byte until \r\n\r\n so we don't over-read WS frames.
+    let mut header_buf = Vec::new();
+    let mut byte = [0u8; 1];
+    while !header_buf.ends_with(b"\r\n\r\n") {
+        ws.read_exact(&mut byte).await.expect("read ws header byte");
+        header_buf.push(byte[0]);
+    }
+    let header_str = String::from_utf8(header_buf).expect("utf8 ws upgrade response");
+    assert!(
+        header_str.starts_with("HTTP/1.1 101"),
+        "expected 101 Switching Protocols, got: {header_str}"
+    );
+
+    // 1. Initial event must be PoolEvent::Snapshot.
+    let first = tokio::time::timeout(Duration::from_secs(2), read_ws_text_frame(&mut ws))
+        .await
+        .expect("initial snapshot frame");
+    let ev1: PoolEvent = serde_json::from_str(&first).expect("parse initial event");
+    assert!(matches!(ev1, PoolEvent::Snapshot(s) if s.accounts.is_empty()));
+
+    // 2. Upsert an account over HTTP -> WS receives PoolEvent::AccountUpdated.
+    let acc = make_account("ws-acc", ProviderKind::Claude);
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/v1/accounts",
+        Some(&serde_json::to_string(&acc).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let second = tokio::time::timeout(Duration::from_secs(2), read_ws_text_frame(&mut ws))
+        .await
+        .expect("account updated frame");
+    let ev2: PoolEvent = serde_json::from_str(&second).expect("parse account updated");
+    assert!(matches!(ev2, PoolEvent::AccountUpdated(a) if a.id == AccountId("ws-acc".into())));
+
+    // 3. Acquire a lease -> WS receives PoolEvent::LeaseAcquired.
+    let req = AcquireLeaseRequest {
+        session_id: SessionId("ws-sess".into()),
+        host_id: HostId("rex-1".into()),
+        provider: ProviderKind::Claude,
+        tier: ModelTier::Frontier,
+        exclude_accounts: vec![],
+        allow_model_fallback: true,
+        allow_cross_provider: true,
+        has_queued_images: false,
+        ttl_secs: 30,
+    };
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/v1/leases/acquire",
+        Some(&serde_json::to_string(&req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+
+    let third = tokio::time::timeout(Duration::from_secs(2), read_ws_text_frame(&mut ws))
+        .await
+        .expect("lease acquired frame");
+    let ev3: PoolEvent = serde_json::from_str(&third).expect("parse lease acquired");
+    assert!(
+        matches!(ev3, PoolEvent::LeaseAcquired(l) if l.session_id == SessionId("ws-sess".into()))
+    );
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn reaper_expires_stale_leases_and_reset_hook_runs() {
+    let dir = unique_temp_dir("reaper-hook");
+    let hook_out = dir.join("hook.out");
+    let hook_cmd = format!(
+        "printf '%s|%s|%s' \"$VAPOR_ACCOUNT_ID\" \"$VAPOR_PROVIDER\" \"$VAPOR_CLAIM_URL\" > \"{}\"",
+        hook_out.display()
+    );
+
+    let state = DaemonState::new(RoutingPolicy::default(), None, Some(hook_cmd));
+    let mut rx = state.subscribe();
+    let reaper = state.spawn_reaper(Duration::from_millis(50));
+
+    // Upsert an account with earned_reset_available = true.
+    let mut acc = make_account("claude-reset", ProviderKind::Claude);
+    acc.usage = Some(UsageSnapshot {
+        observed_at_secs: DaemonState::now_secs(),
+        five_hour: None,
+        weekly: None,
+        groups: vec![],
+        earned_reset_available: true,
+    });
+    state.upsert_account(acc).await.expect("upsert");
+
+    // Expect AccountUpdated followed by ResetEligible.
+    let ev1 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ev1, PoolEvent::AccountUpdated(_)));
+    let ev2 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev2,
+        PoolEvent::ResetEligible {
+            ref account_id,
+            provider: ProviderKind::Claude,
+            ..
+        } if account_id == &AccountId("claude-reset".into())
+    ));
+
+    // Wait briefly for the async reset hook process to write its output file.
+    let mut hook_content = None;
+    for _ in 0..40 {
+        if let Ok(content) = std::fs::read_to_string(&hook_out)
+            && !content.is_empty()
+        {
+            hook_content = Some(content);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(hook_content.as_deref(), Some("claude-reset|claude|"));
+
+    // Acquire a lease with ttl_secs = 0 so it is immediately stale and reaped by the background reaper.
+    let req = AcquireLeaseRequest {
+        session_id: SessionId("ephemeral-sess".into()),
+        host_id: HostId("rex-1".into()),
+        provider: ProviderKind::Claude,
+        tier: ModelTier::Standard,
+        exclude_accounts: vec![],
+        allow_model_fallback: true,
+        allow_cross_provider: true,
+        has_queued_images: false,
+        ttl_secs: 0,
+    };
+    let lease = state
+        .acquire_lease(req)
+        .await
+        .expect("acquire")
+        .expect("lease");
+
+    let ev3 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ev3, PoolEvent::LeaseAcquired(l) if l.token == lease.token));
+
+    let ev4 = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        ev4,
+        PoolEvent::LeaseReleased { token, ref session_id }
+            if token == lease.token && session_id == &SessionId("ephemeral-sess".into())
+    ));
+
+    let snap = state.snapshot().await;
+    assert!(snap.leases.is_empty());
+
+    reaper.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unix_socket_serves_health_endpoint() {
+    use tokio::net::{UnixListener, UnixStream};
+    use vapord::http::serve_unix;
+
+    let dir = unique_temp_dir("uds");
+    let sock_path = dir.join("vapord.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind uds");
+
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let handle = tokio::spawn(async move {
+        let _ = serve_unix(listener, state).await;
+    });
+
+    let mut stream = UnixStream::connect(&sock_path).await.expect("connect uds");
+    stream
+        .write_all(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .expect("write uds req");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read uds resp");
+    let resp = String::from_utf8(buf).expect("utf8 uds resp");
+    assert!(resp.starts_with("HTTP/1.1 200"));
+    let (_, body) = resp.split_once("\r\n\r\n").unwrap();
+    let health: HealthResponse = serde_json::from_str(body).expect("parse uds health");
+    assert_eq!(health.status, "ok");
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

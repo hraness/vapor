@@ -1,3 +1,443 @@
-fn main() {
-    println!("vapor stub");
+use std::env;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use vapor::client::VaporClient;
+use vapor::rex::rex_status_summary;
+use vapor::swap::{PtySessionRunner, RunnerConfig};
+use vapor_proto::{AccountId, AccountReadiness, AccountRecord, HostId, ProviderKind};
+use vapor_providers::discover_legacy_accounts;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Help,
+    Version,
+    RunProvider {
+        provider: ProviderKind,
+        extra_args: Vec<String>,
+    },
+    PoolLs,
+    PoolAdd {
+        id: String,
+        provider: ProviderKind,
+        label: String,
+        config_dir: Option<String>,
+        host: Option<String>,
+    },
+    PoolImport,
+    PoolStatus,
+    RexStatus,
+}
+
+fn parse_args<I>(args: I) -> Result<Command, String>
+where
+    I: IntoIterator<Item = String>,
+{
+    let mut iter = args.into_iter();
+    let Some(first) = iter.next() else {
+        return Ok(Command::Help);
+    };
+
+    match first.as_str() {
+        "-h" | "--help" | "help" => Ok(Command::Help),
+        "-V" | "--version" | "version" => Ok(Command::Version),
+        "claude" => Ok(Command::RunProvider {
+            provider: ProviderKind::Claude,
+            extra_args: iter.collect(),
+        }),
+        "codex" => Ok(Command::RunProvider {
+            provider: ProviderKind::Codex,
+            extra_args: iter.collect(),
+        }),
+        "agy" | "antigravity" => Ok(Command::RunProvider {
+            provider: ProviderKind::Antigravity,
+            extra_args: iter.collect(),
+        }),
+        "pool" => parse_pool_args(iter),
+        "rex" => parse_rex_args(iter),
+        other => Err(format!(
+            "unknown subcommand `{other}` (run `vapor --help` for usage)"
+        )),
+    }
+}
+
+fn parse_pool_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let Some(sub) = iter.next() else {
+        return Err("missing `pool` subcommand (expected: ls, add, import, status)".to_string());
+    };
+
+    match sub.as_str() {
+        "ls" | "list" => Ok(Command::PoolLs),
+        "import" => Ok(Command::PoolImport),
+        "status" => Ok(Command::PoolStatus),
+        "add" => {
+            let mut id: Option<String> = None;
+            let mut provider: Option<ProviderKind> = None;
+            let mut label: Option<String> = None;
+            let mut config_dir: Option<String> = None;
+            let mut host: Option<String> = None;
+
+            while let Some(flag) = iter.next() {
+                match flag.as_str() {
+                    "--id" => {
+                        id = Some(next_flag_value(&mut iter, "--id")?);
+                    }
+                    "--provider" => {
+                        let raw = next_flag_value(&mut iter, "--provider")?;
+                        provider = Some(parse_provider(&raw)?);
+                    }
+                    "--label" => {
+                        label = Some(next_flag_value(&mut iter, "--label")?);
+                    }
+                    "--config-dir" => {
+                        config_dir = Some(next_flag_value(&mut iter, "--config-dir")?);
+                    }
+                    "--host" => {
+                        host = Some(next_flag_value(&mut iter, "--host")?);
+                    }
+                    "-h" | "--help" => return Ok(Command::Help),
+                    other => {
+                        return Err(format!("unknown flag `{other}` for `vapor pool add`"));
+                    }
+                }
+            }
+
+            let id = id.ok_or_else(|| "missing required flag `--id <id>`".to_string())?;
+            let provider = provider.ok_or_else(|| {
+                "missing required flag `--provider <claude|codex|agy>`".to_string()
+            })?;
+            let label =
+                label.ok_or_else(|| "missing required flag `--label <label>`".to_string())?;
+
+            Ok(Command::PoolAdd {
+                id,
+                provider,
+                label,
+                config_dir,
+                host,
+            })
+        }
+        "-h" | "--help" => Ok(Command::Help),
+        other => Err(format!(
+            "unknown `pool` subcommand `{other}` (expected: ls, add, import, status)"
+        )),
+    }
+}
+
+fn parse_rex_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let Some(sub) = iter.next() else {
+        return Err("missing `rex` subcommand (expected: status)".to_string());
+    };
+    match sub.as_str() {
+        "status" => Ok(Command::RexStatus),
+        "-h" | "--help" => Ok(Command::Help),
+        other => Err(format!(
+            "unknown `rex` subcommand `{other}` (expected: status)"
+        )),
+    }
+}
+
+fn next_flag_value<I>(iter: &mut I, flag: &str) -> Result<String, String>
+where
+    I: Iterator<Item = String>,
+{
+    iter.next()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| format!("flag `{flag}` requires a value"))
+}
+
+fn parse_provider(raw: &str) -> Result<ProviderKind, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "claude" | "claude_code" | "claude-code" => Ok(ProviderKind::Claude),
+        "codex" => Ok(ProviderKind::Codex),
+        "agy" | "antigravity" => Ok(ProviderKind::Antigravity),
+        other => Err(format!(
+            "invalid provider `{other}` (expected: claude, codex, agy)"
+        )),
+    }
+}
+
+fn print_help() {
+    println!(
+        "\
+vapor {VERSION} — Subscription router and in-place PTY swap wrapper
+
+USAGE:
+  vapor claude [args...]
+  vapor codex [args...]
+  vapor agy [args...]
+  vapor pool ls
+  vapor pool add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>]
+  vapor pool import
+  vapor pool status
+  vapor rex status
+  vapor --help | --version
+
+ENVIRONMENT:
+  VAPOR_DAEMON_URL   vapord URL (default: http://127.0.0.1:7845, or unix:///path/to/vapord.sock)"
+    );
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let cmd = match parse_args(args) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+
+    match run_command(cmd).await {
+        Ok(code) => ExitCode::from(u8::try_from(code.clamp(0, 255)).unwrap_or(1)),
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn run_command(cmd: Command) -> Result<i32, String> {
+    match cmd {
+        Command::Help => {
+            print_help();
+            Ok(0)
+        }
+        Command::Version => {
+            println!("vapor {VERSION}");
+            Ok(0)
+        }
+        Command::RexStatus => {
+            println!("{}", rex_status_summary());
+            Ok(0)
+        }
+        Command::PoolLs => {
+            let client = VaporClient::from_env()?;
+            let snap = client.snapshot().await?;
+            if snap.accounts.is_empty() {
+                println!(
+                    "No accounts enrolled in pool. Run `vapor pool add` or `vapor pool import`."
+                );
+                return Ok(0);
+            }
+            println!(
+                "{:<24} {:<12} {:<20} {:<10} {:<8} CONFIG_DIR",
+                "ID", "PROVIDER", "LABEL", "STATE", "SESSIONS"
+            );
+            for acc in &snap.accounts {
+                let state = format_readiness(&acc.readiness);
+                println!(
+                    "{:<24} {:<12} {:<20} {:<10} {:<8} {}",
+                    acc.id.0,
+                    acc.provider.as_str(),
+                    acc.label,
+                    state,
+                    acc.active_sessions,
+                    acc.config_dir.as_deref().unwrap_or("-")
+                );
+            }
+            Ok(0)
+        }
+        Command::PoolAdd {
+            id,
+            provider,
+            label,
+            config_dir,
+            host,
+        } => {
+            let client = VaporClient::from_env()?;
+            let record = AccountRecord {
+                id: AccountId(id),
+                label,
+                provider,
+                pinned_host: host.map(HostId),
+                config_dir,
+                readiness: AccountReadiness::Ready,
+                usage: None,
+                active_sessions: 0,
+                active_frontier_sessions: 0,
+                supports_images: matches!(provider, ProviderKind::Claude | ProviderKind::Codex),
+            };
+            let stored = client.upsert_account(&record).await?;
+            println!(
+                "Enrolled account `{}` ({}, label: {})",
+                stored.id.0,
+                stored.provider.as_str(),
+                stored.label
+            );
+            Ok(0)
+        }
+        Command::PoolImport => {
+            let home = env::var_os("HOME")
+                .map(PathBuf::from)
+                .ok_or_else(|| "HOME environment variable is not set".to_string())?;
+            let discovered = discover_legacy_accounts(&home);
+            if discovered.is_empty() {
+                println!(
+                    "No legacy Claude/Codex/OH accounts discovered under {}.",
+                    home.display()
+                );
+                return Ok(0);
+            }
+            let client = VaporClient::from_env()?;
+            let mut imported = 0usize;
+            for acc in &discovered {
+                let stored = client.upsert_account(acc).await?;
+                println!(
+                    "Imported `{}` ({}) -> {}",
+                    stored.id.0,
+                    stored.provider.as_str(),
+                    stored.config_dir.as_deref().unwrap_or("-")
+                );
+                imported += 1;
+            }
+            println!("Imported {imported} account(s).");
+            Ok(0)
+        }
+        Command::PoolStatus => {
+            let client = VaporClient::from_env()?;
+            let daemon_healthy = client.health().await.unwrap_or(false);
+            let snap = client.snapshot().await?;
+            let mode = if daemon_healthy {
+                "vapord (online)"
+            } else {
+                "local standalone (~/.config/vapor/pool.json)"
+            };
+            let ready_count = snap
+                .accounts
+                .iter()
+                .filter(|a| matches!(a.readiness, AccountReadiness::Ready))
+                .count();
+            println!("Pool mode:      {mode}");
+            println!(
+                "Accounts:       {} total ({ready_count} ready)",
+                snap.accounts.len()
+            );
+            println!("Active leases:  {}", snap.leases.len());
+            Ok(0)
+        }
+        Command::RunProvider {
+            provider,
+            extra_args,
+        } => {
+            let client = VaporClient::from_env()?;
+            let cwd = env::current_dir()
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| ".".to_string());
+            let mut config = RunnerConfig::new(provider, cwd);
+            config.extra_args = extra_args;
+
+            let outcome = tokio::task::spawn_blocking(move || {
+                let runner = PtySessionRunner::new(config, client);
+                runner.run_interactive()
+            })
+            .await
+            .map_err(|e| format!("session runner task panicked: {e}"))??;
+
+            Ok(outcome.exit_code)
+        }
+    }
+}
+
+fn format_readiness(readiness: &AccountReadiness) -> &'static str {
+    match readiness {
+        AccountReadiness::Ready => "ready",
+        AccountReadiness::Limited { .. } => "limited",
+        AccountReadiness::Held { .. } => "held",
+        AccountReadiness::SignedOut => "signed_out",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vec_s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_provider_commands() {
+        assert_eq!(
+            parse_args(vec_s(&["claude", "--model", "opus"])).unwrap(),
+            Command::RunProvider {
+                provider: ProviderKind::Claude,
+                extra_args: vec_s(&["--model", "opus"]),
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["codex"])).unwrap(),
+            Command::RunProvider {
+                provider: ProviderKind::Codex,
+                extra_args: vec![],
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["agy", "--fast"])).unwrap(),
+            Command::RunProvider {
+                provider: ProviderKind::Antigravity,
+                extra_args: vec_s(&["--fast"]),
+            }
+        );
+    }
+
+    #[test]
+    fn parses_pool_and_rex_commands() {
+        assert_eq!(parse_args(vec_s(&["pool", "ls"])).unwrap(), Command::PoolLs);
+        assert_eq!(
+            parse_args(vec_s(&["pool", "import"])).unwrap(),
+            Command::PoolImport
+        );
+        assert_eq!(
+            parse_args(vec_s(&["pool", "status"])).unwrap(),
+            Command::PoolStatus
+        );
+        assert_eq!(
+            parse_args(vec_s(&["rex", "status"])).unwrap(),
+            Command::RexStatus
+        );
+        assert_eq!(parse_args(vec_s(&["--help"])).unwrap(), Command::Help);
+        assert_eq!(parse_args(vec_s(&["--version"])).unwrap(), Command::Version);
+
+        assert_eq!(
+            parse_args(vec_s(&[
+                "pool",
+                "add",
+                "--id",
+                "claude:work",
+                "--provider",
+                "claude",
+                "--label",
+                "Work",
+                "--config-dir",
+                "/tmp/work",
+                "--host",
+                "mac-1"
+            ]))
+            .unwrap(),
+            Command::PoolAdd {
+                id: "claude:work".to_string(),
+                provider: ProviderKind::Claude,
+                label: "Work".to_string(),
+                config_dir: Some("/tmp/work".to_string()),
+                host: Some("mac-1".to_string()),
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_flags_and_subcommands() {
+        assert!(parse_args(vec_s(&["unknown"])).is_err());
+        assert!(parse_args(vec_s(&["pool"])).is_err());
+        assert!(parse_args(vec_s(&["pool", "add", "--id", "only-id"])).is_err());
+        assert!(parse_args(vec_s(&["rex", "nope"])).is_err());
+    }
 }

@@ -1,0 +1,1297 @@
+//! Zero-dependency HTTP/1.1 client for `vapord` (TCP + Unix domain socket)
+//! with optional standalone `LocalPoolStore` fallback (`~/.config/vapor/pool.json`).
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io;
+use std::net::TcpStream as StdTcpStream;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::TcpStream;
+use vapor_core::contracts::{PoolTransport, RoutingPolicy};
+use vapor_core::lease::PoolLedger;
+use vapor_proto::{
+    AccountRecord, AcquireLeaseRequest, HandoffReceipt, Lease, LeaseToken, PoolSnapshot,
+};
+
+#[cfg(unix)]
+use std::os::unix::net::UnixStream as StdUnixStream;
+#[cfg(unix)]
+use tokio::net::UnixStream;
+
+/// Default `vapord` HTTP endpoint when `VAPOR_DAEMON_URL` is unset.
+pub const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:7845";
+
+/// Environment variable overriding the `vapord` URL.
+pub const DAEMON_URL_ENV: &str = "VAPOR_DAEMON_URL";
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Parsed daemon transport endpoint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DaemonEndpoint {
+    Tcp {
+        host: String,
+        port: u16,
+        base_path: String,
+    },
+    #[cfg(unix)]
+    Unix { path: PathBuf, base_path: String },
+}
+
+impl DaemonEndpoint {
+    /// Parses `http://host:port[/prefix]` or `unix:///path/to/vapord.sock`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("empty daemon URL".to_string());
+        }
+
+        #[cfg(unix)]
+        if let Some(rest) = trimmed
+            .strip_prefix("unix://")
+            .or_else(|| trimmed.strip_prefix("http+unix://"))
+        {
+            if rest.is_empty() {
+                return Err(format!("missing Unix socket path in `{raw}`"));
+            }
+            return Ok(Self::Unix {
+                path: PathBuf::from(rest),
+                base_path: String::new(),
+            });
+        }
+
+        let after_scheme = trimmed
+            .strip_prefix("http://")
+            .ok_or_else(|| format!("unsupported daemon URL scheme in `{raw}`"))?;
+
+        let (authority, base_path) = match after_scheme.find('/') {
+            Some(idx) => {
+                let path = after_scheme[idx..].trim_end_matches('/').to_string();
+                (&after_scheme[..idx], path)
+            }
+            None => (after_scheme, String::new()),
+        };
+
+        if authority.is_empty() {
+            return Err(format!("missing host in `{raw}`"));
+        }
+
+        let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
+            // IPv6 literal `[::1]:7845`
+            let end = rest
+                .find(']')
+                .ok_or_else(|| format!("invalid IPv6 host in `{raw}`"))?;
+            let host = &rest[..end];
+            let port_part = &rest[end + 1..];
+            let port = if let Some(p) = port_part.strip_prefix(':') {
+                p.parse::<u16>()
+                    .map_err(|e| format!("invalid port in `{raw}`: {e}"))?
+            } else if port_part.is_empty() {
+                80
+            } else {
+                return Err(format!("invalid authority in `{raw}`"));
+            };
+            (host.to_string(), port)
+        } else if let Some((h, p)) = authority.rsplit_once(':') {
+            let port = p
+                .parse::<u16>()
+                .map_err(|e| format!("invalid port in `{raw}`: {e}"))?;
+            (h.to_string(), port)
+        } else {
+            (authority.to_string(), 80)
+        };
+
+        if host.is_empty() {
+            return Err(format!("empty host in `{raw}`"));
+        }
+
+        Ok(Self::Tcp {
+            host,
+            port,
+            base_path,
+        })
+    }
+
+    fn host_header(&self) -> String {
+        match self {
+            Self::Tcp { host, port, .. } => {
+                if host.contains(':') {
+                    format!("[{host}]:{port}")
+                } else {
+                    format!("{host}:{port}")
+                }
+            }
+            #[cfg(unix)]
+            Self::Unix { .. } => "localhost".to_string(),
+        }
+    }
+
+    fn full_path(&self, path: &str) -> String {
+        let base = match self {
+            Self::Tcp { base_path, .. } => base_path.as_str(),
+            #[cfg(unix)]
+            Self::Unix { base_path, .. } => base_path.as_str(),
+        };
+        if base.is_empty() {
+            path.to_string()
+        } else {
+            format!("{base}{path}")
+        }
+    }
+}
+
+/// On-disk JSON representation for standalone `~/.config/vapor/pool.json`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct PersistedPool {
+    #[serde(default)]
+    accounts: Vec<AccountRecord>,
+    #[serde(default)]
+    policy: RoutingPolicy,
+    #[serde(default)]
+    handoffs: Vec<HandoffReceipt>,
+}
+
+/// Standalone local pool backed by `PoolLedger` and optional JSON file persistence.
+#[derive(Debug)]
+pub struct LocalPoolStore {
+    path: Option<PathBuf>,
+    state: Mutex<LocalPoolState>,
+}
+
+#[derive(Debug)]
+struct LocalPoolState {
+    ledger: PoolLedger,
+    policy: RoutingPolicy,
+    handoffs: Vec<HandoffReceipt>,
+}
+
+impl LocalPoolStore {
+    /// Creates an in-memory local pool (no disk persistence).
+    pub fn in_memory() -> Self {
+        Self {
+            path: None,
+            state: Mutex::new(LocalPoolState {
+                ledger: PoolLedger::new(),
+                policy: RoutingPolicy::default(),
+                handoffs: Vec::new(),
+            }),
+        }
+    }
+
+    /// Opens or initializes a local pool backed by `path` (e.g. `~/.config/vapor/pool.json`).
+    pub fn open(path: PathBuf) -> Result<Self, String> {
+        let mut ledger = PoolLedger::new();
+        let mut policy = RoutingPolicy::default();
+        let mut handoffs = Vec::new();
+
+        if path.exists() {
+            let raw = fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read local pool `{}`: {e}", path.display()))?;
+            if !raw.trim().is_empty() {
+                let persisted: PersistedPool = serde_json::from_str(&raw)
+                    .map_err(|e| format!("failed to parse local pool `{}`: {e}", path.display()))?;
+                for acc in persisted.accounts {
+                    ledger.upsert_account(acc);
+                }
+                policy = persisted.policy;
+                handoffs = persisted.handoffs;
+            }
+        }
+
+        Ok(Self {
+            path: Some(path),
+            state: Mutex::new(LocalPoolState {
+                ledger,
+                policy,
+                handoffs,
+            }),
+        })
+    }
+
+    /// Returns the default local pool path (`~/.config/vapor/pool.json`).
+    pub fn default_path() -> PathBuf {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        home.join(".config").join("vapor").join("pool.json")
+    }
+
+    /// Returns the configured persistence path, if any.
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    /// Inserts or updates an account and persists to disk if a path is configured.
+    pub fn upsert_account(&self, account: AccountRecord) -> Result<AccountRecord, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "pool mutex poisoned".to_string())?;
+        let id = account.id.clone();
+        guard.ledger.upsert_account(account);
+        let stored = guard
+            .ledger
+            .get_account(&id)
+            .cloned()
+            .ok_or_else(|| "upserted account missing from ledger".to_string())?;
+        self.persist_locked(&guard)?;
+        Ok(stored)
+    }
+
+    /// Returns a current `PoolSnapshot`.
+    pub fn snapshot(&self) -> Result<PoolSnapshot, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "pool mutex poisoned".to_string())?;
+        let now = now_secs();
+        let _ = guard.ledger.expire_stale(now);
+        let mut snap = guard.ledger.snapshot(now);
+        snap.metadata
+            .insert("mode".to_string(), "local".to_string());
+        Ok(snap)
+    }
+
+    /// Records a committed handoff receipt.
+    pub fn record_handoff(&self, receipt: HandoffReceipt) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "pool mutex poisoned".to_string())?;
+        guard.handoffs.push(receipt);
+        self.persist_locked(&guard)
+    }
+
+    /// Returns recorded handoff receipts.
+    pub fn handoffs(&self) -> Result<Vec<HandoffReceipt>, String> {
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| "pool mutex poisoned".to_string())?;
+        Ok(guard.handoffs.clone())
+    }
+
+    fn persist_locked(&self, state: &LocalPoolState) -> Result<(), String> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed to create local pool dir `{}`: {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        let persisted = PersistedPool {
+            accounts: state.ledger.accounts().cloned().collect(),
+            policy: state.policy.clone(),
+            handoffs: state.handoffs.clone(),
+        };
+        let payload = serde_json::to_vec_pretty(&persisted)
+            .map_err(|e| format!("failed to serialize local pool: {e}"))?;
+
+        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+        fs::write(&tmp, &payload)
+            .map_err(|e| format!("failed to write temp pool `{}`: {e}", tmp.display()))?;
+        fs::rename(&tmp, path)
+            .map_err(|e| format!("failed to rename pool `{}`: {e}", path.display()))?;
+        Ok(())
+    }
+}
+
+impl PoolTransport for LocalPoolStore {
+    fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "pool mutex poisoned".to_string())?;
+        let now = now_secs();
+        let _ = guard.ledger.expire_stale(now);
+        let policy = guard.policy.clone();
+        Ok(guard.ledger.acquire(&req, now, &policy))
+    }
+
+    fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "pool mutex poisoned".to_string())?;
+        let now = now_secs();
+        let _ = guard.ledger.expire_stale(now);
+        Ok(guard.ledger.renew(token, now, ttl_secs))
+    }
+
+    fn release_lease(&self, token: LeaseToken) -> Result<(), String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "pool mutex poisoned".to_string())?;
+        let _ = guard.ledger.release(token);
+        Ok(())
+    }
+
+    fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| "pool mutex poisoned".to_string())?;
+        let now = now_secs();
+        let _ = guard.ledger.expire_stale(now);
+        Ok(guard.ledger.accounts().cloned().collect())
+    }
+}
+
+/// Client for `vapord` over HTTP/1.1 (TCP or Unix socket) with optional local fallback.
+#[derive(Debug)]
+pub struct VaporClient {
+    endpoint: Option<DaemonEndpoint>,
+    fallback: Option<LocalPoolStore>,
+}
+
+#[derive(Debug, Serialize)]
+struct RenewLeaseBody {
+    token: LeaseToken,
+    ttl_secs: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct RenewLeaseResponse {
+    renewed: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ReleaseLeaseBody {
+    token: LeaseToken,
+}
+
+impl VaporClient {
+    /// Creates a client using `VAPOR_DAEMON_URL` (default `http://127.0.0.1:7845`)
+    /// with fallback to `~/.config/vapor/pool.json`.
+    pub fn from_env() -> Result<Self, String> {
+        let url = std::env::var(DAEMON_URL_ENV).unwrap_or_else(|_| DEFAULT_DAEMON_URL.to_string());
+        let endpoint = DaemonEndpoint::parse(&url)?;
+        let fallback = LocalPoolStore::open(LocalPoolStore::default_path())?;
+        Ok(Self {
+            endpoint: Some(endpoint),
+            fallback: Some(fallback),
+        })
+    }
+
+    /// Creates a client targeting `daemon_url` with an optional local pool fallback.
+    pub fn new(daemon_url: &str, fallback: Option<LocalPoolStore>) -> Result<Self, String> {
+        let endpoint = DaemonEndpoint::parse(daemon_url)?;
+        Ok(Self {
+            endpoint: Some(endpoint),
+            fallback,
+        })
+    }
+
+    /// Creates a standalone client backed solely by a `LocalPoolStore`.
+    pub fn standalone(local: LocalPoolStore) -> Self {
+        Self {
+            endpoint: None,
+            fallback: Some(local),
+        }
+    }
+
+    /// Returns the configured daemon endpoint, if any.
+    pub fn endpoint(&self) -> Option<&DaemonEndpoint> {
+        self.endpoint.as_ref()
+    }
+
+    /// Checks whether `vapord` is reachable and healthy (`GET /healthz`).
+    pub async fn health(&self) -> Result<bool, String> {
+        let Some(ep) = &self.endpoint else {
+            return Ok(false);
+        };
+        match http_request_async(ep, "GET", "/healthz", None).await {
+            Ok(resp) => Ok((200..300).contains(&resp.status)),
+            Err(_) => Ok(false),
+        }
+    }
+
+    /// Fetches the current `PoolSnapshot` (`GET /v1/pool/snapshot`), falling back locally if configured.
+    pub async fn snapshot(&self) -> Result<PoolSnapshot, String> {
+        if let Some(ep) = &self.endpoint {
+            match http_request_async(ep, "GET", "/v1/pool/snapshot", None).await {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    return serde_json::from_slice(&resp.body)
+                        .map_err(|e| format!("invalid snapshot JSON from vapord: {e}"));
+                }
+                Ok(resp) => {
+                    return Err(format!(
+                        "vapord /v1/pool/snapshot returned HTTP {}",
+                        resp.status
+                    ));
+                }
+                Err(err) => {
+                    if let Some(fb) = &self.fallback {
+                        return fb.snapshot();
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.fallback
+            .as_ref()
+            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
+            .snapshot()
+    }
+
+    /// Inserts or updates an account in `vapord` (`POST /v1/accounts`), falling back locally.
+    pub async fn upsert_account(&self, account: &AccountRecord) -> Result<AccountRecord, String> {
+        if let Some(ep) = &self.endpoint {
+            let body = serde_json::to_vec(account)
+                .map_err(|e| format!("failed to serialize account: {e}"))?;
+            match http_request_async(ep, "POST", "/v1/accounts", Some(&body)).await {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    if resp.body.is_empty() {
+                        return Ok(account.clone());
+                    }
+                    return serde_json::from_slice(&resp.body)
+                        .map_err(|e| format!("invalid account JSON from vapord: {e}"));
+                }
+                Ok(resp) => {
+                    return Err(format!("vapord /v1/accounts returned HTTP {}", resp.status));
+                }
+                Err(err) => {
+                    if let Some(fb) = &self.fallback {
+                        return fb.upsert_account(account.clone());
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.fallback
+            .as_ref()
+            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
+            .upsert_account(account.clone())
+    }
+
+    /// Acquires a lease from `vapord` (`POST /v1/leases/acquire`), falling back locally.
+    pub async fn acquire_lease(&self, req: &AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+        if let Some(ep) = &self.endpoint {
+            let body = serde_json::to_vec(req)
+                .map_err(|e| format!("failed to serialize acquire request: {e}"))?;
+            match http_request_async(ep, "POST", "/v1/leases/acquire", Some(&body)).await {
+                Ok(resp) if resp.status == 204 || resp.status == 404 => return Ok(None),
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    if resp.body.is_empty() || resp.body.trim_ascii() == b"null" {
+                        return Ok(None);
+                    }
+                    let lease: Option<Lease> = serde_json::from_slice(&resp.body)
+                        .map_err(|e| format!("invalid lease JSON from vapord: {e}"))?;
+                    return Ok(lease);
+                }
+                Ok(resp) => {
+                    return Err(format!(
+                        "vapord /v1/leases/acquire returned HTTP {}",
+                        resp.status
+                    ));
+                }
+                Err(err) => {
+                    if let Some(fb) = &self.fallback {
+                        return fb.acquire_lease(req.clone());
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.fallback
+            .as_ref()
+            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
+            .acquire_lease(req.clone())
+    }
+
+    /// Renews a lease (`POST /v1/leases/renew`), falling back locally.
+    pub async fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String> {
+        if let Some(ep) = &self.endpoint {
+            let body = serde_json::to_vec(&RenewLeaseBody { token, ttl_secs })
+                .map_err(|e| format!("failed to serialize renew request: {e}"))?;
+            match http_request_async(ep, "POST", "/v1/leases/renew", Some(&body)).await {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    if resp.body.is_empty() {
+                        return Ok(true);
+                    }
+                    if let Ok(parsed) = serde_json::from_slice::<RenewLeaseResponse>(&resp.body) {
+                        return Ok(parsed.renewed);
+                    }
+                    serde_json::from_slice::<bool>(&resp.body)
+                        .map_err(|e| format!("invalid renew response from vapord: {e}"))
+                }
+                Ok(resp) if resp.status == 404 || resp.status == 409 => Ok(false),
+                Ok(resp) => Err(format!(
+                    "vapord /v1/leases/renew returned HTTP {}",
+                    resp.status
+                )),
+                Err(err) => {
+                    if let Some(fb) = &self.fallback {
+                        return fb.renew_lease(token, ttl_secs);
+                    }
+                    Err(err)
+                }
+            }
+        } else {
+            self.fallback
+                .as_ref()
+                .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
+                .renew_lease(token, ttl_secs)
+        }
+    }
+
+    /// Releases a lease (`POST /v1/leases/release`), falling back locally.
+    pub async fn release_lease(&self, token: LeaseToken) -> Result<(), String> {
+        if let Some(ep) = &self.endpoint {
+            let body = serde_json::to_vec(&ReleaseLeaseBody { token })
+                .map_err(|e| format!("failed to serialize release request: {e}"))?;
+            match http_request_async(ep, "POST", "/v1/leases/release", Some(&body)).await {
+                Ok(resp) if (200..300).contains(&resp.status) || resp.status == 404 => Ok(()),
+                Ok(resp) => Err(format!(
+                    "vapord /v1/leases/release returned HTTP {}",
+                    resp.status
+                )),
+                Err(err) => {
+                    if let Some(fb) = &self.fallback {
+                        return fb.release_lease(token);
+                    }
+                    Err(err)
+                }
+            }
+        } else {
+            self.fallback
+                .as_ref()
+                .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
+                .release_lease(token)
+        }
+    }
+
+    /// Records a committed handoff receipt (`POST /v1/handoffs`), falling back locally.
+    pub async fn record_handoff(&self, receipt: &HandoffReceipt) -> Result<(), String> {
+        if let Some(ep) = &self.endpoint {
+            let body = serde_json::to_vec(receipt)
+                .map_err(|e| format!("failed to serialize handoff receipt: {e}"))?;
+            match http_request_async(ep, "POST", "/v1/handoffs", Some(&body)).await {
+                Ok(resp) if (200..300).contains(&resp.status) => Ok(()),
+                Ok(resp) => Err(format!("vapord /v1/handoffs returned HTTP {}", resp.status)),
+                Err(err) => {
+                    if let Some(fb) = &self.fallback {
+                        return fb.record_handoff(receipt.clone());
+                    }
+                    Err(err)
+                }
+            }
+        } else {
+            self.fallback
+                .as_ref()
+                .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
+                .record_handoff(receipt.clone())
+        }
+    }
+}
+
+impl PoolTransport for VaporClient {
+    fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
+        if let Some(ep) = &self.endpoint {
+            let body = serde_json::to_vec(&req)
+                .map_err(|e| format!("failed to serialize acquire request: {e}"))?;
+            match http_request_sync(ep, "POST", "/v1/leases/acquire", Some(&body)) {
+                Ok(resp) if resp.status == 204 || resp.status == 404 => return Ok(None),
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    if resp.body.is_empty() || resp.body.trim_ascii() == b"null" {
+                        return Ok(None);
+                    }
+                    return serde_json::from_slice(&resp.body)
+                        .map_err(|e| format!("invalid lease JSON from vapord: {e}"));
+                }
+                Ok(resp) => {
+                    return Err(format!(
+                        "vapord /v1/leases/acquire returned HTTP {}",
+                        resp.status
+                    ));
+                }
+                Err(err) => {
+                    if let Some(fb) = &self.fallback {
+                        return fb.acquire_lease(req);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.fallback
+            .as_ref()
+            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
+            .acquire_lease(req)
+    }
+
+    fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String> {
+        if let Some(ep) = &self.endpoint {
+            let body = serde_json::to_vec(&RenewLeaseBody { token, ttl_secs })
+                .map_err(|e| format!("failed to serialize renew request: {e}"))?;
+            match http_request_sync(ep, "POST", "/v1/leases/renew", Some(&body)) {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    if resp.body.is_empty() {
+                        return Ok(true);
+                    }
+                    if let Ok(parsed) = serde_json::from_slice::<RenewLeaseResponse>(&resp.body) {
+                        return Ok(parsed.renewed);
+                    }
+                    return serde_json::from_slice::<bool>(&resp.body)
+                        .map_err(|e| format!("invalid renew response from vapord: {e}"));
+                }
+                Ok(resp) if resp.status == 404 || resp.status == 409 => return Ok(false),
+                Ok(resp) => {
+                    return Err(format!(
+                        "vapord /v1/leases/renew returned HTTP {}",
+                        resp.status
+                    ));
+                }
+                Err(err) => {
+                    if let Some(fb) = &self.fallback {
+                        return fb.renew_lease(token, ttl_secs);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.fallback
+            .as_ref()
+            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
+            .renew_lease(token, ttl_secs)
+    }
+
+    fn release_lease(&self, token: LeaseToken) -> Result<(), String> {
+        if let Some(ep) = &self.endpoint {
+            let body = serde_json::to_vec(&ReleaseLeaseBody { token })
+                .map_err(|e| format!("failed to serialize release request: {e}"))?;
+            match http_request_sync(ep, "POST", "/v1/leases/release", Some(&body)) {
+                Ok(resp) if (200..300).contains(&resp.status) || resp.status == 404 => {
+                    return Ok(());
+                }
+                Ok(resp) => {
+                    return Err(format!(
+                        "vapord /v1/leases/release returned HTTP {}",
+                        resp.status
+                    ));
+                }
+                Err(err) => {
+                    if let Some(fb) = &self.fallback {
+                        return fb.release_lease(token);
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.fallback
+            .as_ref()
+            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
+            .release_lease(token)
+    }
+
+    fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
+        if let Some(ep) = &self.endpoint {
+            match http_request_sync(ep, "GET", "/v1/pool/snapshot", None) {
+                Ok(resp) if (200..300).contains(&resp.status) => {
+                    let snap: PoolSnapshot = serde_json::from_slice(&resp.body)
+                        .map_err(|e| format!("invalid snapshot JSON from vapord: {e}"))?;
+                    return Ok(snap.accounts);
+                }
+                Ok(resp) => {
+                    return Err(format!(
+                        "vapord /v1/pool/snapshot returned HTTP {}",
+                        resp.status
+                    ));
+                }
+                Err(err) => {
+                    if let Some(fb) = &self.fallback {
+                        return fb.list_accounts();
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        self.fallback
+            .as_ref()
+            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
+            .list_accounts()
+    }
+}
+
+#[derive(Debug)]
+struct HttpResponse {
+    status: u16,
+    body: Vec<u8>,
+}
+
+fn build_http_request(
+    endpoint: &DaemonEndpoint,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> Vec<u8> {
+    let full_path = endpoint.full_path(path);
+    let host = endpoint.host_header();
+    let payload = body.unwrap_or(&[]);
+
+    let mut req = format!(
+        "{method} {full_path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n"
+    );
+    if !payload.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    req.push_str("\r\n");
+
+    let mut bytes = req.into_bytes();
+    bytes.extend_from_slice(payload);
+    bytes
+}
+
+async fn http_request_async(
+    endpoint: &DaemonEndpoint,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> Result<HttpResponse, String> {
+    let raw_req = build_http_request(endpoint, method, path, body);
+
+    match endpoint {
+        DaemonEndpoint::Tcp { host, port, .. } => {
+            let addr = format!("{host}:{port}");
+            let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
+                .await
+                .map_err(|_| format!("connect timeout to vapord at {addr}"))?
+                .map_err(|e| format!("failed to connect to vapord at {addr}: {e}"))?;
+            tokio::time::timeout(IO_TIMEOUT, exchange_http_async(stream, &raw_req))
+                .await
+                .map_err(|_| format!("I/O timeout talking to vapord at {addr}"))?
+        }
+        #[cfg(unix)]
+        DaemonEndpoint::Unix {
+            path: sock_path, ..
+        } => {
+            let stream = tokio::time::timeout(CONNECT_TIMEOUT, UnixStream::connect(sock_path))
+                .await
+                .map_err(|_| format!("connect timeout to vapord socket {}", sock_path.display()))?
+                .map_err(|e| {
+                    format!(
+                        "failed to connect to vapord socket {}: {e}",
+                        sock_path.display()
+                    )
+                })?;
+            tokio::time::timeout(IO_TIMEOUT, exchange_http_async(stream, &raw_req))
+                .await
+                .map_err(|_| {
+                    format!(
+                        "I/O timeout talking to vapord socket {}",
+                        sock_path.display()
+                    )
+                })?
+        }
+    }
+}
+
+async fn exchange_http_async<S>(mut stream: S, raw_req: &[u8]) -> Result<HttpResponse, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    stream
+        .write_all(raw_req)
+        .await
+        .map_err(|e| format!("failed to write HTTP request: {e}"))?;
+    stream
+        .flush()
+        .await
+        .map_err(|e| format!("failed to flush HTTP request: {e}"))?;
+
+    let mut raw_resp = Vec::new();
+    stream
+        .read_to_end(&mut raw_resp)
+        .await
+        .map_err(|e| format!("failed to read HTTP response: {e}"))?;
+
+    parse_http_response(&raw_resp)
+}
+
+fn http_request_sync(
+    endpoint: &DaemonEndpoint,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> Result<HttpResponse, String> {
+    let raw_req = build_http_request(endpoint, method, path, body);
+
+    match endpoint {
+        DaemonEndpoint::Tcp { host, port, .. } => {
+            let addr = format!("{host}:{port}");
+            let mut stream = StdTcpStream::connect(&addr)
+                .map_err(|e| format!("failed to connect to vapord at {addr}: {e}"))?;
+            let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+            exchange_http_sync(&mut stream, &raw_req)
+        }
+        #[cfg(unix)]
+        DaemonEndpoint::Unix {
+            path: sock_path, ..
+        } => {
+            let mut stream = StdUnixStream::connect(sock_path).map_err(|e| {
+                format!(
+                    "failed to connect to vapord socket {}: {e}",
+                    sock_path.display()
+                )
+            })?;
+            let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
+            let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
+            exchange_http_sync(&mut stream, &raw_req)
+        }
+    }
+}
+
+fn exchange_http_sync<S: io::Read + io::Write>(
+    stream: &mut S,
+    raw_req: &[u8],
+) -> Result<HttpResponse, String> {
+    stream
+        .write_all(raw_req)
+        .map_err(|e| format!("failed to write HTTP request: {e}"))?;
+    stream
+        .flush()
+        .map_err(|e| format!("failed to flush HTTP request: {e}"))?;
+
+    let mut raw_resp = Vec::new();
+    stream
+        .read_to_end(&mut raw_resp)
+        .map_err(|e| format!("failed to read HTTP response: {e}"))?;
+
+    parse_http_response(&raw_resp)
+}
+
+fn parse_http_response(raw: &[u8]) -> Result<HttpResponse, String> {
+    let header_end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response: missing header terminator".to_string())?;
+
+    let header_bytes = &raw[..header_end];
+    let body_bytes = &raw[header_end + 4..];
+
+    let header_str = std::str::from_utf8(header_bytes)
+        .map_err(|e| format!("invalid UTF-8 in HTTP headers: {e}"))?;
+    let mut lines = header_str.split("\r\n");
+
+    let status_line = lines
+        .next()
+        .ok_or_else(|| "empty HTTP response".to_string())?;
+    let status = status_line
+        .split_whitespace()
+        .nth(1)
+        .ok_or_else(|| format!("malformed HTTP status line: `{status_line}`"))?
+        .parse::<u16>()
+        .map_err(|e| format!("invalid HTTP status code in `{status_line}`: {e}"))?;
+
+    let mut headers = BTreeMap::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+
+    let is_chunked = headers
+        .get("transfer-encoding")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+
+    let body = if is_chunked {
+        decode_chunked_body(body_bytes)?
+    } else if let Some(cl) = headers.get("content-length") {
+        let len = cl
+            .parse::<usize>()
+            .map_err(|e| format!("invalid Content-Length `{cl}`: {e}"))?;
+        let take = len.min(body_bytes.len());
+        body_bytes[..take].to_vec()
+    } else {
+        body_bytes.to_vec()
+    };
+
+    Ok(HttpResponse { status, body })
+}
+
+fn decode_chunked_body(mut input: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let Some(crlf) = input.windows(2).position(|w| w == b"\r\n") else {
+            return Err("truncated chunked HTTP body".to_string());
+        };
+        let size_line = std::str::from_utf8(&input[..crlf])
+            .map_err(|e| format!("invalid chunk size line: {e}"))?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|e| format!("invalid hex chunk size `{size_hex}`: {e}"))?;
+        input = &input[crlf + 2..];
+        if size == 0 {
+            break;
+        }
+        if input.len() < size + 2 {
+            return Err("truncated chunk payload".to_string());
+        }
+        out.extend_from_slice(&input[..size]);
+        input = &input[size + 2..];
+    }
+    Ok(out)
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use tokio::net::TcpListener;
+    use vapor_proto::{
+        AccountId, AccountReadiness, HostId, ModelTier, ProviderKind, SessionId, SwapEpoch,
+    };
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn unique_temp_path(name: &str) -> PathBuf {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "vapor-client-test-{name}-{}-{seq}",
+            std::process::id()
+        ))
+    }
+
+    fn sample_account(id: &str) -> AccountRecord {
+        AccountRecord {
+            id: AccountId(id.to_string()),
+            label: id.to_string(),
+            provider: ProviderKind::Claude,
+            pinned_host: None,
+            config_dir: None,
+            readiness: AccountReadiness::Ready,
+            usage: None,
+            active_sessions: 0,
+            active_frontier_sessions: 0,
+            supports_images: true,
+        }
+    }
+
+    #[test]
+    fn parses_tcp_and_unix_endpoints() {
+        assert_eq!(
+            DaemonEndpoint::parse("http://127.0.0.1:7845").unwrap(),
+            DaemonEndpoint::Tcp {
+                host: "127.0.0.1".to_string(),
+                port: 7845,
+                base_path: String::new(),
+            }
+        );
+        assert_eq!(
+            DaemonEndpoint::parse("http://[::1]:8080/api/").unwrap(),
+            DaemonEndpoint::Tcp {
+                host: "::1".to_string(),
+                port: 8080,
+                base_path: "/api".to_string(),
+            }
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            DaemonEndpoint::parse("unix:///tmp/vapord.sock").unwrap(),
+            DaemonEndpoint::Unix {
+                path: PathBuf::from("/tmp/vapord.sock"),
+                base_path: String::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn decodes_chunked_http_response() {
+        let raw = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"ok\r\n7\r\n\":true}\r\n0\r\n\r\n";
+        let resp = parse_http_response(raw).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, br#"{"ok":true}"#);
+    }
+
+    #[test]
+    fn local_pool_store_persists_and_implements_pool_transport() {
+        let path = unique_temp_path("pool.json");
+        {
+            let store = LocalPoolStore::open(path.clone()).unwrap();
+            store.upsert_account(sample_account("claude:a")).unwrap();
+            store.upsert_account(sample_account("claude:b")).unwrap();
+            let lease = store
+                .acquire_lease(AcquireLeaseRequest {
+                    session_id: SessionId("s1".into()),
+                    host_id: HostId("h1".into()),
+                    provider: ProviderKind::Claude,
+                    tier: ModelTier::Frontier,
+                    exclude_accounts: vec![],
+                    allow_model_fallback: true,
+                    allow_cross_provider: true,
+                    has_queued_images: false,
+                    ttl_secs: 60,
+                })
+                .unwrap()
+                .expect("lease");
+            assert!(store.renew_lease(lease.token, 120).unwrap());
+            store.release_lease(lease.token).unwrap();
+        }
+
+        // Reopen and verify persisted accounts.
+        let reopened = LocalPoolStore::open(path.clone()).unwrap();
+        let accounts = reopened.list_accounts().unwrap();
+        assert_eq!(accounts.len(), 2);
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn http_exchange_round_trips_over_duplex_stream() {
+        let ep = DaemonEndpoint::parse("http://127.0.0.1:7845").unwrap();
+        let req_bytes = build_http_request(&ep, "GET", "/v1/pool/snapshot", None);
+
+        let snap = PoolSnapshot {
+            generated_at_secs: 100,
+            accounts: vec![sample_account("claude:a")],
+            leases: vec![],
+            metadata: BTreeMap::new(),
+        };
+        let snap_json = serde_json::to_string(&snap).unwrap();
+        let raw_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{snap_json}",
+            snap_json.len()
+        );
+
+        let (client_io, mut server_io) = tokio::io::duplex(8192);
+        let server = tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            let n = server_io.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            assert!(req.starts_with("GET /v1/pool/snapshot HTTP/1.1\r\n"));
+            assert!(req.contains("Host: 127.0.0.1:7845\r\n"));
+            server_io.write_all(raw_resp.as_bytes()).await.unwrap();
+            server_io.shutdown().await.unwrap();
+        });
+
+        let resp = exchange_http_async(client_io, &req_bytes).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(resp.status, 200);
+        let decoded: PoolSnapshot = serde_json::from_slice(&resp.body).unwrap();
+        assert_eq!(decoded, snap);
+    }
+
+    #[tokio::test]
+    async fn vapor_client_falls_back_to_local_pool_when_daemon_unreachable() {
+        let path = unique_temp_path("fallback-pool.json");
+        let local = LocalPoolStore::open(path.clone()).unwrap();
+        // Port 1 is unreachable (or blocked by sandbox); client should seamlessly fall back.
+        let client = VaporClient::new("http://127.0.0.1:1", Some(local)).unwrap();
+
+        let acc = client
+            .upsert_account(&sample_account("claude:local-1"))
+            .await
+            .unwrap();
+        assert_eq!(acc.id, AccountId("claude:local-1".into()));
+
+        let snap = client.snapshot().await.unwrap();
+        assert_eq!(snap.accounts.len(), 1);
+
+        let lease = client
+            .acquire_lease(&AcquireLeaseRequest {
+                session_id: SessionId("s-local".into()),
+                host_id: HostId("h-local".into()),
+                provider: ProviderKind::Claude,
+                tier: ModelTier::Frontier,
+                exclude_accounts: vec![],
+                allow_model_fallback: true,
+                allow_cross_provider: true,
+                has_queued_images: false,
+                ttl_secs: 60,
+            })
+            .await
+            .unwrap()
+            .expect("lease from local fallback");
+        assert!(client.renew_lease(lease.token, 120).await.unwrap());
+        client.release_lease(lease.token).await.unwrap();
+        client
+            .record_handoff(&HandoffReceipt {
+                session_id: SessionId("s-local".into()),
+                swap_epoch: SwapEpoch(1),
+                from_account: AccountId("claude:local-1".into()),
+                to_account: AccountId("claude:local-2".into()),
+                to_provider: ProviderKind::Claude,
+                committed_at_secs: 200,
+            })
+            .await
+            .unwrap();
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn tcp_http_client_talks_to_mock_vapord() {
+        let listener = match TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("bind failed: {e}"),
+        };
+        let addr = listener.local_addr().unwrap();
+
+        // Probe whether loopback connect is permitted in this execution environment.
+        match TcpStream::connect(addr).await {
+            Ok(probe) => {
+                drop(probe);
+                let _ = listener.accept().await;
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("probe connect failed: {e}"),
+        }
+
+        let server = tokio::spawn(async move {
+            for _ in 0..7 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("GET /healthz ") {
+                    ("200 OK", r#"{"status":"ok"}"#.to_string())
+                } else if first_line.starts_with("GET /v1/pool/snapshot ") {
+                    let snap = PoolSnapshot {
+                        generated_at_secs: 100,
+                        accounts: vec![sample_account("claude:a")],
+                        leases: vec![],
+                        metadata: BTreeMap::new(),
+                    };
+                    ("200 OK", serde_json::to_string(&snap).unwrap())
+                } else if first_line.starts_with("POST /v1/accounts ") {
+                    (
+                        "200 OK",
+                        serde_json::to_string(&sample_account("claude:a")).unwrap(),
+                    )
+                } else if first_line.starts_with("POST /v1/leases/acquire ") {
+                    let lease = Lease {
+                        token: LeaseToken(7),
+                        session_id: SessionId("s1".into()),
+                        host_id: HostId("h1".into()),
+                        account_id: AccountId("claude:a".into()),
+                        provider: ProviderKind::Claude,
+                        tier: ModelTier::Frontier,
+                        acquired_at_secs: 100,
+                        expires_at_secs: 400,
+                    };
+                    ("200 OK", serde_json::to_string(&lease).unwrap())
+                } else if first_line.starts_with("POST /v1/leases/renew ") {
+                    ("200 OK", r#"{"renewed":true}"#.to_string())
+                } else if first_line.starts_with("POST /v1/leases/release ") {
+                    ("204 No Content", String::new())
+                } else if first_line.starts_with("POST /v1/handoffs ") {
+                    ("201 Created", String::new())
+                } else {
+                    ("404 Not Found", String::new())
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let client = VaporClient::new(&format!("http://{addr}"), None).unwrap();
+        assert!(client.health().await.unwrap());
+        let snap = client.snapshot().await.unwrap();
+        assert_eq!(snap.accounts.len(), 1);
+        let acc = client
+            .upsert_account(&sample_account("claude:a"))
+            .await
+            .unwrap();
+        assert_eq!(acc.id, AccountId("claude:a".into()));
+
+        let lease = client
+            .acquire_lease(&AcquireLeaseRequest {
+                session_id: SessionId("s1".into()),
+                host_id: HostId("h1".into()),
+                provider: ProviderKind::Claude,
+                tier: ModelTier::Frontier,
+                exclude_accounts: vec![],
+                allow_model_fallback: true,
+                allow_cross_provider: true,
+                has_queued_images: false,
+                ttl_secs: 300,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(lease.token, LeaseToken(7));
+        assert!(client.renew_lease(lease.token, 300).await.unwrap());
+        client.release_lease(lease.token).await.unwrap();
+        client
+            .record_handoff(&HandoffReceipt {
+                session_id: SessionId("s1".into()),
+                swap_epoch: SwapEpoch(1),
+                from_account: AccountId("claude:a".into()),
+                to_account: AccountId("claude:b".into()),
+                to_provider: ProviderKind::Claude,
+                committed_at_secs: 120,
+            })
+            .await
+            .unwrap();
+
+        server.await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn unix_socket_http_client_works() {
+        use tokio::net::UnixListener;
+
+        let sock_path = unique_temp_path("vapord.sock");
+        let _ = fs::remove_file(&sock_path);
+        let listener = match UnixListener::bind(&sock_path) {
+            Ok(l) => l,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("unix bind failed: {e}"),
+        };
+
+        // Probe whether UDS connect is permitted in this execution environment.
+        match UnixStream::connect(&sock_path).await {
+            Ok(probe) => {
+                drop(probe);
+                let _ = listener.accept().await;
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                let _ = fs::remove_file(&sock_path);
+                return;
+            }
+            Err(e) => panic!("unix probe connect failed: {e}"),
+        }
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 1024];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = VaporClient::new(&format!("unix://{}", sock_path.display()), None).unwrap();
+        let resp = http_request_async(client.endpoint().unwrap(), "GET", "/healthz", None)
+            .await
+            .unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"ok");
+
+        server.await.unwrap();
+        let _ = fs::remove_file(&sock_path);
+    }
+}
