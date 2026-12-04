@@ -243,6 +243,35 @@ fn ingest_usage_entry(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "quota bucket missing identifier".to_string())?;
 
+    // Nested group form: { "name": "Gemini Models", "models": [...], "buckets": [ { "id": "gemini-weekly", ... }, ... ] }
+    if let Some(nested_buckets) = obj.get("buckets").and_then(Value::as_array) {
+        let parent_models = extract_models_from_entry(obj);
+        for bucket in nested_buckets {
+            ingest_usage_entry(Some(raw_name), bucket, groups)?;
+            if !parent_models.is_empty()
+                && let Some(bucket_obj) = bucket.as_object()
+            {
+                let bucket_raw_name = bucket_obj
+                    .get("id")
+                    .or_else(|| bucket_obj.get("bucket"))
+                    .or_else(|| bucket_obj.get("name"))
+                    .or_else(|| bucket_obj.get("quota_id"))
+                    .or_else(|| bucket_obj.get("label"))
+                    .and_then(Value::as_str)
+                    .or(Some(raw_name))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(bname) = bucket_raw_name {
+                    let (group_name, _) = classify_bucket_name(bname);
+                    if let Some(entry) = groups.get_mut(&group_name) {
+                        merge_models(entry, parent_models.clone());
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
     // Pre-grouped form: { "name": "gemini", "models": [...], "five_hour": {...}, "weekly": {...} }
     if obj.contains_key("five_hour") || obj.contains_key("weekly") {
         let entry = groups
@@ -1265,14 +1294,38 @@ mod tests {
                         {
                             "name": "Gemini Models",
                             "models": ["Gemini 2.5 Pro", "Gemini 2.5 Flash"],
-                            "remaining_fraction": 0.85,
-                            "reset_time": "2026-12-05T03:00:00Z"
+                            "buckets": [
+                                {
+                                    "id": "gemini-5h",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.85,
+                                    "reset_time": "2026-12-05T03:00:00Z"
+                                },
+                                {
+                                    "id": "gemini-weekly",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.696,
+                                    "reset_time": "2026-12-10T03:58:24Z"
+                                }
+                            ]
                         },
                         {
                             "name": "Claude and GPT models",
                             "models": ["Claude Sonnet 4", "Claude Opus 4", "GPT-OSS"],
-                            "remaining_fraction": 0.40,
-                            "reset_time": "2026-12-05T01:30:00Z"
+                            "buckets": [
+                                {
+                                    "id": "3p-5h",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.40,
+                                    "reset_time": "2026-12-05T01:30:00Z"
+                                },
+                                {
+                                    "id": "3p-weekly",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.50,
+                                    "reset_time": "2026-12-10T03:58:24Z"
+                                }
+                            ]
                         }
                     ]
                 }
@@ -1287,17 +1340,23 @@ mod tests {
         let gemini = snap
             .groups
             .iter()
-            .find(|g| g.name == "Gemini Models")
-            .expect("Gemini Models group");
+            .find(|g| g.name == "gemini")
+            .expect("gemini group");
         assert_eq!(gemini.models, vec!["Gemini 2.5 Pro", "Gemini 2.5 Flash"]);
         assert_eq!(gemini.five_hour.as_ref().unwrap().used, BasisPoints(1_500));
         assert!(gemini.five_hour.as_ref().unwrap().resets_at_secs.is_some());
+        assert_eq!(gemini.weekly.as_ref().unwrap().used, BasisPoints(3_040));
+        assert_eq!(
+            gemini.weekly.as_ref().unwrap().window_secs,
+            WEEKLY_WINDOW_SECS
+        );
+        assert!(gemini.weekly.as_ref().unwrap().resets_at_secs.is_some());
 
         let claude_gpt = snap
             .groups
             .iter()
-            .find(|g| g.name == "Claude and GPT models")
-            .expect("Claude and GPT models group");
+            .find(|g| g.name == "3p")
+            .expect("3p group");
         assert_eq!(
             claude_gpt.models,
             vec!["Claude Sonnet 4", "Claude Opus 4", "GPT-OSS"]
@@ -1306,18 +1365,26 @@ mod tests {
             claude_gpt.five_hour.as_ref().unwrap().used,
             BasisPoints(6_000)
         );
+        assert_eq!(claude_gpt.weekly.as_ref().unwrap().used, BasisPoints(5_000));
 
-        // Most constrained group wins top-level five_hour window.
+        // Most constrained group wins top-level five_hour and weekly windows.
         assert_eq!(snap.five_hour.as_ref().unwrap().used, BasisPoints(6_000));
+        assert_eq!(snap.weekly.as_ref().unwrap().used, BasisPoints(5_000));
 
-        // Direct `data` wrapper is also supported.
+        // Direct `data` wrapper with nested buckets is also supported.
         let direct_data = r#"{
             "data": {
                 "groups": [
                     {
                         "name": "Gemini Models",
-                        "remaining_fraction": 0.50,
-                        "reset_time": 1796500000
+                        "buckets": [
+                            {
+                                "id": "gemini-5h",
+                                "window": "5h",
+                                "remaining_fraction": 0.50,
+                                "reset_time": 1796500000
+                            }
+                        ]
                     }
                 ]
             }
