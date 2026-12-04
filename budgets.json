@@ -9,28 +9,28 @@
       "note": "Warm cargo test --workspace wall-clock duration (ratcheted 15000 -> 10000 ms; measured ~6.5s)."
     },
     "route_dispatch_us_p99": {
-      "max": 10,
+      "max": 6,
       "unit": "us",
-      "goal": 5,
-      "note": "p99 latency of route_dispatch across 100 active Rex sessions (release; ratcheted 25 -> 10 us; measured ~2.6 us)."
+      "goal": 4,
+      "note": "p99 latency of route_dispatch across 100 active Rex sessions (release; ratcheted 25 -> 10 -> 6 us; measured 2.6-3.6 us)."
     },
     "vt_parse_mb_per_sec": {
-      "min": 110,
+      "min": 130,
       "unit": "MB/s",
       "goal": 200,
-      "note": "Minimum vapor-vt ANSI byte-stream parsing throughput (release; ratcheted 80 -> 110 MB/s; measured ~144-284 MB/s)."
+      "note": "Minimum vapor-vt ANSI byte-stream parsing throughput (release; ratcheted 80 -> 110 -> 130 MB/s; measured ~170 MB/s)."
     },
     "vapor_bin_mb": {
-      "max": 5.0,
+      "max": 3.5,
       "unit": "MB",
-      "goal": 3.0,
-      "note": "Stripped thin-LTO release binary size for vapor CLI (measured 2.31 MB on arm64 macOS)."
+      "goal": 2.5,
+      "note": "Stripped thin-LTO release binary size for vapor CLI (ratcheted 5.0 -> 3.5 MB; measured 2.64 MB Linux, 2.31 MB macOS)."
     },
     "vapord_bin_mb": {
-      "max": 6.0,
+      "max": 4.0,
       "unit": "MB",
-      "goal": 3.5,
-      "note": "Stripped thin-LTO release binary size for vapord daemon (measured 2.82 MB on arm64 macOS)."
+      "goal": 3.0,
+      "note": "Stripped thin-LTO release binary size for vapord daemon (ratcheted 6.0 -> 4.0 MB; measured 3.16 MB Linux, 2.82 MB macOS)."
     }
   }
 }
