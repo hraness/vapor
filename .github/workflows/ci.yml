@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  fast:
+    name: Fast (Linux fmt + clippy + unit + PBT + DST)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo test --workspace
+
+  formal-tla:
+    name: Formal (TLA+ model check & trace validation)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check TLA+ specs
+        run: |
+          if [ -f specs/check.sh ]; then
+            bash specs/check.sh
+          else
+            echo "specs/check.sh pending"
+          fi
+
+  formal-lean:
+    name: Formal (Lean 4 proofs)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install elan and verify proofs
+        run: |
+          if [ -f proofs/lakefile.toml ] || [ -f proofs/lakefile.lean ]; then
+            curl -sSf https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh | sh -s -- -y --default-toolchain stable
+            export PATH="$HOME/.elan/bin:$PATH"
+            cd proofs && lake build
+          else
+            echo "proofs/ pending"
+          fi
+
+  formal-kani:
+    name: Formal (Kani vapor-vt bounds)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run Kani on vapor-vt
+        run: |
+          if grep -q "kani::proof" crates/vapor-vt/src/*.rs 2>/dev/null; then
+            cargo install --locked kani-verifier
+            cargo kani setup
+            cargo kani -p vapor-vt
+          else
+            echo "Kani harnesses pending"
+          fi
+
+  macos-smoke:
+    name: macOS Smoke Test
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace

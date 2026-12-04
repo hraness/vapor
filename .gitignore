@@ -1,0 +1,6 @@
+/target
+/.lake
+/proofs/.lake
+/specs/states
+*.tla.old
+.DS_Store
