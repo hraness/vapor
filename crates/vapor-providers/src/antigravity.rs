@@ -98,16 +98,26 @@ pub fn parse_agy_models(output: &str) -> Vec<AntigravityModel> {
 
 /// Parses `agy usage --json` output into a canonical [`UsageSnapshot`].
 ///
-/// Supports bucket lists under `"buckets"`, `"groups"`, `"quotas"`, top-level
-/// arrays, or maps keyed by bucket name (e.g., `gemini-5h`, `gemini-weekly`,
-/// `3p-5h`, `3p-weekly`). Extracts model names from `"models"` arrays and from
-/// `"Models within this group: ..."` descriptions.
+/// Unwraps `{"command": {"data": ...}}` and `{"data": ...}` envelopes when
+/// present. Supports bucket lists under `"buckets"`, `"groups"`, `"quotas"`,
+/// top-level arrays, or maps keyed by bucket name (e.g., `gemini-5h`,
+/// `gemini-weekly`, `3p-5h`, `3p-weekly`). Extracts model names from `"models"`
+/// arrays and from `"Models within this group: ..."` descriptions.
 pub fn parse_agy_usage_json(json: &str, now_secs: u64) -> Result<UsageSnapshot, String> {
     let root: Value =
         serde_json::from_str(json).map_err(|e| format!("invalid agy usage JSON: {e}"))?;
 
-    let earned_reset_available = root
+    let payload = root
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .filter(|v| !v.is_null())
+        .or_else(|| root.get("data").filter(|v| !v.is_null()))
+        .unwrap_or(&root);
+
+    let earned_reset_available = payload
         .get("earned_reset_available")
+        .or_else(|| payload.get("earnedResetAvailable"))
+        .or_else(|| root.get("earned_reset_available"))
         .or_else(|| root.get("earnedResetAvailable"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
@@ -115,12 +125,12 @@ pub fn parse_agy_usage_json(json: &str, now_secs: u64) -> Result<UsageSnapshot, 
     let mut groups_by_name: BTreeMap<String, QuotaGroup> = BTreeMap::new();
     let mut saw_container = false;
 
-    if let Some(arr) = root.as_array() {
+    if let Some(arr) = payload.as_array() {
         saw_container = true;
         for item in arr {
             ingest_usage_entry(None, item, &mut groups_by_name)?;
         }
-    } else if let Some(obj) = root.as_object() {
+    } else if let Some(obj) = payload.as_object() {
         for key in ["buckets", "groups", "quotas"] {
             if let Some(val) = obj.get(key) {
                 saw_container = true;
@@ -1240,6 +1250,85 @@ mod tests {
         // Top-level windows reflect the most constrained group.
         assert_eq!(snap.five_hour.as_ref().unwrap().used, BasisPoints(9_000));
         assert_eq!(snap.weekly.as_ref().unwrap().used, BasisPoints(7_500));
+    }
+
+    #[test]
+    fn parses_agy_usage_json_real_command_data_envelope() {
+        let json = r#"{
+            "conversation_id": "",
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "earned_reset_available": true,
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "models": ["Gemini 2.5 Pro", "Gemini 2.5 Flash"],
+                            "remaining_fraction": 0.85,
+                            "reset_time": "2026-12-05T03:00:00Z"
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "models": ["Claude Sonnet 4", "Claude Opus 4", "GPT-OSS"],
+                            "remaining_fraction": 0.40,
+                            "reset_time": "2026-12-05T01:30:00Z"
+                        }
+                    ]
+                }
+            }
+        }"#;
+
+        let snap = parse_agy_usage_json(json, 1_796_400_000).expect("valid command.data envelope");
+        assert_eq!(snap.observed_at_secs, 1_796_400_000);
+        assert!(snap.earned_reset_available);
+        assert_eq!(snap.groups.len(), 2);
+
+        let gemini = snap
+            .groups
+            .iter()
+            .find(|g| g.name == "Gemini Models")
+            .expect("Gemini Models group");
+        assert_eq!(gemini.models, vec!["Gemini 2.5 Pro", "Gemini 2.5 Flash"]);
+        assert_eq!(gemini.five_hour.as_ref().unwrap().used, BasisPoints(1_500));
+        assert!(gemini.five_hour.as_ref().unwrap().resets_at_secs.is_some());
+
+        let claude_gpt = snap
+            .groups
+            .iter()
+            .find(|g| g.name == "Claude and GPT models")
+            .expect("Claude and GPT models group");
+        assert_eq!(
+            claude_gpt.models,
+            vec!["Claude Sonnet 4", "Claude Opus 4", "GPT-OSS"]
+        );
+        assert_eq!(
+            claude_gpt.five_hour.as_ref().unwrap().used,
+            BasisPoints(6_000)
+        );
+
+        // Most constrained group wins top-level five_hour window.
+        assert_eq!(snap.five_hour.as_ref().unwrap().used, BasisPoints(6_000));
+
+        // Direct `data` wrapper is also supported.
+        let direct_data = r#"{
+            "data": {
+                "groups": [
+                    {
+                        "name": "Gemini Models",
+                        "remaining_fraction": 0.50,
+                        "reset_time": 1796500000
+                    }
+                ]
+            }
+        }"#;
+        let direct_snap =
+            parse_agy_usage_json(direct_data, 1_796_400_000).expect("valid direct data envelope");
+        assert_eq!(direct_snap.groups.len(), 1);
+        assert_eq!(
+            direct_snap.five_hour.as_ref().unwrap().used,
+            BasisPoints(5_000)
+        );
     }
 
     #[test]
