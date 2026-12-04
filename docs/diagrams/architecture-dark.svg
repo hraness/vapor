@@ -1,0 +1,115 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-labelledby="vapor-arch-title vapor-arch-desc">
+<title id="vapor-arch-title">Vapor Architecture</title>
+<desc id="vapor-arch-desc">Vapor terminal wrapper and in-place PTY swap connected to vapord pool coordinator, pooled Claude Code, Codex, and Antigravity accounts, and lifecycle plugins.</desc>
+<defs>
+<pattern id="grid-dark" width="24" height="24" patternUnits="userSpaceOnUse"><path d="M 24 0 L 0 0 0 24" fill="none" stroke="#1b1b1b" stroke-width="1"/></pattern>
+<marker id="arrow-accent-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#e85d2a"/></marker>
+<marker id="arrow-ok-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2fa36b"/></marker>
+<marker id="arrow-muted-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#a3a39e"/></marker>
+<marker id="arrow-warn-dark" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d49b27"/></marker>
+</defs>
+<rect width="960" height="440" fill="#121212"/>
+<rect width="960" height="440" fill="url(#grid-dark)"/>
+<circle cx="30" cy="31" r="4" fill="#e85d2a"/>
+<text x="42" y="35" fill="#f2f2f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" text-anchor="start" letter-spacing="1.2">VAPOR ARCHITECTURE  ·  vapor.town</text>
+<circle cx="702" cy="31" r="3.5" fill="#e85d2a"/>
+<text x="711" y="34.5" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="400" text-anchor="start">Coordinator</text>
+<circle cx="792" cy="31" r="3.5" fill="#2fa36b"/>
+<text x="801" y="34.5" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="400" text-anchor="start">Active</text>
+<circle cx="854" cy="31" r="3.5" fill="#d49b27"/>
+<text x="863" y="34.5" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="400" text-anchor="start">Limit/Reset</text>
+<line x1="24" y1="47" x2="936" y2="47" stroke="#343434" stroke-width="1"/>
+<rect x="24" y="60" width="252" height="132" rx="14" fill="#1c1c1c" stroke="#343434" stroke-width="1"/>
+<text x="40" y="80" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9" font-weight="600" text-anchor="start" letter-spacing="1.0">CLIENT</text>
+<text x="40" y="99" fill="#f2f2f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" text-anchor="start">Your Terminal / Rex Pane</text>
+<text x="40" y="115" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="400" text-anchor="start">CLI sessions + live pool TUI</text>
+<rect x="38" y="126" width="224" height="52" rx="8" fill="#232323"/>
+<text x="48" y="145" fill="#f2f2f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="600" text-anchor="start">$ vapor claude|codex|agy</text>
+<text x="48" y="165" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="400" text-anchor="start">$ vapor  (Kitty / Unicode)</text>
+<line x1="150.0" y1="192" x2="150.0" y2="224" stroke="#a3a39e" stroke-width="1.5" marker-end="url(#arrow-muted-dark)"/>
+<text x="170.0" y="212" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.5" font-weight="600" text-anchor="middle">PTY</text>
+<rect x="24" y="228" width="252" height="188" rx="14" fill="#1c1c1c" stroke="#343434" stroke-width="1"/>
+<text x="40" y="248" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9" font-weight="600" text-anchor="start" letter-spacing="1.0">SESSION RUNTIME</text>
+<text x="40" y="267" fill="#f2f2f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" text-anchor="start">In-Place PTY Wrapper</text>
+<rect x="38" y="280" width="224" height="122" rx="8" fill="#232323"/>
+<circle cx="52" cy="298.5" r="3" fill="#d49b27"/>
+<text x="62" y="302" fill="#f2f2f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="500" text-anchor="start">vapor-vt limit detection</text>
+<circle cx="52" cy="325.5" r="3" fill="#2fa36b"/>
+<text x="62" y="329" fill="#f2f2f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="500" text-anchor="start">OSC 7501 status updates</text>
+<circle cx="52" cy="352.5" r="3" fill="#e85d2a"/>
+<text x="62" y="356" fill="#f2f2f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="500" text-anchor="start">Transcript staging</text>
+<circle cx="52" cy="379.5" r="3" fill="#2fa36b"/>
+<text x="62" y="383" fill="#f2f2f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="500" text-anchor="start">Zero-jump child swap</text>
+<rect x="314" y="60" width="332" height="356" rx="14" fill="#1c1c1c" stroke="#e85d2a" stroke-width="1.6"/>
+<text x="330" y="80" fill="#e85d2a" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9" font-weight="700" text-anchor="start" letter-spacing="1.0">POOL COORDINATOR</text>
+<rect x="541.7" y="68.5" width="88.3" height="16" rx="4" fill="#2c1b15"/>
+<text x="585.9" y="79.5" fill="#e85d2a" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.2" font-weight="600" text-anchor="middle" letter-spacing="0.4">REX · TAILSCALE</text>
+<text x="330" y="102" fill="#f2f2f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="700" text-anchor="start">vapord Pool Coordinator</text>
+<text x="330" y="120" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.8" font-weight="400" text-anchor="start">HTTP · WS /v1/events · UDS</text>
+<text x="330" y="135" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.2" font-weight="400" text-anchor="start">Shared across hosts via rex forward</text>
+<rect x="328" y="149" width="304" height="76" rx="10" fill="#232323" stroke="#343434" stroke-width="0.8"/>
+<rect x="328" y="161" width="3" height="52" rx="1.5" fill="#2fa36b"/>
+<text x="340" y="171" fill="#f2f2f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" text-anchor="start">Ranked Lease Ledger</text>
+<rect x="545.5" y="159.5" width="76.5" height="16" rx="4" fill="#162820"/>
+<text x="583.8" y="170.5" fill="#2fa36b" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8" font-weight="600" text-anchor="middle" letter-spacing="0.4">LEAN 4 + TLA+</text>
+<text x="340" y="191" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="400" text-anchor="start">vapor-core · total-order ranking</text>
+<text x="340" y="209" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="400" text-anchor="start">5h-window demotion · frontier cap</text>
+<rect x="328" y="237" width="304" height="76" rx="10" fill="#232323" stroke="#343434" stroke-width="0.8"/>
+<rect x="328" y="249" width="3" height="52" rx="1.5" fill="#e85d2a"/>
+<text x="340" y="259" fill="#f2f2f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" text-anchor="start">Native Quota Probers</text>
+<rect x="560.4" y="247.5" width="61.6" height="16" rx="4" fill="#1c1c1c"/>
+<text x="591.2" y="258.5" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8" font-weight="600" text-anchor="middle" letter-spacing="0.4">NO BROWSER</text>
+<text x="340" y="279" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="400" text-anchor="start">claude -p /usage · codex app-server</text>
+<text x="340" y="297" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="400" text-anchor="start">agy usage --json  (live windows)</text>
+<rect x="328" y="325" width="304" height="76" rx="10" fill="#232323" stroke="#343434" stroke-width="0.8"/>
+<rect x="328" y="337" width="3" height="52" rx="1.5" fill="#d49b27"/>
+<text x="340" y="347" fill="#f2f2f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" text-anchor="start">Inline Codex Auto-Reset</text>
+<rect x="560.4" y="335.5" width="61.6" height="16" rx="4" fill="#2a2315"/>
+<text x="591.2" y="346.5" fill="#d49b27" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8" font-weight="600" text-anchor="middle" letter-spacing="0.4">IN-SESSION</text>
+<text x="340" y="367" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.2" font-weight="400" text-anchor="start">account/rateLimitResetCredit/consume</text>
+<text x="340" y="385" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="400" text-anchor="start">Claim earned resets without rotating</text>
+<rect x="684" y="60" width="252" height="166" rx="14" fill="#1c1c1c" stroke="#343434" stroke-width="1"/>
+<text x="700" y="80" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9" font-weight="600" text-anchor="start" letter-spacing="1.0">PROVIDERS</text>
+<text x="700" y="99" fill="#f2f2f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" text-anchor="start">Pooled Accounts</text>
+<text x="700" y="115" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="400" text-anchor="start">Isolated config dirs per profile</text>
+<rect x="698" y="126" width="224" height="86" rx="8" fill="#232323"/>
+<circle cx="712" cy="143.5" r="3" fill="#2fa36b"/>
+<text x="722" y="147" fill="#f2f2f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="500" text-anchor="start">Claude Code</text>
+<text x="912" y="147" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9" font-weight="400" text-anchor="end">~/.claude*</text>
+<circle cx="712" cy="168.5" r="3" fill="#2fa36b"/>
+<text x="722" y="172" fill="#f2f2f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="500" text-anchor="start">Codex</text>
+<text x="912" y="172" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9" font-weight="400" text-anchor="end">$CODEX_HOME</text>
+<circle cx="712" cy="193.5" r="3" fill="#2fa36b"/>
+<text x="722" y="197" fill="#f2f2f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="500" text-anchor="start">Antigravity</text>
+<text x="912" y="197" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9" font-weight="400" text-anchor="end">agy profiles</text>
+<rect x="684" y="242" width="252" height="174" rx="14" fill="#1c1c1c" stroke="#343434" stroke-width="1"/>
+<text x="700" y="262" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9" font-weight="600" text-anchor="start" letter-spacing="1.0">EXTENSIONS</text>
+<text x="700" y="281" fill="#f2f2f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" text-anchor="start">Lifecycle Plugins</text>
+<text x="700" y="297" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="400" text-anchor="start">~/.config/vapor/plugins/</text>
+<rect x="698" y="308" width="224" height="94" rx="8" fill="#232323"/>
+<circle cx="712" cy="324.5" r="3" fill="#e85d2a"/>
+<text x="722" y="328" fill="#f2f2f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="500" text-anchor="start">vapor-plugin-claude-reset</text>
+<circle cx="712" cy="346.5" r="3" fill="#2fa36b"/>
+<text x="722" y="350" fill="#f2f2f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="500" text-anchor="start">tokscale</text>
+<text x="912" y="350" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9" font-weight="400" text-anchor="end">usage sync</text>
+<circle cx="712" cy="368.5" r="3" fill="#2fa36b"/>
+<text x="722" y="372" fill="#f2f2f0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" font-weight="500" text-anchor="start">vapor-browser</text>
+<text x="912" y="372" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9" font-weight="400" text-anchor="end">WKWebView MCP</text>
+<circle cx="712" cy="388.5" r="3" fill="#a3a39e"/>
+<text x="722" y="392" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.2" font-weight="500" text-anchor="start">Custom hooks &amp; WS workers</text>
+<line x1="276" y1="126" x2="312" y2="126" stroke="#a3a39e" stroke-width="1.5" marker-end="url(#arrow-muted-dark)"/>
+<text x="294.0" y="119" fill="#a3a39e" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.5" font-weight="600" text-anchor="middle">TUI</text>
+<line x1="276" y1="296" x2="312" y2="296" stroke="#e85d2a" stroke-width="1.5" marker-end="url(#arrow-accent-dark)"/>
+<text x="294.0" y="289" fill="#e85d2a" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.5" font-weight="600" text-anchor="middle">lease</text>
+<line x1="314" y1="340" x2="278" y2="340" stroke="#2fa36b" stroke-width="1.5" marker-end="url(#arrow-ok-dark)"/>
+<text x="296.0" y="354" fill="#2fa36b" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.5" font-weight="600" text-anchor="middle">swap</text>
+<line x1="646" y1="126" x2="682" y2="126" stroke="#e85d2a" stroke-width="1.5" marker-end="url(#arrow-accent-dark)"/>
+<text x="664.0" y="119" fill="#e85d2a" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.5" font-weight="600" text-anchor="middle">probe</text>
+<line x1="684" y1="166" x2="648" y2="166" stroke="#2fa36b" stroke-width="1.5" marker-end="url(#arrow-ok-dark)"/>
+<text x="666.0" y="180" fill="#2fa36b" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.5" font-weight="600" text-anchor="middle">quota</text>
+<line x1="646" y1="316" x2="682" y2="316" stroke="#e85d2a" stroke-width="1.5" marker-end="url(#arrow-accent-dark)"/>
+<text x="664.0" y="309" fill="#e85d2a" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.5" font-weight="600" text-anchor="middle">events</text>
+<line x1="684" y1="358" x2="648" y2="358" stroke="#d49b27" stroke-width="1.5" marker-end="url(#arrow-warn-dark)"/>
+<text x="666.0" y="372" fill="#d49b27" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="8.5" font-weight="600" text-anchor="middle">reset</text>
+</svg>
