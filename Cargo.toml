@@ -43,7 +43,7 @@ portable-pty = "0.9"
 libc = "0.2"
 proptest = "1"
 rand = "0.9"
-rand_chacha = "0.9"
+rand_chacha = "0.10"
 
 [profile.dev]
 # Faster local incremental link times on macOS/Linux while preserving full backtraces.
