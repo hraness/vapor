@@ -357,6 +357,9 @@ pub async fn run_relay_session(
             ev = event_rx.recv() => {
                 match ev {
                     Ok(event) => {
+                        if event.is_host_local() {
+                            continue;
+                        }
                         let msg = PoolEventMessage {
                             kind: "pool_event",
                             host_id: &cfg.host_id,
@@ -632,6 +635,13 @@ mod tests {
         assert_eq!(encoded, fixture["host_hello"]);
         for (name, raw) in v1["pool_events"].as_object().unwrap() {
             let event: PoolEvent = serde_json::from_value(raw.clone()).unwrap();
+            if event.is_host_local() {
+                assert!(
+                    fixture["pool_events"].get(name).is_none(),
+                    "host-local event `{name}` must never be part of the relay contract"
+                );
+                continue;
+            }
             let envelope = PoolEventMessage {
                 kind: "pool_event",
                 host_id: "mac-studio",

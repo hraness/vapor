@@ -1192,6 +1192,7 @@ mod tests {
             host_id: None,
             tier: None,
             model: None,
+            attention: None,
         };
         let tasks = vec![
             mk("1", TaskState::Launching),

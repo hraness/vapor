@@ -144,11 +144,11 @@ mod unix_e2e {
 
         // 2. OSC 7501 blocked and working sequences were emitted.
         assert!(
-            captured.contains("\x1b]7501;blocked;"),
+            captured.contains("\x1b]7501;state=blocked:app=vapor"),
             "expected OSC 7501 blocked in output:\n{captured}"
         );
         assert!(
-            captured.contains("\x1b]7501;working;"),
+            captured.contains("\x1b]7501;state=working:app=vapor"),
             "expected OSC 7501 working in output:\n{captured}"
         );
 

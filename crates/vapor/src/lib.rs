@@ -4,6 +4,7 @@ pub mod client;
 pub mod cloud;
 pub mod daemon;
 pub mod doctor;
+pub mod host_tty;
 pub mod rex;
 pub mod swap;
 

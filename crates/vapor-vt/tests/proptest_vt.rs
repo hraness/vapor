@@ -53,7 +53,7 @@ fn vt_token_strategy() -> impl Strategy<Value = Vec<u8>> {
             }),
         // OSC sequences (BEL-terminated and ST-terminated)
         ("[ -~]{0,20}", any::<bool>()).prop_map(|(payload, use_st)| {
-            let mut out = b"\x1b]7501;working;".to_vec();
+            let mut out = b"\x1b]7501;state=working:app=fuzz:msg=".to_vec();
             out.extend_from_slice(payload.as_bytes());
             if use_st {
                 out.extend_from_slice(b"\x1b\\");

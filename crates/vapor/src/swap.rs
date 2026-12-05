@@ -2,10 +2,12 @@
 //! `vapor-vt`, `vapor-core::InPlaceRotation`, and `vapor-providers`.
 
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
-use std::sync::{Arc, mpsc};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use vapor_core::contracts::{
     OscStatus, PoolTransport, RotationEffect, RotationInput, RotationPhase, SpawnSpec,
@@ -17,12 +19,136 @@ use vapor_proto::{
 };
 use vapor_providers::{adapter_for, claude, codex, stage};
 use vapor_vt::{
-    AntigravityState, ClaudeCodeState, CodexState, ProgramStatus, ScreenClassification, VtScreen,
-    classify, encode_osc_7501,
+    AntigravityState, CAPABILITY_REPLY, ClaudeCodeState, CodexState, ProgramStatus,
+    ScreenClassification, StatusFrame, VtScreen, classify, encode_osc_7501,
 };
+
+use crate::host_tty::{self, RawModeGuard, TermSize};
 
 const SCREEN_SCROLLBACK: usize = 256;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
+/// How often the interactive loop checks whether the host terminal was resized.
+const RESIZE_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Writer half of a child PTY, shared between the session loop and the host-input thread.
+type SharedPtyWriter = Arc<Mutex<Box<dyn Write + Send>>>;
+
+/// Reports the current host terminal size, or `None` when it is unknown.
+pub type SizeSource = Arc<dyn Fn() -> Option<TermSize> + Send + Sync>;
+
+/// Routes host keystrokes straight to whichever child PTY is active, so typing never waits
+/// on the session loop's output poll, and remembers when a person last typed.
+#[derive(Clone)]
+struct InputRouter {
+    target: Arc<Mutex<SharedPtyWriter>>,
+    started: Instant,
+    last_typed_ms: Arc<AtomicU64>,
+}
+
+impl InputRouter {
+    fn new(target: SharedPtyWriter) -> Self {
+        Self {
+            target: Arc::new(Mutex::new(target)),
+            started: Instant::now(),
+            last_typed_ms: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    fn retarget(&self, target: SharedPtyWriter) {
+        if let Ok(mut current) = self.target.lock() {
+            *current = target;
+        }
+    }
+
+    fn forward(&self, bytes: &[u8]) {
+        if !is_terminal_report(bytes) {
+            let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            self.last_typed_ms.store(elapsed.max(1), Ordering::Relaxed);
+        }
+        let Ok(target) = self.target.lock().map(|t| Arc::clone(&t)) else {
+            return;
+        };
+        if let Ok(mut writer) = target.lock() {
+            let _ = writer.write_all(bytes);
+            let _ = writer.flush();
+        };
+    }
+
+    /// Time since a person last typed into the session, or `None` if they never have.
+    fn since_last_typed(&self) -> Option<Duration> {
+        let at = self.last_typed_ms.load(Ordering::Relaxed);
+        if at == 0 {
+            return None;
+        }
+        let now = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        Some(Duration::from_millis(now.saturating_sub(at)))
+    }
+}
+
+/// Returns `true` when `bytes` holds only replies a terminal generates by itself: answers
+/// to capability queries (`DA`, `XTVERSION`, kitty keyboard, `DECRPM`, cursor position,
+/// colour and `OSC 7501` replies), focus events, and mouse reports. Those arrive on stdin
+/// like keystrokes but say nothing about whether a person is typing.
+fn is_terminal_report(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != 0x1B || i + 1 >= bytes.len() {
+            return false;
+        }
+        match bytes[i + 1] {
+            b'[' => {
+                let params_start = i + 2;
+                let mut j = params_start;
+                while j < bytes.len() && (0x20..=0x3F).contains(&bytes[j]) {
+                    j += 1;
+                }
+                let Some(&final_byte) = bytes.get(j) else {
+                    return false;
+                };
+                let params = &bytes[params_start..j];
+                let private = matches!(params.first(), Some(b'?' | b'>' | b'<'));
+                let is_report = match final_byte {
+                    // Focus in/out carry no parameters.
+                    b'I' | b'O' => params.is_empty(),
+                    // Device attributes, cursor position, mode reports, window reports.
+                    b'c' | b'R' | b'y' | b't' | b'n' => true,
+                    // Kitty keyboard flags reply (`CSI ? flags u`) and SGR mouse reports.
+                    b'u' | b'M' | b'm' => private,
+                    _ => false,
+                };
+                if !is_report {
+                    return false;
+                }
+                i = j + 1;
+            }
+            b']' | b'P' | b'_' => {
+                // String sequences end with BEL or ST (`ESC \`).
+                let mut j = i + 2;
+                let mut end = None;
+                while j < bytes.len() {
+                    if bytes[j] == 0x07 {
+                        end = Some(j + 1);
+                        break;
+                    }
+                    if bytes[j] == 0x1B && bytes.get(j + 1) == Some(&b'\\') {
+                        end = Some(j + 2);
+                        break;
+                    }
+                    j += 1;
+                }
+                let Some(end) = end else {
+                    return false;
+                };
+                i = end;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
 
 /// Optional hook to customize a `SpawnSpec` before launching a child process
 /// (e.g., for deterministic test harnesses overriding the binary per account).
@@ -60,6 +186,10 @@ pub struct RunnerConfig {
     pub allow_model_fallback: bool,
     pub allow_cross_provider: bool,
     pub initial_queued_prompts: Vec<QueuedPrompt>,
+    /// Answer the child's `OSC 7501 ; ?` capability query on the terminal's behalf. Set when
+    /// the host terminal is not Rex, so provider CLIs still report blocked/working/idle and
+    /// Vapor can supervise them without guessing from the screen.
+    pub answer_status_query: bool,
 }
 
 impl RunnerConfig {
@@ -89,6 +219,7 @@ impl RunnerConfig {
             allow_model_fallback: true,
             allow_cross_provider: true,
             initial_queued_prompts: Vec::new(),
+            answer_status_query: false,
         }
     }
 }
@@ -109,8 +240,8 @@ enum PtyEvent {
 }
 
 struct LivePty {
-    _master: Box<dyn MasterPty + Send>,
-    writer: Box<dyn Write + Send>,
+    master: Box<dyn MasterPty + Send>,
+    writer: SharedPtyWriter,
     child: Box<dyn Child + Send + Sync>,
     rx: mpsc::Receiver<PtyEvent>,
     screen: VtScreen,
@@ -186,8 +317,8 @@ impl LivePty {
         });
 
         Ok(Self {
-            _master: pair.master,
-            writer,
+            master: pair.master,
+            writer: Arc::new(Mutex::new(writer)),
             child,
             rx,
             screen: VtScreen::new(
@@ -200,13 +331,32 @@ impl LivePty {
         })
     }
 
+    fn write_bytes(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut writer = self
+            .writer
+            .lock()
+            .map_err(|_| io::Error::other("PTY writer lock poisoned"))?;
+        writer.write_all(bytes)?;
+        writer.flush()
+    }
+
     fn write_line(&mut self, line: &str) -> Result<(), String> {
         let collapsed = collapse_prompt_line(line);
-        self.writer
-            .write_all(collapsed.as_bytes())
-            .and_then(|()| self.writer.write_all(b"\r"))
-            .and_then(|()| self.writer.flush())
+        self.write_bytes(collapsed.as_bytes())
+            .and_then(|()| self.write_bytes(b"\r"))
             .map_err(|e| format!("failed to write prompt to PTY: {e}"))
+    }
+
+    /// Resizes the child's PTY (delivering `SIGWINCH`) and the mirrored screen model.
+    fn resize(&mut self, size: TermSize) {
+        let _ = self.master.resize(PtySize {
+            rows: size.rows.max(1),
+            cols: size.cols.max(1),
+            pixel_width: 0,
+            pixel_height: 0,
+        });
+        self.screen
+            .resize(usize::from(size.rows.max(1)), usize::from(size.cols.max(1)));
     }
 
     fn kill_and_reap(&mut self) {
@@ -225,10 +375,17 @@ pub struct PtySessionRunner<T: PoolTransport> {
     on_event: Option<EventCallback>,
     on_claim_reset: Option<ClaimResetCallback>,
     on_spawn: Option<SpawnCallback>,
+    size_source: Option<SizeSource>,
+    /// Size every child PTY is created with and kept at; follows the host terminal.
+    size: Cell<TermSize>,
 }
 
 impl<T: PoolTransport> PtySessionRunner<T> {
     pub fn new(config: RunnerConfig, transport: T) -> Self {
+        let size = TermSize {
+            rows: config.rows.max(1),
+            cols: config.cols.max(1),
+        };
         Self {
             config,
             transport,
@@ -237,7 +394,18 @@ impl<T: PoolTransport> PtySessionRunner<T> {
             on_event: None,
             on_claim_reset: None,
             on_spawn: None,
+            size_source: None,
+            size: Cell::new(size),
         }
+    }
+
+    /// Attaches a source the session polls to follow host terminal resizes.
+    pub fn with_size_source<F>(mut self, f: F) -> Self
+    where
+        F: Fn() -> Option<TermSize> + Send + Sync + 'static,
+    {
+        self.size_source = Some(Arc::new(f));
+        self
     }
 
     /// Attaches a customizer applied to every `SpawnSpec` before spawning.
@@ -292,7 +460,26 @@ impl<T: PoolTransport> PtySessionRunner<T> {
     }
 
     /// Runs interactively attached to the current process's stdin and stdout.
-    pub fn run_interactive(self) -> Result<SessionOutcome, String> {
+    ///
+    /// The host terminal is switched to raw mode for the lifetime of the session (and
+    /// restored on return, panic, or a terminating signal) so keys and the terminal's replies
+    /// to capability queries reach the child untouched, and the child PTY tracks the real
+    /// terminal size.
+    pub fn run_interactive(mut self) -> Result<SessionOutcome, String> {
+        let raw_guard = match RawModeGuard::enter() {
+            Ok(guard) => guard,
+            Err(err) => {
+                eprintln!("vapor: warning: could not switch the terminal to raw mode: {err}");
+                None
+            }
+        };
+        if let Some(size) = host_tty::current_size() {
+            self.size.set(size);
+        }
+        if self.size_source.is_none() {
+            self.size_source = Some(Arc::new(host_tty::current_size));
+        }
+
         let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
         std::thread::spawn(move || {
             let mut stdin = io::stdin();
@@ -309,7 +496,9 @@ impl<T: PoolTransport> PtySessionRunner<T> {
             }
         });
 
-        self.run_with_writer(io::stdout(), Some(in_rx))
+        let outcome = self.run_with_writer(io::stdout(), Some(in_rx));
+        drop(raw_guard);
+        outcome
     }
 
     /// Runs the PTY session forwarding all host terminal output (including OSC 7501
@@ -349,10 +538,21 @@ impl<T: PoolTransport> PtySessionRunner<T> {
             &initial_spec,
             initial_account,
             initial_lease.provider,
-            self.config.rows,
-            self.config.cols,
+            self.size.get().rows,
+            self.size.get().cols,
             &self.config.session_id,
         )?;
+
+        // Keystrokes go straight from the host to the active child on their own thread.
+        let router = InputRouter::new(Arc::clone(&active.writer));
+        if let Some(in_rx) = host_in {
+            let input = router.clone();
+            std::thread::spawn(move || {
+                while let Ok(bytes) = in_rx.recv() {
+                    input.forward(&bytes);
+                }
+            });
+        }
 
         if let Some(cb) = &self.on_spawn {
             let pid = active.child.process_id().unwrap_or_else(std::process::id);
@@ -382,6 +582,10 @@ impl<T: PoolTransport> PtySessionRunner<T> {
         let mut suppressed_limit_epoch: Option<u64> = None;
         let mut reset_tried_epoch: Option<u64> = None;
         let mut reset_redeemed_active = false;
+        // Once the child reports its own status (`OSC 7501`), it is the authority for
+        // working/idle/blocked; Vapor then only reports what the child cannot know.
+        let mut native_status_seen = false;
+        let mut last_resize_check = Instant::now();
 
         emit_osc(
             &mut host_out,
@@ -391,11 +595,16 @@ impl<T: PoolTransport> PtySessionRunner<T> {
         )?;
 
         let exit_code = loop {
-            // Forward any host stdin bytes to the active PTY.
-            if let Some(in_rx) = &host_in {
-                while let Ok(bytes) = in_rx.try_recv() {
-                    let _ = active.writer.write_all(&bytes);
-                    let _ = active.writer.flush();
+            if last_resize_check.elapsed() >= RESIZE_POLL_INTERVAL {
+                last_resize_check = Instant::now();
+                if let Some(size) = self.size_source.as_ref().and_then(|source| source())
+                    && size != self.size.get()
+                {
+                    self.size.set(size);
+                    active.resize(size);
+                    if let Some(rep) = pending_pty.as_mut() {
+                        rep.resize(size);
+                    }
                 }
             }
 
@@ -407,12 +616,26 @@ impl<T: PoolTransport> PtySessionRunner<T> {
                         .map_err(|e| format!("failed to write host output: {e}"))?;
                     active.screen.feed(&chunk);
 
+                    for frame in active.screen.take_status_frames() {
+                        match frame {
+                            StatusFrame::Query => {
+                                if self.config.answer_status_query {
+                                    let _ = active.write_bytes(CAPABILITY_REPLY.as_bytes());
+                                }
+                            }
+                            StatusFrame::Report(_) | StatusFrame::Clear { .. } => {
+                                native_status_seen = true;
+                            }
+                        }
+                    }
+
                     let cls = classify(to_vt_provider(active.provider), &active.screen);
                     let limit_reason = is_limit_state(cls);
                     if limit_reason.is_none() {
                         reset_redeemed_active = false;
                     }
-                    if let Some(status) = osc_status_for_screen(cls)
+                    if !native_status_seen
+                        && let Some(status) = osc_status_for_screen(cls)
                         && last_osc_status != Some(status)
                         && !(reset_redeemed_active && status == ProgramStatus::Blocked)
                     {
@@ -496,6 +719,7 @@ impl<T: PoolTransport> PtySessionRunner<T> {
                             &mut host_out,
                             &mut last_osc_status,
                             &mut handoff_receipts,
+                            &router,
                         )?;
 
                         if swapped {
@@ -590,6 +814,7 @@ impl<T: PoolTransport> PtySessionRunner<T> {
         host_out: &mut W,
         last_osc_status: &mut Option<ProgramStatus>,
         handoff_receipts: &mut Vec<HandoffReceipt>,
+        router: &InputRouter,
     ) -> Result<bool, String> {
         let mut queue: VecDeque<RotationEffect> = initial_effects.into();
         let mut swapped = false;
@@ -700,8 +925,8 @@ impl<T: PoolTransport> PtySessionRunner<T> {
                         &spec,
                         target_account,
                         lease.provider,
-                        self.config.rows,
-                        self.config.cols,
+                        self.size.get().rows,
+                        self.size.get().cols,
                         &self.config.session_id,
                     )?;
 
@@ -786,6 +1011,7 @@ impl<T: PoolTransport> PtySessionRunner<T> {
                         .take()
                         .ok_or_else(|| "missing replacement PTY during commit".to_string())?;
                     *active = replacement;
+                    router.retarget(Arc::clone(&active.writer));
 
                     let banner_line =
                         format!("\r\n── Continued on {} ──\r\n", active.account.label);
@@ -884,10 +1110,16 @@ fn wait_for_replacement_admission(rep: &mut LivePty, timeout: Duration) -> Admis
         match rep.rx.recv_timeout(remaining) {
             Ok(PtyEvent::Output(chunk)) => {
                 rep.screen.feed(&chunk);
+                // A replacement is not attached to the host terminal yet, so nothing else
+                // can answer its status-protocol capability query.
+                for frame in rep.screen.take_status_frames() {
+                    if frame == StatusFrame::Query {
+                        let _ = rep.write_bytes(CAPABILITY_REPLY.as_bytes());
+                    }
+                }
                 let cls = classify(to_vt_provider(rep.provider), &rep.screen);
                 if is_trust_dialog(cls) && !trust_ack_sent {
-                    let _ = rep.writer.write_all(b"y\r");
-                    let _ = rep.writer.flush();
+                    let _ = rep.write_bytes(b"\r");
                     trust_ack_sent = true;
                 } else if let Some(reason) = is_limit_state(cls) {
                     return AdmissionResult::Limited(reason.to_string());
@@ -1211,7 +1443,10 @@ mod tests {
             "expected earned reset banner in:\n{captured}"
         );
         assert!(
-            captured.contains("\x1b]7501;working;Earned reset redeemed on Codex A"),
+            captured.contains(&encode_osc_7501(
+                ProgramStatus::Working,
+                "Earned reset redeemed on Codex A"
+            )),
             "expected OSC 7501 working after reset in:\n{captured}"
         );
 

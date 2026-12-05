@@ -449,6 +449,7 @@ impl DaemonState {
                 | PoolEvent::LimitHit { .. }
                 | PoolEvent::HandoffCommitted(_)
                 | PoolEvent::SessionEnded { .. }
+                | PoolEvent::SessionStatus { .. }
         ) {
             self.inner
                 .tasks
@@ -459,8 +460,10 @@ impl DaemonState {
             None
         };
 
-        self.inner.plugins.dispatch_event(&event);
-        let _ = self.inner.events.send(event);
+        if !event.is_host_local() {
+            self.inner.plugins.dispatch_event(&event);
+            let _ = self.inner.events.send(event);
+        }
 
         if let Some(task) = updated_task {
             let task_event = PoolEvent::TaskUpdated(task);
@@ -657,6 +660,7 @@ impl DaemonState {
             host_id: Some(host_id),
             tier: None,
             model: None,
+            attention: None,
         };
 
         {
