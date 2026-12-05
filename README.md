@@ -31,7 +31,7 @@
 </p>
 
 <p align="center">
-  <img alt="The Vapor menu hanging from the Mac menu bar, next to a terminal running Claude Code and Codex in split panes. The menu shows a task being typed, and four subscriptions with 5-hour and weekly usage bars." src="docs/images/menu-and-terminal.png" width="100%" />
+  <img alt="The Vapor menu hanging from the Mac menu bar, next to a terminal running Claude Code and Codex in split panes. The menu shows a task being typed, one session that needs a permission, three at work, and four subscriptions with 5-hour and weekly usage." src="docs/images/menu-and-terminal.png" width="100%" />
 </p>
 
 ## What it does
@@ -100,8 +100,8 @@ Use one or all of them.
 
 <table>
   <tr>
-    <td width="30%"><img alt="The Vapor menu's Home tab: 1 blocked, 3 working, with tasks grouped under Blocked and Working." src="docs/images/app-tasks.png" /></td>
-    <td width="30%"><img alt="The Vapor menu listing four accounts with 5-hour and weekly usage bars." src="docs/images/app-accounts.png" /></td>
+    <td width="30%"><img alt="The Vapor menu's Home tab: one session under Needs you asking for a permission, three under Working." src="docs/images/app-tasks.png" /></td>
+    <td width="30%"><img alt="The Vapor menu listing four accounts, one line each, with 5-hour and weekly usage meters." src="docs/images/app-accounts.png" /></td>
     <td width="40%"><img alt="A Vapor Browser window on a two-step verification page, with a footer asking for the code and a Return to agent button." src="docs/images/browser-handoff.png" /></td>
   </tr>
   <tr>
