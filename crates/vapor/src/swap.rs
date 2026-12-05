@@ -729,10 +729,14 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     // Once the child reports its own status (`OSC 7501`), it is the
                     // authority for working/idle/blocked; Vapor then only reports what the
                     // child cannot know.
+                    // A launch question is not reported here: the wrapper may be about to
+                    // answer it, and a host told "blocked" would announce a session that
+                    // needs nobody. Supervision reports it once it is left to the person.
                     if !active.native_status
                         && let Some(status) = osc_status_for_screen(cls)
                         && last_osc_status != Some(status)
                         && !(reset_redeemed_active && status == ProgramStatus::Blocked)
+                        && !(view.folder_question.is_some() && status == ProgramStatus::Blocked)
                     {
                         let msg = if status == ProgramStatus::Blocked {
                             limit_reason.unwrap_or("Blocked")
@@ -897,6 +901,17 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             // A folder question nobody is going to answer waits on the person, whatever
             // else the client reports.
             let folder_waits = view.folder_question.is_some() && !answering;
+            if folder_waits
+                && !active.native_status
+                && last_osc_status != Some(ProgramStatus::Blocked)
+            {
+                emit_osc(
+                    &mut host_out,
+                    ProgramStatus::Blocked,
+                    "Asking whether to work in this folder",
+                    &mut last_osc_status,
+                )?;
+            }
             match tracker.hold_kind() {
                 None if folder_waits => tracker.set_hold(Some(Status::needs_you(
                     AttentionKind::Permission,

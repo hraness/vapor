@@ -404,6 +404,12 @@ mod unix_e2e {
 
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         assert!(captured.contains("KEYS=1b5b42,0a"), "captured:\n{captured}");
+        // A question the wrapper answers itself never has the terminal told the session is
+        // blocked, which a host would show, or announce, as waiting on a person.
+        assert!(
+            !captured.contains("\x1b]7501;state=blocked"),
+            "captured:\n{captured}"
+        );
         // A question the wrapper answers itself never asks for the person.
         assert_eq!(needs_you_kinds(&events.lock().unwrap()), Vec::new());
 
@@ -462,6 +468,11 @@ mod unix_e2e {
         assert!(
             captured.contains("DONE keys=[]"),
             "no key may be sent for another folder:\n{captured}"
+        );
+        // Left to the person, so the terminal is told the session is blocked.
+        assert!(
+            captured.contains("\x1b]7501;state=blocked:app=vapor"),
+            "captured:\n{captured}"
         );
         assert_eq!(
             needs_you_kinds(&events.lock().unwrap()),
