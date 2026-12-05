@@ -465,6 +465,10 @@ pub struct ProjectInfo {
     pub active_rex_session: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_id: Option<HostId>,
+    /// For a linked git worktree, the name of the repository it belongs to, so clients can
+    /// group the many short-lived checkouts of one repository under it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_of: Option<String>,
 }
 
 /// Summary of a host participating in a multi-host Vapor pool.
@@ -795,6 +799,7 @@ mod tests {
             path: "/Users/dev/src/vapor".to_string(),
             active_rex_session: true,
             host_id: None,
+            worktree_of: None,
         };
 
         let events = [

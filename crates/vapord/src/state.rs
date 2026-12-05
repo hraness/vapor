@@ -1662,6 +1662,20 @@ fn repo_latest_mtime(repo_dir: &Path) -> SystemTime {
         .unwrap_or(UNIX_EPOCH)
 }
 
+/// For a linked git worktree (`.git` is a file pointing into `<repo>/.git/worktrees/<name>`),
+/// returns the directory name of the repository it belongs to.
+fn worktree_parent_name(dir: &Path) -> Option<String> {
+    let dot_git = dir.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    let (repo, _) = gitdir.split_once("/.git/worktrees/")?;
+    let name = Path::new(repo).file_name()?.to_str()?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 /// Scans immediate git repositories under `<home>/src`, bounded to `MAX_SCANNED_PROJECTS`.
 fn scan_src_git_repos(home: &Path, host_id: &HostId) -> Vec<ScannedProject> {
     let src_dir = home.join("src");
@@ -1691,6 +1705,7 @@ fn scan_src_git_repos(home: &Path, host_id: &HostId) -> Vec<ScannedProject> {
                 path: path.to_string_lossy().into_owned(),
                 active_rex_session: false,
                 host_id: Some(host_id.clone()),
+                worktree_of: worktree_parent_name(&path),
             },
             mtime,
         });
@@ -1702,7 +1717,8 @@ fn scan_src_git_repos(home: &Path, host_id: &HostId) -> Vec<ScannedProject> {
 }
 
 /// Merges scanned `~/src` repositories with open Rex sessions, deduplicating by lowercased name,
-/// and sorts by `(active_rex_session desc, mtime desc, name asc)`.
+/// and sorts by `(active_rex_session desc, repositories before worktrees, mtime desc, name asc)`
+/// so short-lived worktrees never crowd real repositories out of the capped list.
 fn merge_projects_with_rex(
     scanned: Vec<ScannedProject>,
     sessions: &[RexSessionInfo],
@@ -1742,6 +1758,7 @@ fn merge_projects_with_rex(
                         path: cwd.to_string(),
                         active_rex_session: true,
                         host_id: Some(host_id.clone()),
+                        worktree_of: worktree_parent_name(Path::new(cwd)),
                     },
                     mtime,
                 },
@@ -1754,6 +1771,12 @@ fn merge_projects_with_rex(
         b.info
             .active_rex_session
             .cmp(&a.info.active_rex_session)
+            .then_with(|| {
+                a.info
+                    .worktree_of
+                    .is_some()
+                    .cmp(&b.info.worktree_of.is_some())
+            })
             .then_with(|| b.mtime.cmp(&a.mtime))
             .then_with(|| {
                 a.info
@@ -1844,6 +1867,57 @@ mod tests {
         );
         assert!(sorted[0].active_rex_session);
         assert!(!sorted[1].active_rex_session);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Regression: the project picker listed dozens of short-lived worktrees as if they
+    /// were projects, with nothing to tell them apart and real repositories cut off.
+    #[test]
+    fn worktrees_name_their_repository_and_sort_after_real_repositories() {
+        let home = unique_test_dir("projects-worktrees");
+        let src_dir = home.join("src");
+        let base = SystemTime::now() + Duration::from_secs(60);
+
+        let repo = create_git_repo_with_mtime(&src_dir, "acme-api", "HEAD", base);
+        create_git_repo_with_mtime(
+            &src_dir,
+            "older-repo",
+            "HEAD",
+            base - Duration::from_secs(30),
+        );
+        // A linked worktree: `.git` is a file pointing into the repository, and it is the
+        // most recently touched directory of all.
+        let worktree = src_dir.join("acme-api-fix-login-1203");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!(
+                "gitdir: {}/.git/worktrees/acme-api-fix-login-1203\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+
+        let host = HostId("test-host".to_string());
+        let listed = merge_projects_with_rex(scan_src_git_repos(&home, &host), &[], &host);
+        let names: Vec<&str> = listed.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["acme-api", "older-repo", "acme-api-fix-login-1203"]
+        );
+        assert_eq!(listed[0].worktree_of, None);
+        assert_eq!(listed[2].worktree_of.as_deref(), Some("acme-api"));
+
+        // A plain `.git` file that is not a worktree link (for example a submodule) is not one.
+        let submodule = src_dir.join("vendored");
+        std::fs::create_dir_all(&submodule).unwrap();
+        std::fs::write(
+            submodule.join(".git"),
+            "gitdir: ../acme-api/.git/modules/vendored\n",
+        )
+        .unwrap();
+        assert_eq!(worktree_parent_name(&submodule), None);
 
         let _ = std::fs::remove_dir_all(&home);
     }
