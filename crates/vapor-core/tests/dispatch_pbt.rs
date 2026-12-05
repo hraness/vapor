@@ -144,6 +144,29 @@ proptest! {
     }
 
     #[test]
+    fn invalid_project_override_keeps_configured_session(
+        invalid in "[!@#$%^&*() _-]{0,64}",
+        session in "[a-z]{1,16}",
+    ) {
+        let config = vapor_core::RoutingConfig {
+            rules: vec![vapor_core::RoutingRule {
+                set_session: Some(session),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let resolved = vapor_core::resolve_dispatch_with_config(
+            "build", Some("vapor"), None, None, &[], &[], "/home/dev", 2, &config,
+        );
+        let after = vapor_core::apply_route_override(
+            resolved.intent,
+            &vapor_core::RouteOverride { project: Some(invalid), ..Default::default() },
+            &[], resolved.max_panes_per_window,
+        );
+        prop_assert_eq!(after, resolved.plan);
+    }
+
+    #[test]
     fn configured_dispatch_preserves_live_placement_and_label_bounds(
         prompt in ".{0,120}",
         label in ".{0,120}",

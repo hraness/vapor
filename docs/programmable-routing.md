@@ -67,6 +67,8 @@ For `select_account`, declare `capabilities = ["select_account"]`. The request i
 
 The suggestion prefers an eligible account within the existing provider/tier selection passes. It cannot bypass readiness, host pins, exclusions, image support, frontier limits, or request/policy fallback flags. The ledger rechecks eligibility under its write lock after the hook returns. The deadline, including slot wait, is at most **1000 ms**. An unknown/ineligible account, invalid JSON, nonzero exit, or timeout falls back to the normal ranking. Dispatch-hook failure similarly keeps the declarative/default plan.
 
+On macOS and Linux, a timed-out or cancelled hook stops the invocation's process group, including descendants that keep its pipes open. Cleanup fits within the same deadline. Each output stream is limited to 1 MiB. Successful hooks may start independent services that detach and close their inherited streams; use `mode = "mcp"` for a service managed by Vapor.
+
 ## Inspect active policy
 
 `GET /v1/routing` reports the selected file, parsed rule and bucket counts, and active capability providers:
