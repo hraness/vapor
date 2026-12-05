@@ -338,6 +338,12 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         (local_addr.to_string() != DEFAULT_LISTEN).then(|| format!("http://{local_addr}"))
     });
 
+    // Plugins are told where to reach this daemon, whichever address it listens on.
+    state.plugins().set_daemon_url(
+        custom_daemon_url
+            .clone()
+            .unwrap_or_else(|| format!("http://{DEFAULT_LISTEN}")),
+    );
     if let Some(url) = custom_daemon_url {
         state = state.with_rex_client(Arc::new(CliRexClient::new().with_daemon_url(url)));
     }

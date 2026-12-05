@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use vapor_core::{RexSessionInfo, RexWindowInfo, RoutingPolicy};
+use vapor_core::{RexBlockSlot, RexSessionInfo, RexWindowInfo, RoutingPolicy, SplitDirection};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
     AttachTaskRequest, AttentionKind, BasisPoints, ClaimResetResponse, ClaimResetStatus,
@@ -23,7 +23,7 @@ use vapord::http::{
     RenewLeaseResponse, RoutingStatus, serve_tcp,
 };
 use vapord::plugins::PluginRegistry;
-use vapord::rex_client::{RexClient, RexSpawnResult};
+use vapord::rex_client::{BlockProcess, RexClient, RexSpawnResult, locate_focus_target};
 use vapord::state::DaemonState;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -585,10 +585,14 @@ async fn plugins_list_and_test_endpoints() {
     let (status, body) = http_request(addr, "GET", "/v1/plugins", None).await;
     assert_eq!(status, 200);
     let plugins: Vec<PluginInfo> = serde_json::from_str(&body).expect("parse plugins list");
+    assert_eq!(plugins[0].name, "builtin:session-namer");
+    assert!(plugins[0].builtin && plugins[0].enabled);
+    let plugins: Vec<PluginInfo> = plugins.into_iter().filter(|p| !p.builtin).collect();
     assert_eq!(plugins.len(), 1);
     assert_eq!(plugins[0].name, "echo-plugin");
     assert_eq!(plugins[0].events, vec!["session_ended".to_string()]);
     assert!(plugins[0].enabled);
+    assert_eq!(plugins[0].last_run_secs, None, "it has not run yet");
 
     // 2. POST /v1/plugins/echo-plugin/test executes the hook and returns its output.
     let (status, body) = http_request(addr, "POST", "/v1/plugins/echo-plugin/test", None).await;
@@ -997,6 +1001,24 @@ struct MockRexState {
     sessions: Vec<RexSessionInfo>,
     next_id: usize,
     focus_calls: Vec<(String, Option<String>, Option<String>)>,
+    /// Each split as (anchor block, side the new pane took).
+    splits: Vec<(String, SplitDirection)>,
+    /// Each relabel as (block, label).
+    renames: Vec<(String, String)>,
+    closed: Vec<String>,
+    /// Blocks whose program has ended.
+    exited: Vec<String>,
+}
+
+fn full_window_slot(block_id: &str) -> RexBlockSlot {
+    RexBlockSlot {
+        block_id: block_id.to_string(),
+        x: 0,
+        y: 0,
+        w: 1000,
+        h: 1000,
+        reusable: false,
+    }
 }
 
 struct MockRexClient {
@@ -1035,6 +1057,7 @@ impl RexClient for MockRexClient {
             label: label.to_string(),
             cwd: Some(cwd.to_string()),
             windows: vec![RexWindowInfo {
+                slots: vec![full_window_slot(&blk_id)],
                 id: win_id.clone(),
                 label: Some(window_label.to_string()),
                 block_ids: vec![blk_id.clone()],
@@ -1066,6 +1089,7 @@ impl RexClient for MockRexClient {
             .find(|s| s.id == session_id)
             .ok_or_else(|| format!("missing session {session_id}"))?;
         sess.windows.push(RexWindowInfo {
+            slots: vec![full_window_slot(&blk_id)],
             id: win_id.clone(),
             label: Some(window_label.to_string()),
             block_ids: vec![blk_id.clone()],
@@ -1082,6 +1106,7 @@ impl RexClient for MockRexClient {
         session_id: &str,
         window_id: &str,
         anchor_block_id: &str,
+        direction: SplitDirection,
         _cwd: &str,
         _pane_label: &str,
         _task_id: &str,
@@ -1090,6 +1115,7 @@ impl RexClient for MockRexClient {
         let mut st = self.inner.lock().unwrap();
         st.next_id += 1;
         let blk_id = format!("rex-blk-{}", st.next_id);
+        st.splits.push((anchor_block_id.to_string(), direction));
         let sess = st
             .sessions
             .iter_mut()
@@ -1100,8 +1126,52 @@ impl RexClient for MockRexClient {
             .iter_mut()
             .find(|w| w.id == window_id)
             .ok_or_else(|| format!("missing window {window_id}"))?;
-        assert!(win.block_ids.contains(&anchor_block_id.to_string()));
-        win.block_ids.push(blk_id.clone());
+        // As Rex does: the anchor keeps the left or top half, and the new block follows it
+        // in layout order.
+        assert!(win.block_ids.iter().any(|id| id == anchor_block_id));
+        let Some(at) = win
+            .slots
+            .iter()
+            .position(|slot| slot.block_id == anchor_block_id)
+        else {
+            // A window set up without a layout: only the order of blocks is known.
+            win.block_ids.push(blk_id.clone());
+            return Ok(RexSpawnResult {
+                session_id: session_id.to_string(),
+                window_id: Some(window_id.to_string()),
+                block_id: Some(blk_id),
+            });
+        };
+        let old = win.slots[at].clone();
+        let (kept, added) = match direction {
+            SplitDirection::Right => (
+                RexBlockSlot {
+                    w: old.w / 2,
+                    ..old.clone()
+                },
+                RexBlockSlot {
+                    block_id: blk_id.clone(),
+                    x: old.x + old.w / 2,
+                    w: old.w / 2,
+                    ..old.clone()
+                },
+            ),
+            SplitDirection::Below => (
+                RexBlockSlot {
+                    h: old.h / 2,
+                    ..old.clone()
+                },
+                RexBlockSlot {
+                    block_id: blk_id.clone(),
+                    y: old.y + old.h / 2,
+                    h: old.h / 2,
+                    ..old.clone()
+                },
+            ),
+        };
+        win.slots[at] = kept;
+        win.slots.insert(at + 1, added);
+        win.block_ids = win.slots.iter().map(|slot| slot.block_id.clone()).collect();
         Ok(RexSpawnResult {
             session_id: session_id.to_string(),
             window_id: Some(window_id.to_string()),
@@ -1120,13 +1190,60 @@ impl RexClient for MockRexClient {
             rex_window.map(ToString::to_string),
             rex_block.map(ToString::to_string),
         ));
+        let sessions = self.inner.lock().unwrap().sessions.clone();
+        let target = locate_focus_target(&sessions, rex_session, rex_window, rex_block);
         Ok(FocusTaskResponse {
-            focused_block: rex_block.is_some(),
-            needs_app_activate: false,
-            rex_session: rex_session.to_string(),
-            rex_window: rex_window.map(ToString::to_string),
-            rex_block: rex_block.map(ToString::to_string),
+            focused_block: target.block_id.is_some(),
+            needs_app_activate: true,
+            rex_session: target.session_id.unwrap_or_else(|| rex_session.to_string()),
+            rex_window: target
+                .window_id
+                .or_else(|| rex_window.map(ToString::to_string)),
+            rex_block: target
+                .block_id
+                .or_else(|| rex_block.map(ToString::to_string)),
+            rex_session_label: target.session_label,
         })
+    }
+
+    fn block_process(
+        &self,
+        _session_id: &str,
+        block_id: &str,
+    ) -> Result<Option<BlockProcess>, String> {
+        let exited = self
+            .inner
+            .lock()
+            .unwrap()
+            .exited
+            .iter()
+            .any(|b| b == block_id);
+        Ok(Some(if exited {
+            BlockProcess::Exited
+        } else {
+            BlockProcess::Running
+        }))
+    }
+
+    fn rename_block(&self, _session_id: &str, block_id: &str, label: &str) -> Result<(), String> {
+        self.inner
+            .lock()
+            .unwrap()
+            .renames
+            .push((block_id.to_string(), label.to_string()));
+        Ok(())
+    }
+
+    fn close_block(&self, _session_id: &str, block_id: &str) -> Result<(), String> {
+        let mut st = self.inner.lock().unwrap();
+        st.closed.push(block_id.to_string());
+        for session in &mut st.sessions {
+            for window in &mut session.windows {
+                window.slots.retain(|slot| slot.block_id != block_id);
+                window.block_ids.retain(|id| id != block_id);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -1192,7 +1309,7 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
     let projects: Vec<ProjectInfo> = serde_json::from_str(&body).expect("parse projects 2");
     assert!(projects[0].active_rex_session);
 
-    // 3. Second dispatch in same bucket ("ci") splits rex-win-1 (pane cap = 2).
+    // 3. Second dispatch in same bucket ("ci") splits rex-win-1, to the right of the first.
     let req2 = DispatchRequest {
         host_id: None,
         prompt: "@vapor run test suite".to_string(),
@@ -1214,7 +1331,7 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
     assert_eq!(resp2.task.rex_block.as_deref(), Some("rex-blk-2"));
     let _ = rx.recv().await;
 
-    // 4. Third dispatch in "ci" spills to a new window (rex-win-3).
+    // 4. Third dispatch in "ci" joins the same group (four panes fit), below the first.
     let req3 = DispatchRequest {
         host_id: None,
         prompt: "@vapor check build release".to_string(),
@@ -1232,7 +1349,14 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
     assert_eq!(status, 200);
     let resp3: DispatchResponse = serde_json::from_str(&body).expect("parse dispatch 3");
     assert_eq!(resp3.task.rex_session, "rex-sess-1");
-    assert_eq!(resp3.task.rex_window.as_deref(), Some("rex-win-3"));
+    assert_eq!(resp3.task.rex_window.as_deref(), Some("rex-win-1"));
+    assert_eq!(
+        mock_rex.inner.lock().unwrap().splits,
+        vec![
+            ("rex-blk-1".to_string(), SplitDirection::Right),
+            ("rex-blk-1".to_string(), SplitDirection::Below),
+        ]
+    );
     let _ = rx.recv().await;
 
     // 5. GET /v1/tasks lists all 3 tasks; GET /v1/tasks/{id} returns task 1.
@@ -1361,7 +1485,13 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
     assert_eq!(status, 200);
     let focus: FocusTaskResponse = serde_json::from_str(&body).expect("parse focus");
     assert!(focus.focused_block);
-    assert!(!focus.needs_app_activate);
+    assert!(
+        focus.needs_app_activate,
+        "the app was not switched, so the caller is told to do it"
+    );
+    assert_eq!(focus.rex_session, "rex-sess-1");
+    assert_eq!(focus.rex_session_label.as_deref(), Some("vapor"));
+    assert_eq!(focus.rex_window.as_deref(), Some("rex-win-1"));
     assert_eq!(focus.rex_block.as_deref(), Some("rex-blk-1"));
 
     // 9. DELETE /v1/tasks/{id} dismisses the task and broadcasts TaskRemoved.
@@ -1611,7 +1741,7 @@ async fn dispatch_validates_prompt_and_cwd_and_serializes_concurrent_spawns() {
     assert_eq!(status, 400);
 
     // 3. Concurrent dispatches to the same project/bucket are serialized:
-    // 3 concurrent ci tasks must produce 1 session, 2 windows (2 + 1 panes), never 3 sessions.
+    // 3 concurrent ci tasks must produce 1 session with one group of 3 panes, never 3 sessions.
     let mut futs = Vec::new();
     for idx in 0..3 {
         let req = DispatchRequest {
@@ -1637,9 +1767,8 @@ async fn dispatch_validates_prompt_and_cwd_and_serializes_concurrent_spawns() {
         1,
         "concurrent dispatches must create exactly 1 session, got: {sessions:?}"
     );
-    assert_eq!(sessions[0].windows.len(), 2);
-    assert_eq!(sessions[0].windows[0].block_ids.len(), 2);
-    assert_eq!(sessions[0].windows[1].block_ids.len(), 1);
+    assert_eq!(sessions[0].windows.len(), 1);
+    assert_eq!(sessions[0].windows[0].block_ids.len(), 3);
 
     handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
@@ -2010,7 +2139,7 @@ async fn route_plugin_composition_preserves_bucket_intent_after_source_spill() {
     for (index, output, bucket, cap_override) in [
         (0, r#"{"session_label":"ops"}"#, "ci", false),
         (1, r#"{"project":"ops"}"#, "ci", false),
-        (2, r#"{"max_panes_per_window":3}"#, "ci", true),
+        (2, r#"{"max_panes_per_window":5}"#, "ci", true),
         (3, r#"{"session_label":"ops"}"#, "ci-2", false),
     ] {
         let dir = unique_temp_dir(&format!("routing-compose-{index}"));
@@ -2028,9 +2157,11 @@ async fn route_plugin_composition_preserves_bucket_intent_after_source_spill() {
                 label: "vapor".into(),
                 cwd: None,
                 windows: vec![RexWindowInfo {
+                    slots: Vec::new(),
                     id: "source-window".into(),
                     label: Some(bucket.into()),
-                    block_ids: vec!["a".into(), "b".into()],
+                    // A full group at the default of four panes.
+                    block_ids: vec!["a".into(), "b".into(), "e".into(), "f".into()],
                 }],
             },
             RexSessionInfo {
@@ -2038,6 +2169,7 @@ async fn route_plugin_composition_preserves_bucket_intent_after_source_spill() {
                 label: "ops".into(),
                 cwd: None,
                 windows: vec![RexWindowInfo {
+                    slots: Vec::new(),
                     id: "target-window".into(),
                     label: Some(bucket.into()),
                     block_ids: vec!["c".into()],
@@ -2353,4 +2485,551 @@ async fn bearer_auth_middleware_protects_v1_http_and_ws_while_leaving_health_ope
     assert!(String::from_utf8_lossy(&hdr_buf[..n]).starts_with("HTTP/1.1 101 "));
 
     handle.abort();
+}
+
+fn dispatch_req(prompt: &str) -> DispatchRequest {
+    DispatchRequest {
+        host_id: None,
+        prompt: prompt.to_string(),
+        project: Some("vapor".into()),
+        cwd: None,
+        provider: Some(ProviderKind::Claude),
+    }
+}
+
+/// A daemon with a mock Rex and a `~/src/vapor` project to dispatch into.
+fn state_with_project(label: &str, mock: &Arc<MockRexClient>) -> (DaemonState, PathBuf) {
+    let dir = unique_temp_dir(label);
+    let home = dir.join("home");
+    std::fs::create_dir_all(home.join("src").join("vapor").join(".git")).unwrap();
+    let state = DaemonState::new(RoutingPolicy::default(), None, None)
+        .with_home_dir(home)
+        .with_rex_client(mock.clone());
+    (state, dir)
+}
+
+/// Attaches a wrapper to `task`, so events for `session` reach it.
+async fn attach(state: &DaemonState, task: &TaskRecord, session: &str) {
+    state
+        .attach_task(
+            &task.id,
+            AttachTaskRequest {
+                pid: std::process::id(),
+                host_id: Some(state.host_id().clone()),
+                session_id: SessionId(session.into()),
+                account_id: AccountId("claude:work".into()),
+                rex_block: task.rex_block.clone(),
+            },
+        )
+        .await
+        .unwrap()
+        .expect("task exists");
+}
+
+fn end_session(state: &DaemonState, session: &str) {
+    state.emit_event(PoolEvent::SessionEnded {
+        session_id: SessionId(session.into()),
+        account_id: AccountId("claude:work".into()),
+        provider: ProviderKind::Claude,
+        cwd: "/tmp".into(),
+        exit_code: 0,
+        transcript_path: None,
+        duration_secs: 1,
+    });
+}
+
+fn report_title(state: &DaemonState, session: &str, title: &str) {
+    state.emit_event(PoolEvent::SessionTitle {
+        session_id: SessionId(session.into()),
+        title: title.into(),
+    });
+}
+
+/// Waits until the task's title is `want`, or fails with what it was.
+async fn wait_for_title(state: &DaemonState, id: &str, want: &str) {
+    for _ in 0..200 {
+        if state.get_task(id).is_some_and(|task| task.title == want) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!(
+        "title never became {want:?}; it is {:?}",
+        state.get_task(id).map(|task| task.title)
+    );
+}
+
+#[tokio::test]
+async fn a_group_fills_as_a_grid_of_four_then_the_next_group_opens() {
+    let mock = Arc::new(MockRexClient::new());
+    let (state, dir) = state_with_project("grid", &mock);
+
+    let mut tasks = Vec::new();
+    for n in 1..=5 {
+        let resp = state
+            .dispatch_task(dispatch_req(&format!("tidy module number {n}")))
+            .await
+            .unwrap();
+        tasks.push(resp.task);
+    }
+    {
+        let st = mock.inner.lock().unwrap();
+        // 2nd right of the 1st, 3rd below the 1st, 4th below the 2nd.
+        assert_eq!(
+            st.splits,
+            vec![
+                ("rex-blk-1".to_string(), SplitDirection::Right),
+                ("rex-blk-1".to_string(), SplitDirection::Below),
+                ("rex-blk-2".to_string(), SplitDirection::Below),
+            ]
+        );
+        let windows = &st.sessions[0].windows;
+        assert_eq!(windows.len(), 2, "the fifth task opens the next group");
+        assert_eq!(windows[0].label.as_deref(), Some("main"));
+        assert_eq!(windows[1].label.as_deref(), Some("main-2"));
+        let quarters: Vec<_> = windows[0]
+            .slots
+            .iter()
+            .map(|s| (s.x, s.y, s.w, s.h))
+            .collect();
+        assert_eq!(
+            quarters,
+            vec![
+                (0, 0, 500, 500),
+                (0, 500, 500, 500),
+                (500, 0, 500, 500),
+                (500, 500, 500, 500)
+            ]
+        );
+    }
+    assert_eq!(tasks[3].rex_window, tasks[0].rex_window);
+    assert_ne!(tasks[4].rex_window, tasks[0].rex_window);
+
+    // A pane in the first group closes: the next task fills that group again instead of
+    // going to the second.
+    mock.close_block("rex-sess-1", "rex-blk-3").unwrap();
+    let refill = state
+        .dispatch_task(dispatch_req("tidy module number 6"))
+        .await
+        .unwrap();
+    assert_eq!(refill.task.rex_window, tasks[0].rex_window);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_finished_task_gives_up_its_pane_before_another_group_opens() {
+    let mock = Arc::new(MockRexClient::new());
+    let (state, dir) = state_with_project("reuse", &mock);
+    std::fs::create_dir_all(dir.join("home/.config/vapor")).unwrap();
+    std::fs::write(
+        dir.join("home/.config/vapor/routing.toml"),
+        "max_panes_per_window = 2\n",
+    )
+    .unwrap();
+
+    let first = state
+        .dispatch_task(dispatch_req("tidy one"))
+        .await
+        .unwrap()
+        .task;
+    let second = state
+        .dispatch_task(dispatch_req("tidy two"))
+        .await
+        .unwrap()
+        .task;
+    assert_eq!(
+        second.rex_window, first.rex_window,
+        "two panes fill the group"
+    );
+
+    // The first task's client quits; its pane stays open, showing what it printed.
+    attach(&state, &first, "sess-one").await;
+    end_session(&state, "sess-one");
+    assert_eq!(state.get_task(&first.id).unwrap().state, TaskState::Exited);
+
+    // Rex still runs something in that pane (not yet reported as ended): leave it alone.
+    let third = state
+        .dispatch_task(dispatch_req("tidy three"))
+        .await
+        .unwrap()
+        .task;
+    assert_ne!(third.rex_window, first.rex_window);
+    assert!(mock.inner.lock().unwrap().closed.is_empty());
+    let fourth = state
+        .dispatch_task(dispatch_req("tidy four"))
+        .await
+        .unwrap()
+        .task;
+    assert_eq!(fourth.rex_window, third.rex_window);
+
+    // Both groups are full and Rex says the first pane's program ended: the next task takes
+    // its place, and the finished pane is closed.
+    mock.inner.lock().unwrap().exited.push("rex-blk-1".into());
+    let fifth = state
+        .dispatch_task(dispatch_req("tidy five"))
+        .await
+        .unwrap()
+        .task;
+    assert_eq!(fifth.rex_window, first.rex_window);
+    let st = mock.inner.lock().unwrap();
+    assert_eq!(st.closed, vec!["rex-blk-1".to_string()]);
+    assert_eq!(st.sessions[0].windows.len(), 2, "no third group was opened");
+    assert_eq!(st.sessions[0].windows[0].block_ids.len(), 2);
+    drop(st);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn titles_follow_the_terminal_title_until_a_person_pins_one() {
+    let mock = Arc::new(MockRexClient::new());
+    let (state, dir) = state_with_project("rename", &mock);
+    state.set_auto_rename_interval_for_test(Duration::from_millis(150));
+    let mut rx = state.subscribe();
+    let (addr, handle) = spawn_test_server(state.clone()).await;
+
+    let task = state
+        .dispatch_task(dispatch_req("fix the router lint"))
+        .await
+        .unwrap()
+        .task;
+    assert_eq!(task.title, "fix-router-lint");
+    assert!(!task.title_pinned);
+    attach(&state, &task, "sess-rename").await;
+
+    // The client's own name and an empty title say nothing about the work.
+    report_title(&state, "sess-rename", "Claude Code");
+    report_title(&state, "sess-rename", "");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(state.get_task(&task.id).unwrap().title, "fix-router-lint");
+
+    // A real title renames the task, and the pane's label follows.
+    report_title(&state, "sess-rename", "Router lint cleanup");
+    wait_for_title(&state, &task.id, "Router lint cleanup").await;
+    for _ in 0..100 {
+        if !mock.inner.lock().unwrap().renames.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        mock.inner.lock().unwrap().renames,
+        vec![("rex-blk-1".to_string(), "router-lint-cleanup".to_string())]
+    );
+    assert_eq!(
+        mock.inner.lock().unwrap().sessions[0].windows[0]
+            .label
+            .as_deref(),
+        Some("ci"),
+        "window labels are what routing matches on, and stay"
+    );
+
+    // Titles that change faster than the pause allows: only the newest lands, after it.
+    report_title(&state, "sess-rename", "Router lint: step 1");
+    report_title(&state, "sess-rename", "Router lint: step 2");
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(
+        state.get_task(&task.id).unwrap().title,
+        "Router lint cleanup",
+        "a second automatic rename waits for the pause"
+    );
+    wait_for_title(&state, &task.id, "Router lint: step 2").await;
+
+    // POST /v1/tasks/{id}/rename pins a name.
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        &format!("/v1/tasks/{}/rename", task.id),
+        Some(r#"{"title": "  My   router work \n"}"#),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let pinned: TaskRecord = serde_json::from_str(&body).unwrap();
+    assert_eq!(pinned.title, "My router work");
+    assert!(pinned.title_pinned);
+    assert!(body.contains(r#""title_pinned":true"#));
+    let mut saw_update = false;
+    while let Ok(Ok(event)) = tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+        if matches!(&event, PoolEvent::TaskUpdated(t) if t.title == "My router work" && t.title_pinned)
+        {
+            saw_update = true;
+            break;
+        }
+    }
+    assert!(saw_update, "a rename is announced as TaskUpdated");
+
+    // A pinned name is never renamed automatically.
+    tokio::time::sleep(Duration::from_millis(160)).await;
+    report_title(&state, "sess-rename", "Something else entirely");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(state.get_task(&task.id).unwrap().title, "My router work");
+
+    // {"title": null} unpins and returns to the automatic name: the newest terminal title.
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        &format!("/v1/tasks/{}/rename", task.id),
+        Some(r#"{"title": null}"#),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let unpinned: TaskRecord = serde_json::from_str(&body).unwrap();
+    assert_eq!(unpinned.title, "Something else entirely");
+    assert!(!unpinned.title_pinned);
+    assert!(!body.contains("title_pinned"), "omitted when false");
+
+    // A task with no terminal title falls back to its prompt's slug when unpinned.
+    let other = state
+        .dispatch_task(dispatch_req("write the changelog entry"))
+        .await
+        .unwrap()
+        .task;
+    let renamed = state
+        .rename_task(&other.id, Some("Notes"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(renamed.title_pinned);
+    let back = state
+        .rename_task(&other.id, Some("   "))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(back.title, "write-changelog-entry");
+    assert!(!back.title_pinned);
+
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/v1/tasks/no-such-task/rename",
+        Some(r#"{"title": "x"}"#),
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    handle.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Writes a plugin folder: a manifest and an executable `run.sh` with `body`.
+#[cfg(unix)]
+fn write_plugin(plugins: &std::path::Path, name: &str, manifest_extra: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = plugins.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("run.sh");
+    std::fs::write(&script, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(
+        dir.join("plugin.toml"),
+        format!(
+            "name = \"{name}\"\ncommand = [\"./run.sh\"]\ntimeout_secs = 5\n{manifest_extra}\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_name_task_plugin_replaces_the_built_in_namer_and_failures_fall_back_to_it() {
+    let mock = Arc::new(MockRexClient::new());
+    let (state, dir) = state_with_project("name-plugin", &mock);
+    let plugins = dir.join("plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    let state = state.with_plugins(PluginRegistry::load_from_dir(&plugins));
+    state.plugins().set_daemon_url("http://127.0.0.1:7845");
+    state.set_auto_rename_interval_for_test(Duration::ZERO);
+    let (addr, handle) = spawn_test_server(state.clone()).await;
+
+    let listed = state.list_plugins();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].builtin && listed[0].enabled);
+
+    // A plugin that answers in plain text, run from its own folder with the task's fields
+    // in its environment.
+    write_plugin(
+        &plugins,
+        "my-namer",
+        "capabilities = [\"name_task\"]",
+        r#"cat >/dev/null
+printf '%s|%s|%s|%s|%s|%s\n' "$PWD" "$VAPOR_PLUGIN_DIR" "$VAPOR_EVENT" "$VAPOR_DAEMON_URL" "$VAPOR_TASK_ID" "$VAPOR_TASK_STATE" > seen.txt
+[ -n "$VAPOR_TERMINAL_TITLE" ] && echo "namer: $VAPOR_TERMINAL_TITLE""#,
+    );
+    // The folder changed, so the daemon picks the plugin up by itself; reload makes it now.
+    let (status, body) = http_request(addr, "POST", "/v1/plugins/reload", None).await;
+    assert_eq!(status, 200);
+    let reloaded: Vec<PluginInfo> = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        reloaded
+            .iter()
+            .map(|p| (p.name.as_str(), p.enabled))
+            .collect::<Vec<_>>(),
+        vec![("builtin:session-namer", false), ("my-namer", true)],
+        "the built-in steps aside for a plugin that names tasks"
+    );
+
+    let task = state
+        .dispatch_task(dispatch_req("fix the router lint"))
+        .await
+        .unwrap()
+        .task;
+    attach(&state, &task, "sess-plugin").await;
+    report_title(&state, "sess-plugin", "Router lint");
+    wait_for_title(&state, &task.id, "namer: Router lint").await;
+
+    let plugin_dir = std::fs::canonicalize(plugins.join("my-namer")).unwrap();
+    let seen = std::fs::read_to_string(plugin_dir.join("seen.txt")).unwrap();
+    let fields: Vec<&str> = seen.trim().split('|').collect();
+    assert_eq!(std::fs::canonicalize(fields[0]).unwrap(), plugin_dir, "cwd");
+    assert_eq!(std::fs::canonicalize(fields[1]).unwrap(), plugin_dir);
+    assert_eq!(
+        fields[2..5],
+        ["name_task", "http://127.0.0.1:7845", task.id.as_str()]
+    );
+    let ran = state
+        .list_plugins()
+        .into_iter()
+        .find(|p| p.name == "my-namer")
+        .unwrap();
+    assert!(ran.last_run_secs.is_some());
+    assert_eq!(ran.last_error, None);
+
+    // The plugin is edited to answer JSON; `{}` keeps the current name.
+    write_plugin(
+        &plugins,
+        "my-namer",
+        "capabilities = [\"name_task\"]",
+        r#"cat >/dev/null
+case "$VAPOR_TERMINAL_TITLE" in
+  keep*) echo '{}' ;;
+  *) printf '{"title": "json: %s"}\n' "$VAPOR_TERMINAL_TITLE" ;;
+esac"#,
+    );
+    report_title(&state, "sess-plugin", "Second topic");
+    wait_for_title(&state, &task.id, "json: Second topic").await;
+    report_title(&state, "sess-plugin", "keep this one");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(
+        state.get_task(&task.id).unwrap().title,
+        "json: Second topic"
+    );
+
+    // A plugin that fails is recorded, and the built-in namer answers instead.
+    write_plugin(
+        &plugins,
+        "my-namer",
+        "capabilities = [\"name_task\"]",
+        "cat >/dev/null\nexit 3",
+    );
+    report_title(&state, "sess-plugin", "Third topic");
+    wait_for_title(&state, &task.id, "Third topic").await;
+    let failed = state
+        .list_plugins()
+        .into_iter()
+        .find(|p| p.name == "my-namer")
+        .unwrap();
+    assert!(
+        failed
+            .last_error
+            .as_deref()
+            .is_some_and(|e| e.contains("exited with")),
+        "{failed:?}"
+    );
+
+    // Removing the plugin's folder hands naming back to the built-in.
+    std::fs::remove_dir_all(plugins.join("my-namer")).unwrap();
+    let after = state.reload_plugins();
+    assert_eq!(after.len(), 1);
+    assert!(after[0].builtin && after[0].enabled);
+
+    handle.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn task_lifecycle_plugins_hear_each_transition_with_flat_task_fields() {
+    let mock = Arc::new(MockRexClient::new());
+    let (state, dir) = state_with_project("lifecycle-plugin", &mock);
+    let plugins = dir.join("plugins");
+    write_plugin(
+        &plugins,
+        "journal",
+        "events = [\"task_lifecycle\"]",
+        r#"read -r payload
+printf '%s %s %s\n' "$VAPOR_TRANSITION" "$VAPOR_TASK_STATE" "$VAPOR_TASK_TITLE" >> journal.txt
+printf '%s\n' "$payload" >> payloads.jsonl"#,
+    );
+    let state = state.with_plugins(PluginRegistry::load_from_dir(&plugins));
+    state.set_auto_rename_interval_for_test(Duration::ZERO);
+
+    let task = state
+        .dispatch_task(dispatch_req("fix the router lint"))
+        .await
+        .unwrap()
+        .task;
+    attach(&state, &task, "sess-life").await;
+    report_title(&state, "sess-life", "Router lint");
+    wait_for_title(&state, &task.id, "Router lint").await;
+    state.emit_event(PoolEvent::SessionStatus {
+        session_id: SessionId("sess-life".into()),
+        activity: SessionActivity::NeedsYou,
+        attention: Some(TaskAttention {
+            kind: AttentionKind::Permission,
+            message: "Allow Bash: cargo test".into(),
+            since_secs: DaemonState::now_secs(),
+        }),
+        detail: None,
+    });
+    state.emit_event(PoolEvent::SessionStatus {
+        session_id: SessionId("sess-life".into()),
+        activity: SessionActivity::Idle,
+        attention: None,
+        detail: None,
+    });
+    end_session(&state, "sess-life");
+
+    let journal_path = plugins.join("journal").join("journal.txt");
+    let want = [
+        "created launching fix-router-lint",
+        "state_changed working fix-router-lint",
+        "renamed working Router lint",
+        "state_changed waiting Router lint",
+        "needs_you waiting Router lint",
+        "state_changed idle Router lint",
+        "idle idle Router lint",
+        "state_changed exited Router lint",
+        "exited exited Router lint",
+    ];
+    let mut lines = Vec::new();
+    for _ in 0..300 {
+        lines = std::fs::read_to_string(&journal_path)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>();
+        if lines.len() >= want.len() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Hooks run one at a time per plugin but are started in no particular order.
+    let mut got = lines.clone();
+    got.sort();
+    let mut expected: Vec<String> = want.iter().map(ToString::to_string).collect();
+    expected.sort();
+    assert_eq!(got, expected, "journal: {lines:#?}");
+
+    let payloads = std::fs::read_to_string(plugins.join("journal").join("payloads.jsonl")).unwrap();
+    let renamed: serde_json::Value = payloads
+        .lines()
+        .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+        .find(|payload| payload["transition"] == "renamed")
+        .expect("a renamed payload");
+    assert_eq!(renamed["event"], "task_lifecycle");
+    assert_eq!(renamed["task"]["id"], task.id.as_str());
+    assert_eq!(renamed["task"]["title"], "Router lint");
+    assert_eq!(renamed["previous_title"], "fix-router-lint");
+    assert_eq!(renamed["terminal_title"], "Router lint");
+
+    std::fs::remove_dir_all(dir).unwrap();
 }

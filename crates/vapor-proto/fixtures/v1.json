@@ -224,7 +224,8 @@
     "needs_app_activate": false,
     "rex_session": "vapor",
     "rex_window": "ci",
-    "rex_block": "blk-42"
+    "rex_block": "blk-42",
+    "rex_session_label": "vapor"
   },
   "project_info": {
     "name": "vapor",
@@ -314,6 +315,11 @@
         "message": "Allow Bash: cargo test --workspace",
         "since_secs": 1765000118
       }
+    },
+    "session_title": {
+      "type": "session_title",
+      "session_id": "sess-01",
+      "title": "Fix CI lint failure"
     },
     "snapshot": {
       "type": "snapshot",
@@ -496,5 +502,59 @@
         "earned_reset_available": true
       }
     }
-  }
+  },
+  "renamed_task_record": {
+    "id": "task-01",
+    "prompt": "@vapor fix ci lint failure in http router",
+    "title": "Router lint cleanup",
+    "provider": "claude",
+    "cwd": "/Users/dev/src/vapor",
+    "project": "vapor",
+    "rex_session": "vapor",
+    "rex_window": "ci",
+    "rex_block": "blk-42",
+    "account_id": "claude:work",
+    "session_id": "sess-01",
+    "pid": 4242,
+    "state": "working",
+    "headline": "Running on claude:work",
+    "created_at_secs": 1765000000,
+    "updated_at_secs": 1765000120,
+    "title_pinned": true
+  },
+  "rename_task_request": {
+    "title": "Router lint cleanup"
+  },
+  "unpin_task_request": {
+    "title": null
+  },
+  "plugin_infos": [
+    {
+      "name": "builtin:session-namer",
+      "mode": "builtin",
+      "events": [],
+      "capabilities": [
+        "name_task"
+      ],
+      "command": [],
+      "manifest_path": "",
+      "enabled": true,
+      "builtin": true
+    },
+    {
+      "name": "notify",
+      "mode": "hook",
+      "events": [
+        "task_lifecycle"
+      ],
+      "capabilities": [],
+      "command": [
+        "./notify.sh"
+      ],
+      "manifest_path": "/Users/dev/.config/vapor/plugins/notify/plugin.toml",
+      "enabled": true,
+      "last_error": "plugin 'notify' exited with exit status: 1",
+      "last_run_secs": 1765000130
+    }
+  ]
 }

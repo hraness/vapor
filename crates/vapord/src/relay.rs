@@ -517,7 +517,7 @@ pub async fn execute_rpc(
         ("POST", ["", "v1", "dispatch" | "probe"]) => true,
         ("POST", ["", "v1", "accounts", id, "hold" | "unhold" | "claim-reset"])
         | ("DELETE", ["", "v1", "accounts", id])
-        | ("POST", ["", "v1", "tasks", id, "focus"])
+        | ("POST", ["", "v1", "tasks", id, "focus" | "rename"])
         | ("DELETE", ["", "v1", "tasks", id]) => !id.is_empty(),
         _ => false,
     };
@@ -720,6 +720,7 @@ mod tests {
             ("POST", "/v1/accounts/import"),
             ("POST", "/v1/events/emit"),
             ("POST", "/v1/plugins/arbitrary/test"),
+            ("POST", "/v1/plugins/reload"),
             ("POST", "/v1/leases/acquire"),
             ("POST", "/v1/tasks/id/attach"),
         ] {

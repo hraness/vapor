@@ -34,6 +34,7 @@ use crate::autopilot::{
     Continuation, ContinueAction, FolderAnswerer, Observed, Pace, Status, StatusTracker, TermModes,
 };
 use crate::host_tty::{self, RawModeGuard, TermSize};
+use crate::title::TitleWatch;
 
 const SCREEN_SCROLLBACK: usize = 256;
 const POLL_INTERVAL: Duration = Duration::from_millis(20);
@@ -683,6 +684,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 .with_timing(self.config.continue_policy, self.config.pace);
         let mut failures = FailureReader::new(&active, &self.config.cwd);
         let mut view = ScreenView::default();
+        // The client's window title names what the session is working on.
+        let mut titles = TitleWatch::new(self.config.pace.title_report_pause);
 
         emit_osc(
             &mut host_out,
@@ -716,6 +719,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         .and_then(|()| host_out.flush())
                         .map_err(|e| format!("failed to write host output: {e}"))?;
                     active.absorb(&chunk, self.config.answer_status_query);
+                    titles.feed(&chunk);
 
                     view = ScreenView::read(&active);
                     let cls = view.classification;
@@ -967,6 +971,12 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
             if let Some(event) = tracker.poll(now, now_secs(), answering) {
                 self.emit_event(event);
+            }
+            if let Some(title) = titles.take_due(now) {
+                self.emit_event(PoolEvent::SessionTitle {
+                    session_id: self.config.session_id.clone(),
+                    title,
+                });
             }
         };
         drop(heartbeat);

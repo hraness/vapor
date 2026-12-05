@@ -426,6 +426,73 @@ mod unix_e2e {
     }
 
     #[test]
+    fn real_pty_reports_the_clients_window_title_without_its_animated_glyph() {
+        let dir = unique_temp_dir("window-title");
+        let cfg = dir.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        // As Claude Code does: its own name first, then the topic behind a spinning glyph.
+        let script = dir.join("mock_claude.sh");
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '\\033]0;\\342\\234\\263 Claude Code\\007'\n\
+                 cat '{idle}'\n\
+                 sleep 0.5\n\
+                 for glyph in '\\342\\227\\220' '\\342\\227\\221' '\\342\\227\\220' '\\342\\234\\263'; do\n\
+                   printf \"\\033]0;$glyph Router lint cleanup\\007\"\n\
+                   sleep 0.2\n\
+                 done\n\
+                 printf '\\033]0;\\007'\n\
+                 sleep 0.2\n\
+                 exit 0\n"
+            ),
+        );
+
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+        config.session_id = SessionId("e2e-title-1".to_string());
+        config.cols = 200;
+        config.pace = fast_pace();
+
+        let script_str = script.to_string_lossy().into_owned();
+        let (events, sink) = event_log();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script_str.clone();
+                spec
+            })
+            .with_event_callback(sink)
+            .run_with_writer(SharedBuf::default(), None)
+            .expect("session should run");
+        assert_eq!(outcome.exit_code, 0);
+
+        let titles: Vec<String> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                PoolEvent::SessionTitle { session_id, title } => {
+                    assert_eq!(session_id.0, "e2e-title-1");
+                    Some(title.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        // Once per change: the glyph spinning in front of the same title is not a change,
+        // and the title cleared on exit is not a name.
+        assert_eq!(titles, vec!["Claude Code", "Router lint cleanup"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you() {
         let dir = unique_temp_dir("other-folder");
         let cfg = dir.join("cfg");

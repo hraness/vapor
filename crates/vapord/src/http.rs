@@ -22,7 +22,7 @@ use vapor_proto::{
     ClaimResetResponse, DismissTaskResponse, DispatchRequest, DispatchResponse, EmitEventRequest,
     FocusTaskResponse, HandoffReceipt, HoldAccountRequest, HostSummary, ImportAccountsResponse,
     Lease, LeaseToken, PluginInfo, PoolEvent, PoolSnapshot, ProjectInfo, RemoveAccountConflict,
-    RemoveAccountResponse, TaskRecord, TaskState,
+    RemoveAccountResponse, RenameTaskRequest, TaskRecord, TaskState,
 };
 
 pub use crate::state::RoutingStatus;
@@ -98,6 +98,7 @@ pub fn router_with_auth(state: DaemonState, auth_token: Option<String>) -> Route
         .route("/v1/handoffs", post(commit_handoff))
         .route("/v1/probe", post(probe_usage))
         .route("/v1/plugins", get(list_plugins))
+        .route("/v1/plugins/reload", post(reload_plugins))
         .route("/v1/plugins/{name}/test", post(test_plugin))
         .route("/v1/routing", get(routing_status))
         .route("/v1/dispatch", post(dispatch_task))
@@ -106,6 +107,7 @@ pub fn router_with_auth(state: DaemonState, auth_token: Option<String>) -> Route
         .route("/v1/tasks/{id}/attach", post(attach_task))
         .route("/v1/sessions/adopt", post(adopt_session))
         .route("/v1/tasks/{id}/focus", post(focus_task))
+        .route("/v1/tasks/{id}/rename", post(rename_task))
         .route("/v1/projects", get(list_projects))
         .route("/v1/hosts", get(list_hosts))
         .route("/v1/events/emit", post(emit_event))
@@ -408,6 +410,13 @@ async fn list_plugins(State(state): State<DaemonState>) -> Json<Vec<PluginInfo>>
     Json(state.list_plugins())
 }
 
+async fn reload_plugins(State(state): State<DaemonState>) -> Json<Vec<PluginInfo>> {
+    let plugins = tokio::task::spawn_blocking(move || state.reload_plugins())
+        .await
+        .unwrap_or_default();
+    Json(plugins)
+}
+
 async fn routing_status(State(state): State<DaemonState>) -> Json<RoutingStatus> {
     Json(state.routing_status())
 }
@@ -498,6 +507,21 @@ async fn focus_task(
         .map_err(|err| (StatusCode::BAD_GATEWAY, err))?
     {
         Some(resp) => Ok(Json(resp)),
+        None => Err((StatusCode::NOT_FOUND, format!("task '{id}' not found"))),
+    }
+}
+
+async fn rename_task(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+    Json(req): Json<RenameTaskRequest>,
+) -> Result<Json<TaskRecord>, (StatusCode, String)> {
+    match state
+        .rename_task(&id, req.title.as_deref())
+        .await
+        .map_err(internal_error)?
+    {
+        Some(task) => Ok(Json(task)),
         None => Err((StatusCode::NOT_FOUND, format!("task '{id}' not found"))),
     }
 }

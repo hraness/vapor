@@ -18,6 +18,7 @@ fn arb_window(id_prefix: String) -> impl Strategy<Value = RexWindowInfo> {
                 .map(|b| format!("{id_prefix}-blk-{b}"))
                 .collect();
             RexWindowInfo {
+                slots: Vec::new(),
                 id: format!("{id_prefix}-win"),
                 label,
                 block_ids,
@@ -107,6 +108,7 @@ proptest! {
             session_id,
             window_id,
             anchor_block_id,
+            ..
         } = &first.placement
         {
             let sess = sessions
@@ -192,7 +194,7 @@ proptest! {
         );
         prop_assert!(!plan.pane_label.is_empty());
         prop_assert!(plan.pane_label.len() <= 28);
-        if let RoutePlacement::SplitBlock { session_id, window_id, anchor_block_id } = &plan.placement {
+        if let RoutePlacement::SplitBlock { session_id, window_id, anchor_block_id, .. } = &plan.placement {
             let session = sessions.iter().find(|s| s.id == *session_id).unwrap();
             let window = session.windows.iter().find(|w| w.id == *window_id).unwrap();
             prop_assert!(window.block_ids.len() < cap);

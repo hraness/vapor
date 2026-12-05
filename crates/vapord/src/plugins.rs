@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
@@ -17,6 +17,12 @@ const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_MAX_CONCURRENCY: usize = 1;
 const MAX_HOOK_OUTPUT_BYTES: u64 = 1024 * 1024;
 const HOOK_TERMINATE_GRACE: Duration = Duration::from_millis(50);
+/// How often, at most, the plugins folder is looked at for changes.
+const RESCAN_INTERVAL: Duration = Duration::from_secs(1);
+/// The longest value a hook gets in one environment variable.
+const MAX_ENV_VALUE_BYTES: usize = 4096;
+/// The longest failure line kept per plugin.
+const MAX_RECORDED_ERROR_BYTES: usize = 300;
 
 /// The hook starts as this group's leader. Keep that child unreaped until all
 /// group signals have been sent, so the numeric group ID cannot be reused.
@@ -102,6 +108,9 @@ impl PluginManifest {
             command: self.command.clone(),
             manifest_path: self.manifest_path.display().to_string(),
             enabled: self.enabled,
+            builtin: false,
+            last_error: None,
+            last_run_secs: None,
         }
     }
 
@@ -662,96 +671,302 @@ pub fn discover_plugins(plugins_dir: &Path) -> Vec<PluginManifest> {
     manifests
 }
 
+/// How a plugin's most recent run went.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginHealth {
+    pub last_error: Option<String>,
+    pub last_run_secs: Option<u64>,
+}
+
 #[derive(Debug, Clone)]
 struct PluginEntry {
     manifest: PluginManifest,
     semaphore: Arc<Semaphore>,
+    health: Arc<StdMutex<PluginHealth>>,
+}
+
+impl PluginEntry {
+    fn new(manifest: PluginManifest) -> Self {
+        let permits = manifest.max_concurrency.max(1);
+        Self {
+            manifest,
+            semaphore: Arc::new(Semaphore::new(permits)),
+            health: Arc::default(),
+        }
+    }
+
+    fn runs_hooks(&self) -> bool {
+        self.manifest.enabled && self.manifest.mode == "hook"
+    }
+
+    fn provides(&self, capability: &str) -> bool {
+        self.runs_hooks() && self.manifest.capabilities.iter().any(|c| c == capability)
+    }
+
+    /// Records how a run ended, so `vapor plugin ls` can show a plugin that keeps failing.
+    fn record(&self, outcome: Result<(), &str>) {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        if let Ok(mut health) = self.health.lock() {
+            health.last_run_secs = Some(now);
+            health.last_error = outcome.err().map(|err| {
+                let mut line = err.lines().next().unwrap_or("").to_string();
+                if line.len() > MAX_RECORDED_ERROR_BYTES {
+                    let mut end = MAX_RECORDED_ERROR_BYTES;
+                    while !line.is_char_boundary(end) {
+                        end -= 1;
+                    }
+                    line.truncate(end);
+                }
+                line
+            });
+        }
+    }
+
+    fn info(&self) -> PluginInfo {
+        let health = self.health.lock().map(|h| h.clone()).unwrap_or_default();
+        PluginInfo {
+            last_error: health.last_error,
+            last_run_secs: health.last_run_secs,
+            ..self.manifest.to_info()
+        }
+    }
+}
+
+/// A behavior that ships inside the daemon and is listed beside the plugins, so it can be
+/// seen, and replaced by a plugin that declares the same capability.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinPlugin {
+    /// The listed name, `builtin:<name>`.
+    pub name: &'static str,
+    pub capability: &'static str,
+}
+
+/// The built-ins, in listing order.
+pub const BUILTIN_PLUGINS: &[BuiltinPlugin] = &[BuiltinPlugin {
+    name: "builtin:session-namer",
+    capability: "name_task",
+}];
+
+/// What the plugins folder looked like when it was last scanned: the newest change time of
+/// the folder, each plugin's folder and each manifest, and how many of them there were.
+type DirStamp = (Option<std::time::SystemTime>, usize);
+
+fn dir_stamp(plugins_dir: &Path) -> DirStamp {
+    let mtime = |path: &Path| {
+        std::fs::metadata(path)
+            .and_then(|meta| meta.modified())
+            .ok()
+    };
+    let mut newest = mtime(plugins_dir);
+    let mut count = 0;
+    if let Ok(entries) = std::fs::read_dir(plugins_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            for candidate in [
+                path.clone(),
+                path.join("plugin.toml"),
+                path.join("plugin.json"),
+            ] {
+                if let Some(changed) = mtime(&candidate) {
+                    count += 1;
+                    newest = newest.max(Some(changed));
+                }
+            }
+        }
+    }
+    (newest, count)
+}
+
+#[derive(Debug, Default)]
+struct RegistryState {
+    entries: Vec<PluginEntry>,
+    /// The folder the plugins were discovered in; `None` for a fixed list.
+    source_dir: Option<PathBuf>,
+    stamp: DirStamp,
+    last_check: Option<std::time::Instant>,
+    daemon_url: Option<String>,
 }
 
 /// Runtime registry of discovered plugins with per-plugin concurrency limits.
+///
+/// A registry loaded from a folder keeps itself current: a manifest that is added, edited or
+/// removed is picked up within a second or two, without restarting the daemon.
 #[derive(Debug, Clone, Default)]
 pub struct PluginRegistry {
-    entries: Vec<PluginEntry>,
+    state: Arc<StdRwLock<RegistryState>>,
 }
 
 impl PluginRegistry {
-    /// Discovers plugins from `plugins_dir` and constructs a registry.
+    /// Discovers plugins from `plugins_dir` and constructs a registry that follows it.
     pub fn load_from_dir(plugins_dir: &Path) -> Self {
-        Self::from_manifests(discover_plugins(plugins_dir))
+        let registry = Self::from_manifests(discover_plugins(plugins_dir));
+        if let Ok(mut state) = registry.state.write() {
+            state.source_dir = Some(plugins_dir.to_path_buf());
+            state.stamp = dir_stamp(plugins_dir);
+            state.last_check = Some(std::time::Instant::now());
+        }
+        registry
     }
 
     /// Builds a registry from an explicit list of manifests.
     pub fn from_manifests(manifests: Vec<PluginManifest>) -> Self {
-        let entries = manifests
-            .into_iter()
-            .map(|manifest| {
-                let permits = manifest.max_concurrency.max(1);
-                PluginEntry {
-                    manifest,
-                    semaphore: Arc::new(Semaphore::new(permits)),
-                }
-            })
-            .collect();
-        Self { entries }
+        let entries = manifests.into_iter().map(PluginEntry::new).collect();
+        Self {
+            state: Arc::new(StdRwLock::new(RegistryState {
+                entries,
+                ..RegistryState::default()
+            })),
+        }
     }
 
-    /// Returns public `PluginInfo` summaries for all discovered plugins.
+    /// Sets the address plugins reach this daemon at (`VAPOR_DAEMON_URL`).
+    pub fn set_daemon_url(&self, url: impl Into<String>) {
+        if let Ok(mut state) = self.state.write() {
+            state.daemon_url = Some(url.into());
+        }
+    }
+
+    /// The folder this registry follows, if it was loaded from one.
+    pub fn source_dir(&self) -> Option<PathBuf> {
+        self.state.read().ok()?.source_dir.clone()
+    }
+
+    /// Scans the plugins folder again. Plugins whose manifest did not change keep their
+    /// place in line and their recorded health. Returns how many plugins are loaded.
+    pub fn reload(&self) -> usize {
+        let Some(dir) = self.source_dir() else {
+            return self.state.read().map_or(0, |state| state.entries.len());
+        };
+        let stamp = dir_stamp(&dir);
+        let manifests = discover_plugins(&dir);
+        let Ok(mut state) = self.state.write() else {
+            return 0;
+        };
+        let mut previous = std::mem::take(&mut state.entries);
+        state.entries = manifests
+            .into_iter()
+            .map(
+                |manifest| match previous.iter().position(|old| old.manifest == manifest) {
+                    Some(at) => previous.swap_remove(at),
+                    None => PluginEntry::new(manifest),
+                },
+            )
+            .collect();
+        state.stamp = stamp;
+        state.last_check = Some(std::time::Instant::now());
+        state.entries.len()
+    }
+
+    /// Reloads when the plugins folder changed since it was last scanned. Looks at most
+    /// once per [`RESCAN_INTERVAL`], so calling it on every event costs nothing.
+    fn refresh_if_changed(&self) {
+        let dir = {
+            let Ok(state) = self.state.read() else {
+                return;
+            };
+            let Some(dir) = state.source_dir.clone() else {
+                return;
+            };
+            if state
+                .last_check
+                .is_some_and(|at| at.elapsed() < RESCAN_INTERVAL)
+            {
+                return;
+            }
+            dir
+        };
+        let stamp = dir_stamp(&dir);
+        let changed = match self.state.write() {
+            Ok(mut state) => {
+                state.last_check = Some(std::time::Instant::now());
+                state.stamp != stamp
+            }
+            Err(_) => false,
+        };
+        if changed {
+            self.reload();
+        }
+    }
+
+    fn entries(&self) -> Vec<PluginEntry> {
+        self.refresh_if_changed();
+        self.state
+            .read()
+            .map(|state| state.entries.clone())
+            .unwrap_or_default()
+    }
+
+    fn base_env(&self, entry: &PluginEntry, event: &str) -> Vec<(String, String)> {
+        let mut env = vec![
+            ("VAPOR_EVENT".to_string(), event.to_string()),
+            ("VAPOR_PLUGIN_NAME".to_string(), entry.manifest.name.clone()),
+        ];
+        if let Some(dir) = entry.manifest.manifest_path.parent() {
+            env.push(("VAPOR_PLUGIN_DIR".to_string(), dir.display().to_string()));
+        }
+        if let Some(url) = self.state.read().ok().and_then(|s| s.daemon_url.clone()) {
+            env.push(("VAPOR_DAEMON_URL".to_string(), url));
+        }
+        env
+    }
+
+    /// Returns public `PluginInfo` summaries: the built-ins, then every discovered plugin.
+    /// A built-in is listed as disabled while a discovered plugin provides its capability.
     pub fn list_info(&self) -> Vec<PluginInfo> {
-        self.entries
+        let entries = self.entries();
+        let mut infos: Vec<PluginInfo> = BUILTIN_PLUGINS
             .iter()
-            .map(|entry| entry.manifest.to_info())
-            .collect()
+            .map(|builtin| PluginInfo {
+                name: builtin.name.to_string(),
+                mode: "builtin".to_string(),
+                events: Vec::new(),
+                capabilities: vec![builtin.capability.to_string()],
+                command: Vec::new(),
+                manifest_path: String::new(),
+                enabled: !entries.iter().any(|e| e.provides(builtin.capability)),
+                builtin: true,
+                last_error: None,
+                last_run_secs: None,
+            })
+            .collect();
+        infos.extend(entries.iter().map(PluginEntry::info));
+        infos
     }
 
     /// Finds a plugin manifest by name.
-    pub fn find_by_name(&self, name: &str) -> Option<&PluginManifest> {
-        self.entries
-            .iter()
+    pub fn find_by_name(&self, name: &str) -> Option<PluginManifest> {
+        self.entries()
+            .into_iter()
             .find(|entry| entry.manifest.name == name)
-            .map(|entry| &entry.manifest)
+            .map(|entry| entry.manifest)
     }
 
     /// Returns the first enabled `"hook"` plugin declaring `capability`.
-    pub fn capability_provider(&self, capability: &str) -> Option<&PluginManifest> {
-        self.entries
-            .iter()
-            .find(|entry| {
-                entry.manifest.enabled
-                    && entry.manifest.mode == "hook"
-                    && entry.manifest.capabilities.iter().any(|c| c == capability)
-            })
-            .map(|entry| &entry.manifest)
+    pub fn capability_provider(&self, capability: &str) -> Option<PluginManifest> {
+        self.entries()
+            .into_iter()
+            .find(|entry| entry.provides(capability))
+            .map(|entry| entry.manifest)
     }
 
     /// Returns the name of the first enabled `"hook"` plugin declaring `capability`.
     pub fn active_capability_plugin(&self, capability: &str) -> Option<String> {
         self.capability_provider(capability)
-            .map(|manifest| manifest.name.clone())
+            .map(|manifest| manifest.name)
     }
 
     /// Non-blocking fan-out of a `PoolEvent` to all enabled `"hook"` plugins subscribed
     /// to `event.event_name()` or `"*"`.
     pub fn dispatch_event(&self, event: &PoolEvent) {
         let event_name = event.event_name();
-        let matching: Vec<PluginEntry> = self
-            .entries
-            .iter()
-            .filter(|entry| {
-                entry.manifest.enabled
-                    && entry.manifest.mode == "hook"
-                    && entry
-                        .manifest
-                        .events
-                        .iter()
-                        .any(|e| e == event_name || e == "*")
-            })
-            .cloned()
-            .collect();
-
-        if matching.is_empty() {
+        if !self.has_subscriber(event_name) {
             return;
         }
-
         let payload = match serde_json::to_string(event) {
             Ok(json) => json,
             Err(err) => {
@@ -759,6 +974,31 @@ impl PluginRegistry {
                 return;
             }
         };
+        let env = match event {
+            PoolEvent::TaskUpdated(task) => task_env(task),
+            _ => Vec::new(),
+        };
+        self.dispatch_payload(event_name, payload, env);
+    }
+
+    /// Whether any enabled `"hook"` plugin subscribes to `event_name` (or to `"*"`).
+    pub fn has_subscriber(&self, event_name: &str) -> bool {
+        self.entries()
+            .iter()
+            .any(|entry| entry.subscribes(event_name))
+    }
+
+    /// Non-blocking fan-out of an already serialized payload to all enabled `"hook"` plugins
+    /// subscribed to `event_name` or `"*"`. `env` is added to each hook's environment.
+    pub fn dispatch_payload(&self, event_name: &str, payload: String, env: Vec<(String, String)>) {
+        let matching: Vec<PluginEntry> = self
+            .entries()
+            .into_iter()
+            .filter(|entry| entry.subscribes(event_name))
+            .collect();
+        if matching.is_empty() {
+            return;
+        }
 
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             eprintln!(
@@ -769,33 +1009,32 @@ impl PluginRegistry {
 
         for entry in matching {
             let payload = payload.clone();
+            let event_name = event_name.to_string();
+            let mut hook_env = self.base_env(&entry, &event_name);
+            hook_env.extend(env.iter().cloned());
             handle.spawn(async move {
-                let Ok(_permit) = entry.semaphore.acquire_owned().await else {
+                let Ok(_permit) = entry.semaphore.clone().acquire_owned().await else {
                     return;
                 };
-                match run_hook_process(&entry.manifest, &payload).await {
-                    Ok(output) if output.status.success() => {}
+                let failure = match run_hook_process(&entry.manifest, &payload, &hook_env).await {
+                    Ok(output) if output.status.success() => None,
                     Ok(output) => {
                         let stderr_tail = output.stderr.trim();
-                        if stderr_tail.is_empty() {
-                            eprintln!(
-                                "vapord: plugins: hook '{}' exited with {} on event '{}'",
-                                entry.manifest.name, output.status, event_name
-                            );
+                        Some(if stderr_tail.is_empty() {
+                            format!("exited with {} on event '{event_name}'", output.status)
                         } else {
-                            eprintln!(
-                                "vapord: plugins: hook '{}' exited with {} on event '{}': {}",
-                                entry.manifest.name, output.status, event_name, stderr_tail
-                            );
-                        }
+                            format!(
+                                "exited with {} on event '{event_name}': {stderr_tail}",
+                                output.status
+                            )
+                        })
                     }
-                    Err(err) => {
-                        eprintln!(
-                            "vapord: plugins: hook '{}' failed on event '{}': {err}",
-                            entry.manifest.name, event_name
-                        );
-                    }
+                    Err(err) => Some(format!("failed on event '{event_name}': {err}")),
+                };
+                if let Some(ref failure) = failure {
+                    eprintln!("vapord: plugins: hook '{}' {failure}", entry.manifest.name);
                 }
+                entry.record(failure.as_deref().map_or(Ok(()), Err));
             });
         }
     }
@@ -825,16 +1064,6 @@ impl PluginRegistry {
         request: &Req,
         max_timeout: Option<Duration>,
     ) -> Option<Result<(String, Resp), String>> {
-        let entry = self
-            .entries
-            .iter()
-            .find(|entry| {
-                entry.manifest.enabled
-                    && entry.manifest.mode == "hook"
-                    && entry.manifest.capabilities.iter().any(|c| c == capability)
-            })
-            .cloned()?;
-
         let payload = match serde_json::to_string(request) {
             Ok(json) => json,
             Err(err) => {
@@ -843,6 +1072,51 @@ impl PluginRegistry {
                 )));
             }
         };
+        let (name, stdout) = match self
+            .invoke_raw_action(capability, payload, Vec::new(), max_timeout)
+            .await?
+        {
+            Ok(answer) => answer,
+            Err(err) => return Some(Err(err)),
+        };
+        Some(match parse_json_response::<Resp>(&stdout) {
+            Ok(response) => Ok((name, response)),
+            Err(_) => {
+                let err = format!("plugin '{name}' returned invalid action response");
+                self.record_failure(&name, &err);
+                Err(err)
+            }
+        })
+    }
+
+    /// Marks `name`'s last run as failed, for an answer that ran but could not be used.
+    pub fn record_failure(&self, name: &str, error: &str) {
+        if let Some(entry) = self
+            .entries()
+            .into_iter()
+            .find(|entry| entry.manifest.name == name)
+        {
+            entry.record(Err(error));
+        }
+    }
+
+    /// Runs the first enabled `"hook"` plugin providing `capability` with `payload` on stdin
+    /// and returns its name and what it wrote to stdout. `env` is added to its environment.
+    ///
+    /// Returns `None` if no enabled `"hook"` plugin declares `capability`.
+    pub async fn invoke_raw_action(
+        &self,
+        capability: &str,
+        payload: String,
+        env: Vec<(String, String)>,
+        max_timeout: Option<Duration>,
+    ) -> Option<Result<(String, String), String>> {
+        let entry = self
+            .entries()
+            .into_iter()
+            .find(|entry| entry.provides(capability))?;
+        let mut hook_env = self.base_env(&entry, capability);
+        hook_env.extend(env);
 
         let manifest_timeout = Duration::from_secs(entry.manifest.timeout_secs.max(1));
         let timeout = match max_timeout {
@@ -864,35 +1138,38 @@ impl PluginRegistry {
                 )));
             }
             Err(_) => {
-                return Some(Err(format!(
+                let err = format!(
                     "plugin '{}' timed out waiting for a slot",
                     entry.manifest.name
-                )));
+                );
+                entry.record(Err(&err));
+                return Some(Err(err));
             }
         };
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let output = match run_hook_process_with_timeout(&entry.manifest, &payload, remaining).await
-        {
-            Ok(out) => out,
-            Err(err) => return Some(Err(err)),
-        };
+        let output =
+            match run_hook_process_with_timeout(&entry.manifest, &payload, remaining, &hook_env)
+                .await
+            {
+                Ok(out) => out,
+                Err(err) => {
+                    entry.record(Err(&err));
+                    return Some(Err(err));
+                }
+            };
 
         if !output.status.success() {
             // Plugin output can include request details. Keep daemon diagnostics to
             // plugin identity and exit status instead of echoing arbitrary stderr.
-            return Some(Err(format!(
+            let err = format!(
                 "plugin '{}' exited with {}",
                 entry.manifest.name, output.status
-            )));
+            );
+            entry.record(Err(&err));
+            return Some(Err(err));
         }
-
-        match parse_json_response::<Resp>(&output.stdout) {
-            Ok(response) => Some(Ok((entry.manifest.name, response))),
-            Err(_) => Some(Err(format!(
-                "plugin '{}' returned invalid action response",
-                entry.manifest.name
-            ))),
-        }
+        entry.record(Ok(()));
+        Some(Ok((entry.manifest.name, output.stdout)))
     }
 
     /// Runs a named `"hook"` plugin once with `sample_event` on stdin and returns its
@@ -903,10 +1180,9 @@ impl PluginRegistry {
         sample_event: &PoolEvent,
     ) -> Result<String, String> {
         let entry = self
-            .entries
-            .iter()
+            .entries()
+            .into_iter()
             .find(|entry| entry.manifest.name == name)
-            .cloned()
             .ok_or_else(|| format!("plugin '{name}' not found"))?;
 
         if entry.manifest.mode != "hook" {
@@ -918,30 +1194,44 @@ impl PluginRegistry {
 
         let payload = serde_json::to_string(sample_event)
             .map_err(|err| format!("failed serializing sample event: {err}"))?;
+        let mut env = self.base_env(&entry, sample_event.event_name());
+        if let PoolEvent::TaskUpdated(task) = sample_event {
+            env.extend(task_env(task));
+        }
 
         let _permit = entry
             .semaphore
+            .clone()
             .acquire_owned()
             .await
             .map_err(|_| format!("plugin '{}' semaphore closed", entry.manifest.name))?;
 
-        let output = run_hook_process(&entry.manifest, &payload).await?;
+        let output = match run_hook_process(&entry.manifest, &payload, &env).await {
+            Ok(output) => output,
+            Err(err) => {
+                entry.record(Err(&err));
+                return Err(err);
+            }
+        };
         let stdout = output.stdout.trim();
         let stderr = output.stderr.trim();
 
         if !output.status.success() {
-            return if stderr.is_empty() {
-                Err(format!(
+            let err = if stderr.is_empty() {
+                format!(
                     "plugin '{}' exited with {}",
                     entry.manifest.name, output.status
-                ))
+                )
             } else {
-                Err(format!(
+                format!(
                     "plugin '{}' exited with {}: {}",
                     entry.manifest.name, output.status, stderr
-                ))
+                )
             };
+            entry.record(Err(&err));
+            return Err(err);
         }
+        entry.record(Ok(()));
 
         if stdout.is_empty() && stderr.is_empty() {
             Ok(format!("exit={}", output.status))
@@ -955,6 +1245,71 @@ impl PluginRegistry {
                 output.status, stdout, stderr
             ))
         }
+    }
+}
+
+impl PluginEntry {
+    fn subscribes(&self, event_name: &str) -> bool {
+        self.runs_hooks()
+            && self
+                .manifest
+                .events
+                .iter()
+                .any(|e| e == event_name || e == "*")
+    }
+}
+
+/// An environment value a hook can take: no NUL bytes, and bounded so a long prompt can
+/// never push the process past the system's argument limit.
+fn env_value(raw: &str) -> String {
+    let mut value: String = raw.chars().filter(|c| *c != '\0').collect();
+    if value.len() > MAX_ENV_VALUE_BYTES {
+        let mut end = MAX_ENV_VALUE_BYTES;
+        while !value.is_char_boundary(end) {
+            end -= 1;
+        }
+        value.truncate(end);
+    }
+    value
+}
+
+/// A task's fields as flat environment variables, so a shell hook needs no JSON parser.
+pub fn task_env(task: &vapor_proto::TaskRecord) -> Vec<(String, String)> {
+    vec![
+        ("VAPOR_TASK_ID".to_string(), env_value(&task.id)),
+        ("VAPOR_TASK_TITLE".to_string(), env_value(&task.title)),
+        ("VAPOR_TASK_PROMPT".to_string(), env_value(&task.prompt)),
+        ("VAPOR_TASK_CWD".to_string(), env_value(&task.cwd)),
+        ("VAPOR_TASK_PROJECT".to_string(), env_value(&task.project)),
+        ("VAPOR_TASK_STATE".to_string(), wire_word(&task.state)),
+        ("VAPOR_TASK_PROVIDER".to_string(), wire_word(&task.provider)),
+        ("VAPOR_TASK_HEADLINE".to_string(), env_value(&task.headline)),
+    ]
+}
+
+/// The snake_case word a wire enum serializes as.
+pub fn wire_word<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|value| value.as_str().map(ToString::to_string))
+        .unwrap_or_default()
+}
+
+/// Reads a `name_task` answer: `{"title": "..."}`, `{}` to keep the current name, or plain
+/// text whose first non-empty line is the title. `Ok(None)` keeps the current name.
+pub fn parse_name_answer(stdout: &str) -> Result<Option<String>, String> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if !trimmed.starts_with('{') {
+        return Ok(vapor_core::tidy_title(trimmed));
+    }
+    let value: serde_json::Value = parse_json_response(trimmed)?;
+    match value.get("title") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(title)) => Ok(vapor_core::tidy_title(title)),
+        Some(_) => Err("`title` must be a string".to_string()),
     }
 }
 
@@ -989,29 +1344,47 @@ struct ProcessOutput {
 async fn run_hook_process(
     manifest: &PluginManifest,
     stdin_payload: &str,
+    env: &[(String, String)],
 ) -> Result<ProcessOutput, String> {
     let timeout = Duration::from_secs(manifest.timeout_secs.max(1));
-    run_hook_process_with_timeout(manifest, stdin_payload, timeout).await
+    run_hook_process_with_timeout(manifest, stdin_payload, timeout, env).await
+}
+
+/// The program a manifest names. A relative path with a slash (`./namer.sh`) is taken from
+/// the plugin's own folder, so a plugin can be copied anywhere and still find its script; a
+/// bare name is looked up on `PATH`.
+fn resolve_program(program: &str, plugin_dir: Option<&Path>) -> PathBuf {
+    let path = Path::new(program);
+    match plugin_dir {
+        Some(dir) if path.is_relative() && program.contains('/') => dir.join(path),
+        _ => path.to_path_buf(),
+    }
 }
 
 async fn run_hook_process_with_timeout(
     manifest: &PluginManifest,
     stdin_payload: &str,
     timeout: Duration,
+    env: &[(String, String)],
 ) -> Result<ProcessOutput, String> {
     let (program, args) = manifest
         .command
         .split_first()
         .ok_or_else(|| format!("plugin '{}' has empty command", manifest.name))?;
+    let plugin_dir = manifest.manifest_path.parent().filter(|dir| dir.is_dir());
 
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut command = Command::new(program);
+    let mut command = Command::new(resolve_program(program, plugin_dir));
     command
         .args(args)
+        .envs(env.iter().map(|(name, value)| (name, value)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    if let Some(dir) = plugin_dir {
+        command.current_dir(dir);
+    }
     #[cfg(unix)]
     command.process_group(0);
     let mut child = command
@@ -1402,11 +1775,18 @@ enabled = false
         );
 
         let registry = PluginRegistry::from_manifests(discovered);
-        assert_eq!(registry.list_info().len(), 3);
+        let listed = registry.list_info();
+        assert_eq!(listed.iter().filter(|p| !p.builtin).count(), 3);
+        assert_eq!(listed[0].name, "builtin:session-namer");
+        assert!(
+            listed[0].enabled,
+            "no plugin names tasks, so the built-in does"
+        );
         assert_eq!(
             registry
                 .capability_provider("claim_reset:claude")
-                .map(|m| m.name.as_str()),
+                .map(|m| m.name)
+                .as_deref(),
             Some("beta-claimer")
         );
         assert!(registry.find_by_name("gamma-disabled").is_some());
@@ -1684,7 +2064,7 @@ echo '{{"status":"submitted"}}'
             manifest_path: PathBuf::from("plugin.toml"),
         };
         let registry = PluginRegistry::from_manifests(vec![manifest]);
-        let _occupied = registry.entries[0]
+        let _occupied = registry.entries()[0]
             .semaphore
             .clone()
             .acquire_owned()

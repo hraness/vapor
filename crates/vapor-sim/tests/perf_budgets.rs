@@ -23,6 +23,7 @@ fn measure_hot_path_budgets() {
             label: format!("project-{i}"),
             cwd: Some(format!("/Users/dev/src/project-{i}")),
             windows: vec![RexWindowInfo {
+                slots: Vec::new(),
                 id: format!("win-{i}-0"),
                 label: Some("ci".to_string()),
                 block_ids: vec![format!("blk-{i}-0")],

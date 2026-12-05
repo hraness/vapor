@@ -265,6 +265,13 @@ pub enum PoolEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<String>,
     },
+    /// The window title the wrapped client last set for its terminal, with any leading
+    /// status glyph removed. Reported by the `vapor` wrapper when it changes; the daemon
+    /// uses it to name the session's task.
+    SessionTitle {
+        session_id: SessionId,
+        title: String,
+    },
 }
 
 impl PoolEvent {
@@ -273,7 +280,7 @@ impl PoolEvent {
     /// the raw event to WebSocket subscribers, plugins, or the cloud relay.
     #[must_use]
     pub const fn is_host_local(&self) -> bool {
-        matches!(self, Self::SessionStatus { .. })
+        matches!(self, Self::SessionStatus { .. } | Self::SessionTitle { .. })
     }
 
     /// Returns the canonical snake_case event name used by plugin manifests (`events = [...]`).
@@ -292,6 +299,7 @@ impl PoolEvent {
             Self::TaskUpdated(_) => "task_updated",
             Self::TaskRemoved { .. } => "task_removed",
             Self::SessionStatus { .. } => "session_status",
+            Self::SessionTitle { .. } => "session_title",
         }
     }
 }
@@ -394,6 +402,21 @@ pub struct TaskRecord {
     pub attention: Option<TaskAttention>,
     #[serde(default, skip_serializing_if = "TaskOrigin::is_dispatch")]
     pub origin: TaskOrigin,
+    /// A person chose `title`: automatic renaming leaves it alone until it is unpinned.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub title_pinned: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// Request payload for `POST /v1/tasks/{id}/rename`. A title pins that name; `null` (or an
+/// empty one) unpins it and returns the task to its automatic name.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RenameTaskRequest {
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 /// Request payload for `POST /v1/dispatch`.
@@ -451,13 +474,25 @@ pub struct AttachTaskRequest {
 }
 
 /// Response payload for `POST /v1/tasks/{id}/focus`.
+///
+/// The daemon makes the task's tab the active one of its Rex session and focuses its block.
+/// Bringing the Rex app forward on that session is the caller's part whenever
+/// `needs_app_activate` is set (the daemon can only ask the app itself when Rex's Remote
+/// Control setting is on): `tell application "Rex" to show (first session whose id ends with
+/// "<rex_session>")`, or `show "<rex_session_label>"`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FocusTaskResponse {
+    /// The task's block took the focus inside its session.
     pub focused_block: bool,
+    /// The Rex app was not switched to the session: the caller still has to.
     pub needs_app_activate: bool,
+    /// The Rex session id as Rex has it now (empty when the session could not be found).
     pub rex_session: String,
     pub rex_window: Option<String>,
     pub rex_block: Option<String>,
+    /// The session's label in Rex, when the session was found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rex_session_label: Option<String>,
 }
 
 /// Response payload for `DELETE /v1/tasks/{id}`.
@@ -551,6 +586,16 @@ pub struct PluginInfo {
     pub command: Vec<String>,
     pub manifest_path: String,
     pub enabled: bool,
+    /// Ships inside the daemon rather than living in the plugins folder. A built-in steps
+    /// aside (`enabled` is false) while a plugin from the folder declares its capability.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub builtin: bool,
+    /// Why the plugin's most recent run failed; absent after a run that succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    /// When the plugin last ran, in seconds since the Unix epoch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_secs: Option<u64>,
 }
 
 /// Request payload for `POST /v1/events/emit` (used by `vapor` CLI to publish
@@ -625,6 +670,10 @@ mod tests {
         focus_task_response: FocusTaskResponse,
         project_info: ProjectInfo,
         pool_events: BTreeMap<String, PoolEvent>,
+        renamed_task_record: TaskRecord,
+        rename_task_request: RenameTaskRequest,
+        unpin_task_request: RenameTaskRequest,
+        plugin_infos: Vec<PluginInfo>,
     }
 
     fn build_golden_fixtures_v1() -> GoldenFixturesV1 {
@@ -789,11 +838,13 @@ mod tests {
             model: None,
             attention: None,
             origin: TaskOrigin::Dispatch,
+            title_pinned: false,
         };
 
         let dispatch_response = DispatchResponse {
             task: task_record.clone(),
         };
+        let task_record_for_rename = task_record.clone();
 
         let focus_task_response = FocusTaskResponse {
             focused_block: true,
@@ -801,6 +852,7 @@ mod tests {
             rex_session: "vapor".to_string(),
             rex_window: Some("ci".to_string()),
             rex_block: Some("blk-42".to_string()),
+            rex_session_label: Some("vapor".to_string()),
         };
 
         let project_info = ProjectInfo {
@@ -875,6 +927,10 @@ mod tests {
                 }),
                 detail: None,
             },
+            PoolEvent::SessionTitle {
+                session_id: SessionId("sess-01".to_string()),
+                title: "Fix CI lint failure".to_string(),
+            },
         ];
 
         let mut pool_events = BTreeMap::new();
@@ -885,8 +941,8 @@ mod tests {
         }
         assert_eq!(
             pool_events.len(),
-            13,
-            "all 13 PoolEvent variants must be covered"
+            14,
+            "all 14 PoolEvent variants must be covered"
         );
 
         GoldenFixturesV1 {
@@ -902,6 +958,42 @@ mod tests {
             focus_task_response,
             project_info,
             pool_events,
+            renamed_task_record: TaskRecord {
+                title: "Router lint cleanup".to_string(),
+                title_pinned: true,
+                ..task_record_for_rename
+            },
+            rename_task_request: RenameTaskRequest {
+                title: Some("Router lint cleanup".to_string()),
+            },
+            unpin_task_request: RenameTaskRequest { title: None },
+            plugin_infos: vec![
+                PluginInfo {
+                    name: "builtin:session-namer".to_string(),
+                    mode: "builtin".to_string(),
+                    events: Vec::new(),
+                    capabilities: vec!["name_task".to_string()],
+                    command: Vec::new(),
+                    manifest_path: String::new(),
+                    enabled: true,
+                    builtin: true,
+                    last_error: None,
+                    last_run_secs: None,
+                },
+                PluginInfo {
+                    name: "notify".to_string(),
+                    mode: "hook".to_string(),
+                    events: vec!["task_lifecycle".to_string()],
+                    capabilities: Vec::new(),
+                    command: vec!["./notify.sh".to_string()],
+                    manifest_path: "/Users/dev/.config/vapor/plugins/notify/plugin.toml"
+                        .to_string(),
+                    enabled: true,
+                    builtin: false,
+                    last_error: Some("plugin 'notify' exited with exit status: 1".to_string()),
+                    last_run_secs: Some(1_765_000_130),
+                },
+            ],
         }
     }
 
