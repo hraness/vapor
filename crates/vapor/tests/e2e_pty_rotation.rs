@@ -9,6 +9,7 @@ mod unix_e2e {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
+    use vapor::autopilot::Pace;
     use vapor::client::LocalPoolStore;
     use vapor::swap::{PtySessionRunner, RunnerConfig};
     use vapor_proto::{
@@ -160,14 +161,30 @@ mod unix_e2e {
         let script_b_str = script_b.to_string_lossy().into_owned();
 
         let host_out = SharedBuf::default();
-        let runner =
-            PtySessionRunner::new(config, store).with_spawn_customizer(move |account, mut spec| {
+        // What the daemon is told, in the order it is told.
+        let told: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let told_events = Arc::clone(&told);
+        let told_spawns = Arc::clone(&told);
+        let runner = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |account, mut spec| {
                 spec.program = if account.id.0 == "claude:a" {
                     script_a_str.clone()
                 } else {
                     script_b_str.clone()
                 };
                 spec
+            })
+            .with_event_callback(move |event| {
+                if matches!(event, PoolEvent::HandoffCommitted(_)) {
+                    told_events.lock().unwrap().push("handoff".to_string());
+                }
+            })
+            .with_spawn_callback(move |pid, _, account| {
+                assert_eq!(pid, std::process::id(), "the wrapper reports its own pid");
+                told_spawns
+                    .lock()
+                    .unwrap()
+                    .push(format!("registered {}", account.0));
             });
 
         let outcome = runner
@@ -175,6 +192,14 @@ mod unix_e2e {
             .expect("PtySessionRunner should complete cleanly");
 
         let captured = host_out.as_string();
+
+        // The daemon forgets a task's process when it hears of the switch (older wrappers
+        // reported a pid the switch replaced), so the wrapper registers again afterwards.
+        // Registered before, its process would be unknown and never checked for liveness.
+        assert_eq!(
+            *told.lock().unwrap(),
+            ["registered claude:a", "handoff", "registered claude:b"]
+        );
 
         // 1. Swap epoch incremented from 0 -> 1 cleanly and exited 0 on Account B.
         assert_eq!(outcome.exit_code, 0, "captured output:\n{captured}");
@@ -231,6 +256,15 @@ mod unix_e2e {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    /// Mock clients redraw at once, so supervision can run at a tenth of its real waits.
+    fn fast_pace() -> Pace {
+        Pace::default().faster(10)
+    }
+
+    /// Shell that prints a UTC timestamp with milliseconds, as the clients write them.
+    const STAMP: &str = "perl -MPOSIX=strftime -MTime::HiRes=time -e \
+        '$t=time; printf \"%s.%03dZ\", strftime(\"%Y-%m-%dT%H:%M:%S\", gmtime($t)), ($t-int($t))*1000'";
 
     /// Collects the lifecycle events a runner emits.
     fn event_log() -> (
@@ -300,6 +334,7 @@ mod unix_e2e {
         config.handoff_dir = handoff_dir;
         config.admission_timeout = Duration::from_secs(10);
         config.cols = 200;
+        config.pace = fast_pace();
 
         let script_a_str = script_a.to_string_lossy().into_owned();
         let script_b_str = script_b.to_string_lossy().into_owned();
@@ -352,6 +387,7 @@ mod unix_e2e {
         let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
         config.session_id = SessionId("e2e-launch-1".to_string());
         config.cols = 200;
+        config.pace = fast_pace();
 
         let script_str = script.to_string_lossy().into_owned();
         let (events, sink) = event_log();
@@ -380,7 +416,7 @@ mod unix_e2e {
         let cfg = dir.join("cfg");
         fs::create_dir_all(&cfg).unwrap();
 
-        // The question names a folder the session was not started in. The mock waits 1.4 s
+        // The question names a folder the session was not started in. The mock waits half a second
         // for a key (a timed read) and reports any it gets.
         let script = dir.join("mock_claude.sh");
         let question = frame_file(
@@ -392,7 +428,7 @@ mod unix_e2e {
             &script,
             &format!(
                 "#!/bin/sh\n\
-                 stty -icanon -echo min 0 time 14\n\
+                 stty -icanon -echo min 0 time 5\n\
                  cat '{question}'\n\
                  keys=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                  printf \"\\033[2J\\033[HDONE keys=[%s]\\r\\n\" \"$keys\"\n\
@@ -407,6 +443,7 @@ mod unix_e2e {
         let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
         config.session_id = SessionId("e2e-other-1".to_string());
         config.cols = 200;
+        config.pace = fast_pace();
 
         let script_str = script.to_string_lossy().into_owned();
         let (events, sink) = event_log();
@@ -445,22 +482,26 @@ mod unix_e2e {
         let transcript = project.join("conversation.jsonl");
 
         // Runs a turn, records an API failure the client marks as transient, and returns to
-        // an empty prompt. Whatever is then typed at the prompt is echoed back.
+        // an empty prompt. The first line typed there is echoed back. The mock then runs
+        // another turn and returns to the prompt with that same failure still the last
+        // thing in the conversation, and reports anything typed in the next 0.4 s.
         let script = dir.join("mock_claude.sh");
         write_executable_script(
             &script,
             &format!(
                 "#!/bin/sh\n\
                  cat '{working}'\n\
-                 sleep 1.1\n\
-                 now=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\n\
+                 sleep 0.1\n\
+                 now=$({STAMP})\n\
                  printf '{{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit\",\"apiError\":null,\"apiErrorStatus\":429,\"apiErrorIsTransient\":true,\"sessionId\":\"s\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"API Error\"}}]}}}}\\n' \"$now\" > '{transcript}'\n\
                  cat '{idle}'\n\
                  IFS= read -r line\n\
-                 printf '{{\"type\":\"user\",\"sessionId\":\"s\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"user\",\"content\":\"go on\"}}}}\\n' \"$now\" >> '{transcript}'\n\
-                 printf \"\\033[2J\\033[HTYPED: %s\\r\\n\" \"$line\"\n\
+                 cat '{working}'\n\
+                 sleep 0.1\n\
+                 stty -icanon -echo min 0 time 4\n\
                  cat '{idle}'\n\
-                 sleep 0.8\n\
+                 more=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                 printf \"\\033[2J\\033[HTYPED: %s\\r\\nAFTER more=[%s]\\r\\n\" \"$line\" \"$more\"\n\
                  exit 0\n",
                 working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
                 idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
@@ -475,7 +516,10 @@ mod unix_e2e {
         let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
         config.session_id = SessionId("e2e-continue-1".to_string());
         config.continue_policy.first_wait_ms = 0;
-        config.continue_idle_settle = Duration::from_millis(150);
+        config.pace = fast_pace();
+        // Read the conversation again several times while the mock waits at its second
+        // prompt: every one of those readings finds the failure already continued.
+        config.pace.idle_recheck = Duration::from_millis(100);
 
         let script_str = script.to_string_lossy().into_owned();
         let host_out = SharedBuf::default();
@@ -493,10 +537,9 @@ mod unix_e2e {
             captured.contains(&format!("TYPED: {CONTINUE_PROMPT}")),
             "the interrupted turn should be continued:\n{captured}"
         );
-        assert_eq!(
-            captured.matches("TYPED:").count(),
-            1,
-            "one failure is continued once:\n{captured}"
+        assert!(
+            captured.contains("AFTER more=[]"),
+            "one failure is continued once, however often it is read again:\n{captured}"
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -517,10 +560,10 @@ mod unix_e2e {
             &format!(
                 "#!/bin/sh\n\
                  cat '{working}'\n\
-                 sleep 1.1\n\
-                 now=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\n\
+                 sleep 0.1\n\
+                 now=$({STAMP})\n\
                  printf '{{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit\",\"apiError\":null,\"apiErrorStatus\":429,\"apiErrorIsTransient\":true,\"sessionId\":\"s\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"API Error\"}}]}}}}\\n' \"$now\" > '{transcript}'\n\
-                 stty -icanon -echo min 0 time 7\n\
+                 stty -icanon -echo min 0 time 4\n\
                  cat '{idle}'\n\
                  keys=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                  printf \"\\033[2J\\033[HDONE keys=[%s]\\r\\n\" \"$keys\"\n\
@@ -538,7 +581,7 @@ mod unix_e2e {
         let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
         config.session_id = SessionId("e2e-continue-off".to_string());
         config.continue_policy.first_wait_ms = 0;
-        config.continue_idle_settle = Duration::from_millis(150);
+        config.pace = fast_pace();
         config.auto_continue = false;
 
         let script_str = script.to_string_lossy().into_owned();

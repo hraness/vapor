@@ -25,31 +25,41 @@ fn load_legacy_host_id(home: &Path) -> Option<String> {
     identity.host_id
 }
 
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 200
+        && id
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.' | b':'))
+}
+
+fn read_id(path: &Path) -> std::io::Result<HostId> {
+    use std::io::Read;
+    let mut raw = String::new();
+    std::fs::File::open(path)?
+        .take(512)
+        .read_to_string(&mut raw)?;
+    let id = raw.trim();
+    if !valid_id(id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid persisted Vapor host identity",
+        ));
+    }
+    Ok(HostId(id.to_string()))
+}
+
+/// The identity of this installation if it has one, without creating it. A daemon creates
+/// it when it first starts, so a process that finds none is not on a daemon's machine.
+#[must_use]
+pub fn load_host_id(home: &Path) -> Option<HostId> {
+    read_id(&host_id_path(home)).ok()
+}
+
 /// Stable machine identity lives independently of account sign-in and display name.
 /// Existing enrolled IDs migrate once so their device-token binding remains valid.
 pub fn load_or_create_host_id(home: &Path) -> std::io::Result<HostId> {
-    use std::io::{Read, Write};
-    fn valid_id(id: &str) -> bool {
-        !id.is_empty()
-            && id.len() <= 200
-            && id
-                .bytes()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'-' | b'_' | b'.' | b':'))
-    }
-    fn read_id(path: &Path) -> std::io::Result<HostId> {
-        let mut raw = String::new();
-        std::fs::File::open(path)?
-            .take(512)
-            .read_to_string(&mut raw)?;
-        let id = raw.trim();
-        if !valid_id(id) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "invalid persisted Vapor host identity",
-            ));
-        }
-        Ok(HostId(id.to_string()))
-    }
+    use std::io::Write;
     let parent = home.join(".config/vapor");
     let path = host_id_path(home);
     match read_id(&path) {
@@ -105,7 +115,13 @@ mod tests {
         ));
         let first_home = root.join("first/MacBook-Pro");
         let second_home = root.join("second/MacBook-Pro");
+        assert_eq!(load_host_id(&first_home), None);
+        assert!(
+            !host_id_path(&first_home).exists(),
+            "looking for an identity never creates one"
+        );
         let first = load_or_create_host_id(&first_home).unwrap();
+        assert_eq!(load_host_id(&first_home), Some(first.clone()));
         let second = load_or_create_host_id(&second_home).unwrap();
         assert_ne!(first, second);
         assert_eq!(load_or_create_host_id(&first_home).unwrap(), first);

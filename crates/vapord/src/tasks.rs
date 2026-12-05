@@ -72,16 +72,18 @@ impl TaskStore {
         self.enforce_retention_cap();
     }
 
-    /// Attaches a live PTY process/session/account to an existing task.
+    /// Attaches a live PTY process/session/account to an existing task. The wrapper's
+    /// process is watched only when it runs on `host`, this daemon's own installation.
     pub fn attach(
         &mut self,
         id: &str,
         req: &AttachTaskRequest,
+        host: Option<&HostId>,
         tier: Option<ModelTier>,
         now_secs: u64,
     ) -> Option<TaskRecord> {
         let task = self.tasks.get_mut(id)?;
-        task.pid = Some(req.pid);
+        task.pid = watched_pid(req.pid, req.host_id.as_ref(), host);
         task.session_id = Some(req.session_id.clone());
         task.account_id = Some(req.account_id.clone());
         if let Some(tier) = tier {
@@ -123,7 +125,7 @@ impl TaskStore {
             .values_mut()
             .find(|t| t.session_id.as_ref() == Some(&req.session_id))
         {
-            task.pid = Some(req.pid);
+            task.pid = watched_pid(req.pid, req.host_id.as_ref(), host_id.as_ref());
             task.account_id = Some(req.account_id.clone());
             task.provider = req.provider;
             if tier.is_some() {
@@ -153,7 +155,7 @@ impl TaskStore {
             rex_block: clean(&req.rex_block),
             account_id: Some(req.account_id.clone()),
             session_id: Some(req.session_id.clone()),
-            pid: Some(req.pid),
+            pid: watched_pid(req.pid, req.host_id.as_ref(), host_id.as_ref()),
             state: TaskState::Working,
             headline: format!("Running on {}", req.account_id.0),
             created_at_secs: now_secs,
@@ -294,10 +296,8 @@ impl TaskStore {
                 task.provider = receipt.to_provider;
                 task.state = TaskState::Working;
                 task.attention = None;
-                // Wrappers before 0.4 reported the provider child's pid, which an account
-                // switch replaces; forget it so the liveness check cannot misfire. Current
-                // wrappers report their own pid again right after the switch.
-                task.pid = None;
+                // The watched process is the wrapper, which an account switch does not
+                // replace, so the pid stands.
                 task.headline = format!("Continued on {}", receipt.to_account.0);
                 task.updated_at_secs = receipt.committed_at_secs.max(now_secs);
                 Some(task.clone())
@@ -407,6 +407,20 @@ pub fn save_tasks_atomic(path: &Path, tasks: &[TaskRecord]) -> io::Result<()> {
     Ok(())
 }
 
+/// The pid to watch for a registering wrapper: its own, when it says it runs on this
+/// daemon's installation. A pid from another machine, or from a wrapper that does not say
+/// where it runs, names nothing here and is not kept.
+fn watched_pid(
+    pid: u32,
+    wrapper_host: Option<&HostId>,
+    daemon_host: Option<&HostId>,
+) -> Option<u32> {
+    match (wrapper_host, daemon_host) {
+        (Some(wrapper), Some(daemon)) if wrapper == daemon && pid != 0 => Some(pid),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -450,10 +464,12 @@ mod tests {
                 "task-1",
                 &AttachTaskRequest {
                     pid: 1234,
+                    host_id: Some(this_host()),
                     session_id: SessionId("sess-1".into()),
                     account_id: AccountId("claude:a".into()),
                     rex_block: Some("blk-9".into()),
                 },
+                Some(&this_host()),
                 Some(ModelTier::Frontier),
                 105,
             )
@@ -516,9 +532,33 @@ mod tests {
         assert_eq!(ended.state, TaskState::Exited);
     }
 
+    fn this_host() -> HostId {
+        HostId("this-installation".into())
+    }
+
+    #[test]
+    fn a_process_is_watched_only_on_the_daemons_own_installation() {
+        let here = this_host();
+        let elsewhere = HostId("another-machine".into());
+        assert_eq!(watched_pid(77, Some(&here), Some(&here)), Some(77));
+        // Another machine's pid names nothing here, or names somebody else's process.
+        assert_eq!(watched_pid(77, Some(&elsewhere), Some(&here)), None);
+        // A wrapper that does not say where it runs cannot be vouched for.
+        assert_eq!(watched_pid(77, None, Some(&here)), None);
+        assert_eq!(watched_pid(77, Some(&here), None), None);
+        assert_eq!(watched_pid(0, Some(&here), Some(&here)), None);
+
+        let mut store = TaskStore::new();
+        let mut request = adopt_request("sess-far", "claude:a");
+        request.host_id = Some(elsewhere);
+        let task = store.adopt(&request, Some(here), None, 100);
+        assert_eq!(task.pid, None);
+    }
+
     fn adopt_request(session: &str, account: &str) -> AdoptSessionRequest {
         AdoptSessionRequest {
             pid: 4321,
+            host_id: Some(this_host()),
             session_id: SessionId(session.into()),
             account_id: AccountId(account.into()),
             provider: ProviderKind::Claude,
@@ -531,7 +571,12 @@ mod tests {
     #[test]
     fn adopting_a_terminal_session_creates_one_task_and_tracks_needs_you() {
         let mut store = TaskStore::new();
-        let task = store.adopt(&adopt_request("sess-1", "claude:a"), None, None, 100);
+        let task = store.adopt(
+            &adopt_request("sess-1", "claude:a"),
+            Some(this_host()),
+            None,
+            100,
+        );
         assert_eq!(task.id, "session-sess-1");
         assert_eq!(task.title, "acme-api");
         assert_eq!(task.project, "acme-api");
@@ -540,15 +585,33 @@ mod tests {
         assert_eq!(task.origin, TaskOrigin::Terminal);
         assert_eq!(task.state, TaskState::Working);
 
-        // An account switch re-adopts the same session: still one task, new account.
+        // An account switch: the daemon hears of the handoff and the wrapper registers the
+        // same session again. Still one task, on the new account, with a process the
+        // liveness sweep can check.
+        let switched = store
+            .apply_pool_event(
+                &PoolEvent::HandoffCommitted(HandoffReceipt {
+                    session_id: SessionId("sess-1".into()),
+                    swap_epoch: SwapEpoch(1),
+                    from_account: AccountId("claude:a".into()),
+                    to_account: AccountId("claude:b".into()),
+                    to_provider: ProviderKind::Claude,
+                    committed_at_secs: 108,
+                }),
+                108,
+            )
+            .expect("switched");
+        assert_eq!(switched.pid, Some(4321), "the wrapper outlives the switch");
         let again = store.adopt(
             &adopt_request("sess-1", "claude:b"),
-            None,
+            Some(this_host()),
             Some(ModelTier::Frontier),
             110,
         );
         assert_eq!(again.id, task.id);
         assert_eq!(again.account_id, Some(AccountId("claude:b".into())));
+        assert_eq!(again.pid, Some(4321));
+        assert_eq!(again.headline, "Continued on claude:b");
         assert_eq!(store.list().len(), 1);
 
         let asked = store
@@ -568,7 +631,12 @@ mod tests {
     #[test]
     fn a_lost_session_forgets_terminal_tasks_and_fails_dispatched_ones() {
         let mut store = TaskStore::new();
-        store.adopt(&adopt_request("sess-1", "claude:a"), None, None, 100);
+        store.adopt(
+            &adopt_request("sess-1", "claude:a"),
+            Some(this_host()),
+            None,
+            100,
+        );
         let lost = store
             .session_lost(&SessionId("sess-1".into()), 200)
             .expect("lost");
@@ -606,10 +674,12 @@ mod tests {
                 "task-1",
                 &AttachTaskRequest {
                     pid: 1234,
+                    host_id: Some(this_host()),
                     session_id: SessionId("sess-1".into()),
                     account_id: AccountId("claude:a".into()),
                     rex_block: None,
                 },
+                Some(&this_host()),
                 None,
                 105,
             )

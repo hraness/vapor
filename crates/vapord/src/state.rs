@@ -47,6 +47,63 @@ fn process_is_alive(_pid: u32) -> bool {
     true
 }
 
+/// A process may have started this long after the task was last heard from and still be
+/// the task's own (clock steps, coarse `ps` timing).
+const PID_REUSE_SLACK_SECS: u64 = 120;
+
+/// How long the process `pid` has been running, in seconds, or `None` when that cannot be
+/// learned (no such process, no `ps`).
+#[cfg(unix)]
+fn process_age_secs(pid: u32) -> Option<u64> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "etime=", "-p", &pid.to_string()])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_elapsed(std::str::from_utf8(&out.stdout).ok()?)
+}
+
+#[cfg(not(unix))]
+fn process_age_secs(_pid: u32) -> Option<u64> {
+    None
+}
+
+/// Parses the elapsed time `ps` prints, `[[dd-]hh:]mm:ss`, into seconds.
+fn parse_elapsed(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let (days, clock) = match text.split_once('-') {
+        Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
+        None => (0, text),
+    };
+    let parts: Vec<u64> = clock
+        .split(':')
+        .map(|part| part.parse::<u64>().ok())
+        .collect::<Option<_>>()?;
+    let (hours, minutes, seconds) = match parts.as_slice() {
+        [minutes, seconds] => (0, *minutes, *seconds),
+        [hours, minutes, seconds] => (*hours, *minutes, *seconds),
+        _ => return None,
+    };
+    if minutes > 59 || seconds > 59 {
+        return None;
+    }
+    days.checked_mul(86_400)?
+        .checked_add(hours.checked_mul(3600)?)?
+        .checked_add(minutes * 60 + seconds)
+}
+
+/// Whether a process that has run for `age_secs` started after a task was last heard from,
+/// which means it is not the wrapper that registered the task: that one was already
+/// running when it last reported.
+fn started_after_task(age_secs: u64, task_updated_at_secs: u64, now_secs: u64) -> bool {
+    let started_at = now_secs.saturating_sub(age_secs);
+    started_at > task_updated_at_secs.saturating_add(PID_REUSE_SLACK_SECS)
+}
+
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const CODEX_CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
 const ROUTE_DISPATCH_PLUGIN_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -821,7 +878,7 @@ impl DaemonState {
                 .tasks
                 .write()
                 .map_err(|_| io::Error::other("task store lock poisoned"))?;
-            store.attach(id, &req, active_tier, now)
+            store.attach(id, &req, Some(&self.inner.host_id), active_tier, now)
         };
 
         if let Some(ref task) = updated {
@@ -1457,6 +1514,42 @@ impl DaemonState {
     /// Settles tasks whose wrapper process is gone without having reported an exit (killed,
     /// crashed, terminal closed), so they never show as working or waiting forever.
     pub async fn reap_dead_tasks(&self) -> io::Result<usize> {
+        self.settle_tasks_where(|_, pid| !process_is_alive(pid))
+            .await
+    }
+
+    /// Settles tasks whose process id now belongs to a process that started after the task
+    /// was last heard from. A machine restart ends every session without a word and hands
+    /// their numbers to new processes, which the liveness sweep would take for the
+    /// sessions still running. Run once when the daemon starts, before it serves.
+    pub async fn reap_reused_pids(&self) -> io::Result<usize> {
+        let now = Self::now_secs();
+        self.settle_tasks_where(|task, pid| {
+            process_age_secs(pid)
+                .is_some_and(|age| started_after_task(age, task.updated_at_secs, now))
+        })
+        .await
+    }
+
+    /// Makes a task look as if it was last heard from `secs_ago` seconds ago.
+    #[doc(hidden)]
+    pub fn backdate_task_for_test(&self, session_id: &vapor_proto::SessionId, secs_ago: u64) {
+        let mut store = self.inner.tasks.write().expect("task store lock");
+        if let Some(mut task) = store
+            .list()
+            .into_iter()
+            .find(|t| t.session_id.as_ref() == Some(session_id))
+        {
+            task.updated_at_secs = task.updated_at_secs.saturating_sub(secs_ago);
+            store.upsert(task);
+        }
+    }
+
+    /// Settles every unfinished task with a watched process for which `gone` holds.
+    async fn settle_tasks_where(
+        &self,
+        gone: impl Fn(&TaskRecord, u32) -> bool,
+    ) -> io::Result<usize> {
         let now = Self::now_secs();
         let lost: Vec<TaskRecord> = {
             let mut store = self
@@ -1468,7 +1561,7 @@ impl DaemonState {
                 .list()
                 .into_iter()
                 .filter(|t| !matches!(t.state, TaskState::Exited | TaskState::Failed))
-                .filter(|t| t.pid.is_some_and(|pid| !process_is_alive(pid)))
+                .filter(|t| t.pid.is_some_and(|pid| gone(t, pid)))
                 .filter_map(|t| t.session_id)
                 .collect();
             dead.iter()
@@ -1798,6 +1891,32 @@ fn cap_listed_projects(mut projects: Vec<ProjectInfo>) -> Vec<ProjectInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn elapsed_times_from_ps_are_read_in_all_their_shapes() {
+        assert_eq!(parse_elapsed("00:07"), Some(7));
+        assert_eq!(parse_elapsed("  12:34\n"), Some(754));
+        assert_eq!(parse_elapsed("01:02:03"), Some(3723));
+        assert_eq!(
+            parse_elapsed("3-04:05:06"),
+            Some(3 * 86_400 + 4 * 3600 + 5 * 60 + 6)
+        );
+        for junk in ["", "7", "aa:bb", "1:2:3:4", "00:99", "-00:01", "1-"] {
+            assert_eq!(parse_elapsed(junk), None, "{junk:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_process_younger_than_the_tasks_last_word_counts_as_a_newcomer() {
+        let now = 1_000_000;
+        // Running for an hour, task heard from a minute ago: the wrapper itself.
+        assert!(!started_after_task(3600, now - 60, now));
+        // Started within the slack of the last report: not enough to say.
+        assert!(!started_after_task(30, now - 100, now));
+        // Started ten minutes ago, task silent for a day: somebody else's process.
+        assert!(started_after_task(600, now - 86_400, now));
+        assert!(!started_after_task(u64::MAX, 0, now));
+    }
 
     fn unique_test_dir(label: &str) -> PathBuf {
         let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);

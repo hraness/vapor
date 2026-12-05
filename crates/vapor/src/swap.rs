@@ -31,8 +31,7 @@ use vapor_vt::{
 };
 
 use crate::autopilot::{
-    Continuation, ContinueAction, FolderAnswerer, IDLE_SETTLE, Observed, Status, StatusTracker,
-    TermModes,
+    Continuation, ContinueAction, FolderAnswerer, Observed, Pace, Status, StatusTracker, TermModes,
 };
 use crate::host_tty::{self, RawModeGuard, TermSize};
 
@@ -208,8 +207,8 @@ pub struct RunnerConfig {
     pub auto_continue: bool,
     /// How long a failed turn waits before it is retried, and how often.
     pub continue_policy: ContinuationPolicy,
-    /// How long the client must have sat at an empty prompt before a retry is considered.
-    pub continue_idle_settle: Duration,
+    /// How long supervision waits at each step. Shorten only for mock clients.
+    pub pace: Pace,
 }
 
 impl RunnerConfig {
@@ -243,7 +242,7 @@ impl RunnerConfig {
             auto_approve_folder: true,
             auto_continue: true,
             continue_policy: ContinuationPolicy::default(),
-            continue_idle_settle: IDLE_SETTLE,
+            pace: Pace::default(),
         }
     }
 }
@@ -510,6 +509,9 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
     /// Attaches a callback invoked right after the initial child PTY spawns, and again after
     /// each account switch, with the wrapper's pid, the session and the active account.
+    ///
+    /// After a switch it runs once [`PoolEvent::HandoffCommitted`] has been handed to the
+    /// event callback. A caller that forwards both to the daemon must keep that order.
     pub fn with_spawn_callback<F>(mut self, f: F) -> Self
     where
         F: Fn(u32, &SessionId, &AccountId) + Send + Sync + 'static,
@@ -664,18 +666,21 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
 
         // Supervision: answer the launch folder question, tell the daemon what the session
         // is doing, and continue a turn that failed transiently.
-        let allowed_folders = allowed_folders(&self.config.cwd);
+        let allowed_folders = allowed_folders(active.provider, &self.config.cwd);
         let mut answerer = FolderAnswerer::new(
             self.config.auto_approve_folder,
             allowed_folders.clone(),
             active.started,
+            self.config.pace,
         );
-        let mut tracker = StatusTracker::new(self.config.session_id.clone(), Instant::now());
+        let mut tracker = StatusTracker::new(
+            self.config.session_id.clone(),
+            Instant::now(),
+            self.config.pace,
+        );
         let mut continuation =
-            Continuation::new(self.config.auto_continue, unix_ms(active.started_at)).with_timing(
-                self.config.continue_policy,
-                self.config.continue_idle_settle,
-            );
+            Continuation::new(self.config.auto_continue, unix_ms(active.started_at))
+                .with_timing(self.config.continue_policy, self.config.pace);
         let mut failures = FailureReader::new(&active, &self.config.cwd);
         let mut view = ScreenView::default();
 
@@ -697,6 +702,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     if let Some(rep) = pending_pty.as_mut() {
                         rep.resize(size);
                     }
+                    // Rows cut or padded to the new width are not something the client
+                    // drew. Read the screen as it now stands (nothing, until the client
+                    // redraws) instead of acting on what was read at the old width.
+                    view = ScreenView::read(&active);
                 }
             }
 
@@ -821,8 +830,11 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             view = ScreenView::read(&active);
                         } else {
                             suppressed_limit_epoch = Some(active.screen.screen_epoch());
+                            // The rotation may have taken in more of the client's output
+                            // while it waited.
+                            view = ScreenView::read(&active);
                             // Nothing to switch to: only a person can get this moving.
-                            if is_limit_state(ScreenView::read(&active).classification).is_some() {
+                            if is_limit_state(view.classification).is_some() {
                                 tracker.set_hold(Some(Status::needs_you(
                                     AttentionKind::Limit,
                                     format!("{reason}. No other account is available."),
@@ -915,6 +927,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 at_empty_prompt,
                 working: tracker.is_working(),
                 last_typed_ms,
+                clear_to_submit: view.folder_question.is_none()
+                    && tracker.is_idle()
+                    && tracker.hold_kind().is_none()
+                    && rotation.phase() == RotationPhase::Running,
             };
             match continuation.tick(seen, &active.modes, &mut || failures.read()) {
                 ContinueAction::Type(bytes) => {
@@ -1101,13 +1117,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         &self.config.session_id,
                     )?;
 
+                    let replacement_folders = allowed_folders(rep.provider, &self.config.cwd);
                     let admission = wait_for_replacement_admission(
                         &mut rep,
                         self.config.admission_timeout,
                         FolderAnswerer::new(
                             self.config.auto_approve_folder,
-                            allowed_folders(&self.config.cwd),
+                            replacement_folders,
                             Instant::now(),
+                            self.config.pace,
                         ),
                     );
                     *pending_pty = Some(rep);
@@ -1190,13 +1208,6 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         .ok_or_else(|| "missing replacement PTY during commit".to_string())?;
                     *active = replacement;
                     router.retarget(Arc::clone(&active.writer));
-                    if let Some(cb) = &self.on_spawn {
-                        cb(
-                            std::process::id(),
-                            &self.config.session_id,
-                            &active.account.id,
-                        );
-                    }
 
                     let banner_line =
                         format!("\r\n── Continued on {} ──\r\n", active.account.label);
@@ -1225,6 +1236,15 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                         committed_at_secs: now_secs(),
                     };
                     self.emit_event(PoolEvent::HandoffCommitted(receipt.clone()));
+                    // After the handoff, never before: the daemon forgets a task's process
+                    // when it hears of a switch, and has to be told again whose it is.
+                    if let Some(cb) = &self.on_spawn {
+                        cb(
+                            std::process::id(),
+                            &self.config.session_id,
+                            &active.account.id,
+                        );
+                    }
                     if let Some(cb) = &self.on_handoff {
                         cb(&receipt);
                     }
@@ -1381,9 +1401,17 @@ fn screen_status(cls: ScreenClassification) -> Option<Status> {
     }
 }
 
-/// The session's folder in every spelling a client may print: as given, resolved, and the
-/// root of the repository it belongs to (Codex saves its answer for the root).
-fn allowed_folders(cwd: &str) -> Vec<String> {
+/// The folders a launch question may be answered for; see [`allowed_folders_in`].
+fn allowed_folders(provider: ProviderKind, cwd: &str) -> Vec<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    allowed_folders_in(provider, cwd, home.as_deref())
+}
+
+/// The session's folder in every spelling a client may print: as given and resolved. For
+/// Codex, which saves its answer for the repository the folder belongs to, also that
+/// repository's root, unless the root is the home folder or the filesystem root: a home
+/// folder kept in git is not a project, and answering for it would answer for everything.
+fn allowed_folders_in(provider: ProviderKind, cwd: &str, home: Option<&Path>) -> Vec<String> {
     let mut folders = vec![cwd.to_string()];
     let mut add = |path: &Path| {
         let text = path.to_string_lossy().into_owned();
@@ -1396,9 +1424,20 @@ fn allowed_folders(cwd: &str) -> Vec<String> {
     if let Some(resolved) = &resolved {
         add(resolved);
     }
-    for base in std::iter::once(&given).chain(resolved.as_ref()) {
-        if let Some(root) = base.ancestors().find(|dir| dir.join(".git").exists()) {
-            add(root);
+    if provider == ProviderKind::Codex {
+        let home = home.map(|home| std::fs::canonicalize(home).unwrap_or_else(|_| home.into()));
+        let too_wide = |root: &Path| {
+            root.parent().is_none()
+                || home.as_deref().is_some_and(|home| {
+                    root == home || std::fs::canonicalize(root).is_ok_and(|real| real == home)
+                })
+        };
+        for base in std::iter::once(&given).chain(resolved.as_ref()) {
+            if let Some(root) = base.ancestors().find(|dir| dir.join(".git").exists())
+                && !too_wide(root)
+            {
+                add(root);
+            }
         }
     }
     folders
@@ -1517,9 +1556,10 @@ impl Drop for LeaseHeartbeat {
             state.stop = true;
         }
         self.shared.1.notify_all();
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        // Not joined: a renewal in flight to a daemon that has stopped answering would
+        // hold up the session's exit for as long as that request takes to give up. The
+        // thread ends on its own once it sees `stop`.
+        drop(self.thread.take());
     }
 }
 
@@ -1697,6 +1737,47 @@ mod tests {
     use vapor_proto::{AccountReadiness, UsageSnapshot};
 
     static SWAP_TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn the_launch_question_is_answered_for_the_sessions_folder_and_little_else() {
+        let home = fs::canonicalize(unique_temp_dir("allowed-folders")).unwrap();
+        let repo = home.join("src").join("app");
+        let below = repo.join("crates").join("core");
+        fs::create_dir_all(&below).unwrap();
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let text = |path: &Path| path.to_string_lossy().into_owned();
+        let cwd = text(&below);
+
+        // Claude Code and Antigravity ask about the folder itself, never about a parent.
+        for provider in [ProviderKind::Claude, ProviderKind::Antigravity] {
+            assert_eq!(
+                allowed_folders_in(provider, &cwd, Some(&home)),
+                vec![cwd.clone()],
+                "{provider:?}"
+            );
+        }
+        // Codex saves its answer for the repository the folder belongs to.
+        assert_eq!(
+            allowed_folders_in(ProviderKind::Codex, &cwd, Some(&home)),
+            vec![cwd.clone(), text(&repo)]
+        );
+
+        // A home folder kept in git is not a project: a session started somewhere inside
+        // it never answers for all of it.
+        fs::create_dir_all(home.join(".git")).unwrap();
+        let downloads = home.join("Downloads").join("unpacked");
+        fs::create_dir_all(&downloads).unwrap();
+        assert_eq!(
+            allowed_folders_in(ProviderKind::Codex, &text(&downloads), Some(&home)),
+            vec![text(&downloads)]
+        );
+        // Started in the home folder itself, that is the session's own folder.
+        assert_eq!(
+            allowed_folders_in(ProviderKind::Codex, &text(&home), Some(&home)),
+            vec![text(&home)]
+        );
+        let _ = fs::remove_dir_all(&home);
+    }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let seq = SWAP_TEST_SEQ.fetch_add(1, Ordering::Relaxed);

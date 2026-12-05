@@ -20,6 +20,80 @@ use vapor_providers::interrupted::{
 use vapor_vt::{BlockedKind, FolderQuestion, FolderStep, ProgramStatus, StatusReport};
 
 // ---------------------------------------------------------------------------
+// Pace
+// ---------------------------------------------------------------------------
+
+/// How long supervision waits at each step. The defaults are the values to run with; a
+/// test or a simulation that drives a mock client can shorten them all in proportion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pace {
+    /// The client must have been silent this long, so a question is not still being drawn.
+    pub output_quiet: Duration,
+    /// A reading of the folder question must have stood this long before it is acted on.
+    pub settle: Duration,
+    /// Extra patience per arrow key already sent, for a client that redraws slowly.
+    pub settle_per_move: Duration,
+    pub settle_cap: Duration,
+    /// An arrow key that changed nothing is sent again after this long.
+    pub resend_after: Duration,
+    /// Time from first seeing the folder question to giving up on answering it.
+    pub deadline: Duration,
+    /// After Enter, how long the answered question may stay on screen before it counts as
+    /// waiting on the person after all.
+    pub answer_grace: Duration,
+    /// A request must stand this long before it is reported as needing a person, so a
+    /// prompt that is answered or redrawn within a moment never raises a badge.
+    pub needs_you_hold: Duration,
+    /// The session must have sat at an empty prompt this long before its conversation is
+    /// read for a failed turn.
+    pub idle_settle: Duration,
+    /// While idle the conversation is read again this often, in case the client did not
+    /// report the turn that failed.
+    pub idle_recheck: Duration,
+    /// Pause between typing the continue sentence and pressing Enter.
+    pub enter_delay: Duration,
+}
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            output_quiet: Duration::from_millis(200),
+            settle: Duration::from_millis(250),
+            settle_per_move: Duration::from_millis(300),
+            settle_cap: Duration::from_millis(1200),
+            resend_after: Duration::from_millis(1500),
+            deadline: Duration::from_secs(8),
+            answer_grace: Duration::from_secs(3),
+            needs_you_hold: Duration::from_millis(600),
+            idle_settle: Duration::from_millis(1500),
+            idle_recheck: Duration::from_secs(20),
+            enter_delay: Duration::from_millis(150),
+        }
+    }
+}
+
+impl Pace {
+    /// Every wait divided by `factor`.
+    #[must_use]
+    pub fn faster(self, factor: u32) -> Self {
+        let factor = factor.max(1);
+        Self {
+            output_quiet: self.output_quiet / factor,
+            settle: self.settle / factor,
+            settle_per_move: self.settle_per_move / factor,
+            settle_cap: self.settle_cap / factor,
+            resend_after: self.resend_after / factor,
+            deadline: self.deadline / factor,
+            answer_grace: self.answer_grace / factor,
+            needs_you_hold: self.needs_you_hold / factor,
+            idle_settle: self.idle_settle / factor,
+            idle_recheck: self.idle_recheck / factor,
+            enter_delay: self.enter_delay / factor,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Terminal modes the child has switched on
 // ---------------------------------------------------------------------------
 
@@ -114,22 +188,8 @@ impl TermModes {
 
 /// How long after a client starts its folder question is still a launch question.
 const STARTUP_WINDOW: Duration = Duration::from_secs(300);
-/// The child must have been silent this long, so the question is not still being drawn.
-const OUTPUT_QUIET: Duration = Duration::from_millis(200);
-/// A reading must have stood this long before it is acted on.
-const SETTLE: Duration = Duration::from_millis(250);
-/// Extra patience per arrow key already sent, for a client that redraws slowly.
-const SETTLE_PER_MOVE: Duration = Duration::from_millis(300);
-const SETTLE_CAP: Duration = Duration::from_millis(1200);
-/// An arrow key that changed nothing is sent again after this long.
-const RESEND_AFTER: Duration = Duration::from_millis(1500);
 /// Arrow keys sent in total before giving up.
 const MAX_MOVES: u32 = 4;
-/// Time from first seeing the question to giving up on answering it.
-const DEADLINE: Duration = Duration::from_secs(8);
-/// After Enter, how long the answered question may stay on screen before it counts as
-/// waiting on the person after all.
-const ANSWER_GRACE: Duration = Duration::from_secs(3);
 
 /// Why a folder question was left for the person.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +209,7 @@ pub enum LeftToPerson {
 #[derive(Debug)]
 pub struct FolderAnswerer {
     enabled: bool,
+    pace: Pace,
     allowed_folders: Vec<String>,
     started: Instant,
     first_seen: Option<Instant>,
@@ -164,9 +225,10 @@ pub struct FolderAnswerer {
 impl FolderAnswerer {
     /// `allowed_folders` is the session's folder in every spelling the client may print.
     #[must_use]
-    pub fn new(enabled: bool, allowed_folders: Vec<String>, started: Instant) -> Self {
+    pub fn new(enabled: bool, allowed_folders: Vec<String>, started: Instant, pace: Pace) -> Self {
         Self {
             enabled,
+            pace,
             allowed_folders,
             started,
             first_seen: None,
@@ -183,7 +245,7 @@ impl FolderAnswerer {
     /// An answerer that never answers: for a child that is past its launch.
     #[must_use]
     pub fn finished(now: Instant) -> Self {
-        let mut answerer = Self::new(false, Vec::new(), now);
+        let mut answerer = Self::new(false, Vec::new(), now, Pace::default());
         answerer.answered = true;
         answerer
     }
@@ -203,7 +265,7 @@ impl FolderAnswerer {
             || (self.answered
                 && self
                     .last_sent
-                    .is_some_and(|sent| now.duration_since(sent) < ANSWER_GRACE))
+                    .is_some_and(|sent| now.duration_since(sent) < self.pace.answer_grace))
     }
 
     /// Why the question was left alone, if it was.
@@ -244,12 +306,13 @@ impl FolderAnswerer {
             return None;
         }
         let first_seen = *self.first_seen.get_or_insert(now);
-        if now.duration_since(first_seen) > DEADLINE {
+        if now.duration_since(first_seen) > self.pace.deadline {
             self.left = Some(LeftToPerson::Stuck);
             return None;
         }
-        let settle = (SETTLE + SETTLE_PER_MOVE * self.moves).min(SETTLE_CAP);
-        if quiet_for < OUTPUT_QUIET || now.duration_since(self.reading_since) < settle {
+        let pace = self.pace;
+        let settle = (pace.settle + pace.settle_per_move * self.moves).min(pace.settle_cap);
+        if quiet_for < pace.output_quiet || now.duration_since(self.reading_since) < settle {
             return None;
         }
 
@@ -258,7 +321,7 @@ impl FolderAnswerer {
             // The key already sent for this exact screen changed nothing yet.
             let waited = self
                 .last_sent
-                .is_some_and(|sent| now.duration_since(sent) >= RESEND_AFTER);
+                .is_some_and(|sent| now.duration_since(sent) >= pace.resend_after);
             if step == FolderStep::Confirm || !waited {
                 return None;
             }
@@ -281,10 +344,6 @@ impl FolderAnswerer {
 // ---------------------------------------------------------------------------
 // Session status
 // ---------------------------------------------------------------------------
-
-/// A request must stand this long before it is reported as needing a person, so a prompt
-/// that is answered or redrawn within a moment never raises a badge.
-const NEEDS_YOU_HOLD: Duration = Duration::from_millis(600);
 
 /// What a session is doing, as reported to the daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,6 +410,7 @@ impl Status {
 #[derive(Debug)]
 pub struct StatusTracker {
     session_id: SessionId,
+    needs_you_hold: Duration,
     /// What the client last reported, or what the screen last showed.
     base: Option<Status>,
     /// Something only the wrapper knows that outranks `base`: no account left to switch
@@ -364,9 +424,10 @@ pub struct StatusTracker {
 
 impl StatusTracker {
     #[must_use]
-    pub fn new(session_id: SessionId, now: Instant) -> Self {
+    pub fn new(session_id: SessionId, now: Instant, pace: Pace) -> Self {
         Self {
             session_id,
+            needs_you_hold: pace.needs_you_hold,
             base: None,
             hold: None,
             desired: None,
@@ -428,7 +489,7 @@ impl StatusTracker {
                 self.desired_since = now;
                 return None;
             }
-            if now.duration_since(self.desired_since) < NEEDS_YOU_HOLD {
+            if now.duration_since(self.desired_since) < self.needs_you_hold {
                 return None;
             }
         }
@@ -450,14 +511,6 @@ impl StatusTracker {
 // Continuing a turn that failed transiently
 // ---------------------------------------------------------------------------
 
-/// The session must have sat at an empty prompt this long before its conversation is read.
-pub const IDLE_SETTLE: Duration = Duration::from_millis(1500);
-/// While idle the conversation is read again this often, in case the client did not report
-/// the turn that failed.
-const IDLE_RECHECK: Duration = Duration::from_secs(20);
-/// Pause between typing the sentence and pressing Enter, so the client has taken the text.
-const ENTER_DELAY: Duration = Duration::from_millis(150);
-
 /// What the session loop saw at one instant.
 #[derive(Debug, Clone, Copy)]
 pub struct Observed {
@@ -470,6 +523,9 @@ pub struct Observed {
     pub working: bool,
     /// When a person last typed in this terminal, in Unix milliseconds.
     pub last_typed_ms: Option<u64>,
+    /// Nothing stands between a typed line and the client: no question or menu is on
+    /// screen, no account switch is under way, and nothing is waiting on the person.
+    pub clear_to_submit: bool,
 }
 
 /// What [`Continuation::tick`] wants done.
@@ -488,7 +544,7 @@ pub enum ContinueAction {
 pub struct Continuation {
     enabled: bool,
     policy: ContinuationPolicy,
-    idle_settle: Duration,
+    pace: Pace,
     /// When the client being supervised started, in Unix milliseconds. Failures recorded
     /// before it came with a resumed conversation and are not this session's to retry.
     client_started_ms: u64,
@@ -497,7 +553,9 @@ pub struct Continuation {
     next_read: Option<Instant>,
     /// A failure to continue once its wait is over: its id and when it is due.
     waiting: Option<(String, u64)>,
-    pending_enter: Option<Instant>,
+    /// Enter still to be sent for a typed sentence: when it is due, and when the sentence
+    /// went in (Unix milliseconds).
+    pending_enter: Option<(Instant, u64)>,
     gave_up_on: Option<String>,
     /// This client was seen running a turn. Until it has, it has written no conversation
     /// of its own, and one found on disk would be somebody else's.
@@ -510,7 +568,7 @@ impl Continuation {
         Self {
             enabled,
             policy: ContinuationPolicy::default(),
-            idle_settle: IDLE_SETTLE,
+            pace: Pace::default(),
             client_started_ms,
             attempts_ms: Vec::new(),
             idle_since: None,
@@ -522,11 +580,11 @@ impl Continuation {
         }
     }
 
-    /// Replaces the retry policy and how long the prompt must have been idle.
+    /// Replaces the retry policy and the pace of supervision.
     #[must_use]
-    pub fn with_timing(mut self, policy: ContinuationPolicy, idle_settle: Duration) -> Self {
+    pub fn with_timing(mut self, policy: ContinuationPolicy, pace: Pace) -> Self {
         self.policy = policy;
-        self.idle_settle = idle_settle;
+        self.pace = pace;
         self
     }
 
@@ -556,6 +614,7 @@ impl Continuation {
             at_empty_prompt,
             working,
             last_typed_ms,
+            clear_to_submit,
         } = seen;
         if !self.enabled {
             return ContinueAction::Nothing;
@@ -563,14 +622,23 @@ impl Continuation {
         if working {
             self.turn_seen = true;
         }
-        if let Some(due) = self.pending_enter {
-            if now < due {
+        if let Some((due, typed_ms)) = self.pending_enter {
+            // Enter submits whatever the composer holds and answers whatever has focus. It
+            // is sent only if the sentence is still all there is: a person who typed since,
+            // or a question or menu that appeared since, keeps it. The sentence then stays
+            // in the composer for the person, and this failure is not tried again.
+            let person_typed_since = last_typed_ms.is_some_and(|at| at >= typed_ms);
+            let withheld = person_typed_since || !clear_to_submit || working;
+            if !withheld && now < due {
                 return ContinueAction::Nothing;
             }
             self.pending_enter = None;
             // Read again from scratch once the retried turn has had time to start.
             self.idle_since = None;
             self.next_read = None;
+            if withheld {
+                return ContinueAction::Nothing;
+            }
             return ContinueAction::Type(b"\r".to_vec());
         }
         if !at_empty_prompt || !self.turn_seen {
@@ -579,7 +647,7 @@ impl Continuation {
             return ContinueAction::Nothing;
         }
         let idle_since = *self.idle_since.get_or_insert(now);
-        if now.duration_since(idle_since) < self.idle_settle {
+        if now.duration_since(idle_since) < self.pace.idle_settle {
             return ContinueAction::Nothing;
         }
         match &self.waiting {
@@ -591,7 +659,7 @@ impl Continuation {
                 }
             }
         }
-        self.next_read = Some(now + IDLE_RECHECK);
+        self.next_read = Some(now + self.pace.idle_recheck);
 
         // Always a fresh read: a wait that has run out is acted on only if the same
         // failure is still the last thing in the conversation.
@@ -617,7 +685,7 @@ impl Continuation {
                     return ContinueAction::Nothing;
                 }
                 self.attempts_ms.push(now_ms);
-                self.pending_enter = Some(now + ENTER_DELAY);
+                self.pending_enter = Some((now + self.pace.enter_delay, now_ms));
                 ContinueAction::Type(modes.typed_text(CONTINUE_PROMPT))
             }
             ContinuationDecision::LeaveToPerson(reason) => {
@@ -648,10 +716,27 @@ mod tests {
     }
 
     fn answerer(start: Instant) -> FolderAnswerer {
-        FolderAnswerer::new(true, vec!["/work/app".to_string()], start)
+        FolderAnswerer::new(true, vec!["/work/app".to_string()], start, Pace::default())
     }
 
     const QUIET: Duration = Duration::from_secs(1);
+    const NEEDS_YOU_HOLD: Duration = Duration::from_millis(600);
+    const IDLE_SETTLE: Duration = Duration::from_millis(1500);
+    const IDLE_RECHECK: Duration = Duration::from_secs(20);
+    const ENTER_DELAY: Duration = Duration::from_millis(150);
+
+    #[test]
+    fn the_default_pace_is_the_documented_one_and_scales_as_a_whole() {
+        let pace = Pace::default();
+        assert_eq!(pace.needs_you_hold, NEEDS_YOU_HOLD);
+        assert_eq!(pace.idle_settle, IDLE_SETTLE);
+        assert_eq!(pace.idle_recheck, IDLE_RECHECK);
+        assert_eq!(pace.enter_delay, ENTER_DELAY);
+        let fast = pace.faster(10);
+        assert_eq!(fast.settle, Duration::from_millis(25));
+        assert_eq!(fast.deadline, Duration::from_millis(800));
+        assert_eq!(pace.faster(0), pace);
+    }
 
     #[test]
     fn modes_follow_the_child_across_chunk_boundaries() {
@@ -769,7 +854,8 @@ mod tests {
         );
         assert_eq!(unnamed.left_to_person(), Some(LeftToPerson::OtherFolder));
 
-        let mut off = FolderAnswerer::new(false, vec!["/work/app".to_string()], start);
+        let mut off =
+            FolderAnswerer::new(false, vec!["/work/app".to_string()], start, Pace::default());
         assert_eq!(
             off.observe(later, Some(&on_yes), QUIET, false, &modes),
             None
@@ -799,7 +885,7 @@ mod tests {
     #[test]
     fn a_request_is_reported_once_it_has_stood_and_not_while_being_answered() {
         let start = Instant::now();
-        let mut tracker = StatusTracker::new(SessionId("s1".to_string()), start);
+        let mut tracker = StatusTracker::new(SessionId("s1".to_string()), start, Pace::default());
         assert_eq!(tracker.poll(start, 100, false), None);
 
         tracker.set_base(Status::working());
@@ -846,7 +932,7 @@ mod tests {
     #[test]
     fn a_hold_outranks_what_the_client_reports_until_it_is_cleared() {
         let start = Instant::now();
-        let mut tracker = StatusTracker::new(SessionId("s1".to_string()), start);
+        let mut tracker = StatusTracker::new(SessionId("s1".to_string()), start, Pace::default());
         tracker.set_base(Status::idle());
         assert!(tracker.is_idle());
         tracker.set_hold(Some(Status::needs_you(
@@ -932,8 +1018,99 @@ mod tests {
             at_empty_prompt,
             working,
             last_typed_ms,
+            clear_to_submit: !working,
         };
         continuation.tick(seen, modes, read_failure)
+    }
+
+    /// Runs a continuation up to the point where the sentence has been typed and Enter is
+    /// still to come. Returns it with the instant and the Unix time of the typing.
+    fn typed_and_awaiting_enter() -> (Continuation, Instant, u64) {
+        let start = Instant::now();
+        let mut c = Continuation::new(true, STARTED_MS).with_timing(
+            ContinuationPolicy {
+                first_wait_ms: 0,
+                ..ContinuationPolicy::default()
+            },
+            Pace::default(),
+        );
+        c.turn_seen = true;
+        let failed_at = STARTED_MS + 60_000;
+        let mut read = || Some(failure("f1", failed_at, 1));
+        let modes = TermModes::default();
+        let idle = |now, now_ms| Observed {
+            now,
+            now_ms,
+            at_empty_prompt: true,
+            working: false,
+            last_typed_ms: None,
+            clear_to_submit: true,
+        };
+        assert_eq!(
+            c.tick(idle(start, failed_at + 100), &modes, &mut read),
+            ContinueAction::Nothing
+        );
+        let typed_at = start + IDLE_SETTLE;
+        let typed_ms = failed_at + 2_000;
+        assert_eq!(
+            c.tick(idle(typed_at, typed_ms), &modes, &mut read),
+            ContinueAction::Type(CONTINUE_PROMPT.as_bytes().to_vec())
+        );
+        (c, typed_at, typed_ms)
+    }
+
+    #[test]
+    fn enter_is_withheld_when_the_person_typed_after_the_sentence_went_in() {
+        let (mut c, typed_at, typed_ms) = typed_and_awaiting_enter();
+        let modes = TermModes::default();
+        let mut read = || -> Option<TurnFailure> { panic!("nothing is read while Enter is due") };
+        // A keystroke lands between the sentence and its Enter: the composer now holds the
+        // person's text too, and submitting it is theirs to do.
+        let seen = Observed {
+            now: typed_at + ENTER_DELAY,
+            now_ms: typed_ms + 150,
+            at_empty_prompt: false,
+            working: false,
+            last_typed_ms: Some(typed_ms + 40),
+            clear_to_submit: true,
+        };
+        assert_eq!(c.tick(seen, &modes, &mut read), ContinueAction::Nothing);
+        // And it is not sent later either.
+        let later = Observed {
+            now: typed_at + Duration::from_secs(5),
+            now_ms: typed_ms + 5_000,
+            at_empty_prompt: false,
+            working: false,
+            last_typed_ms: Some(typed_ms + 40),
+            clear_to_submit: true,
+        };
+        assert_eq!(c.tick(later, &modes, &mut read), ContinueAction::Nothing);
+    }
+
+    #[test]
+    fn enter_is_withheld_when_a_question_or_menu_appeared_after_the_sentence_went_in() {
+        let (mut c, typed_at, typed_ms) = typed_and_awaiting_enter();
+        let modes = TermModes::default();
+        let mut read = || -> Option<TurnFailure> { panic!("nothing is read while Enter is due") };
+        // A limit menu drew in the gap: Enter would pick whatever it highlights.
+        let seen = Observed {
+            now: typed_at + ENTER_DELAY,
+            now_ms: typed_ms + 150,
+            at_empty_prompt: false,
+            working: false,
+            last_typed_ms: None,
+            clear_to_submit: false,
+        };
+        assert_eq!(c.tick(seen, &modes, &mut read), ContinueAction::Nothing);
+        let later = Observed {
+            now: typed_at + Duration::from_secs(5),
+            now_ms: typed_ms + 5_000,
+            at_empty_prompt: false,
+            working: false,
+            last_typed_ms: None,
+            clear_to_submit: true,
+        };
+        assert_eq!(c.tick(later, &modes, &mut read), ContinueAction::Nothing);
     }
 
     #[test]

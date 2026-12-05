@@ -1144,6 +1144,7 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
         .with_home_dir(home.clone())
         .with_rex_client(mock_rex.clone());
     let mut rx = state.subscribe();
+    let attach_host = state.host_id().clone();
     let (addr, handle) = spawn_test_server(state).await;
 
     // 1. GET /v1/projects discovers ~/src/vapor before any Rex session is open.
@@ -1249,6 +1250,7 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
     // 6. POST /v1/tasks/{id}/attach transitions task 1 to Working.
     let attach = AttachTaskRequest {
         pid: 9876,
+        host_id: Some(attach_host),
         session_id: SessionId("sess-task-1".into()),
         account_id: AccountId("claude:work".into()),
         rex_block: Some("rex-blk-1".into()),
@@ -1394,8 +1396,10 @@ async fn terminal_sessions_are_adopted_tracked_and_forgotten_when_they_end() {
     let mut rx = state.subscribe();
     let (addr, handle) = spawn_test_server(state.clone()).await;
 
+    let here = state.host_id().clone();
     let adopt = |session: &str, pid: u32| AdoptSessionRequest {
         pid,
+        host_id: Some(here.clone()),
         session_id: SessionId(session.into()),
         account_id: AccountId("claude:work".into()),
         provider: ProviderKind::Claude,
@@ -1503,7 +1507,60 @@ async fn terminal_sessions_are_adopted_tracked_and_forgotten_when_they_end() {
     assert!(matches!(rx.recv().await, Ok(PoolEvent::TaskRemoved { .. })));
     assert!(state.list_tasks().is_empty());
 
+    // A wrapper on another machine, or one that does not say where it runs, reports a pid
+    // that names nothing here. Its session is live however that number looks locally.
+    for (session, host) in [
+        ("sess-far", Some(HostId("another-machine".into()))),
+        ("sess-old", None),
+    ] {
+        let mut request = adopt(session, dead_pid);
+        request.host_id = host;
+        let (status, body) = http_request(
+            addr,
+            "POST",
+            "/v1/sessions/adopt",
+            Some(&serde_json::to_string(&request).unwrap()),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let task: TaskRecord = serde_json::from_str(&body).expect("parse adopted");
+        assert_eq!(task.pid, None, "{session}");
+    }
+    assert_eq!(state.reap_dead_tasks().await.unwrap(), 0);
+    assert_eq!(state.list_tasks().len(), 2);
+
     handle.abort();
+}
+
+#[tokio::test]
+async fn a_pid_taken_over_by_a_newer_process_is_settled_when_the_daemon_starts() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let here = state.host_id().clone();
+    let session = SessionId("sess-before-reboot".into());
+    let request = AdoptSessionRequest {
+        // This test process stands in for whatever now holds the wrapper's old number.
+        pid: std::process::id(),
+        host_id: Some(here),
+        session_id: session.clone(),
+        account_id: AccountId("claude:work".into()),
+        provider: ProviderKind::Claude,
+        cwd: "/work/acme-api".into(),
+        rex_session: None,
+        rex_block: None,
+    };
+    state.adopt_session(request.clone()).await.unwrap();
+
+    // Registered just now by a process that was already running: nothing to settle.
+    assert_eq!(state.reap_reused_pids().await.unwrap(), 0);
+    // The liveness sweep alone cannot tell: the number is alive.
+    assert_eq!(state.reap_dead_tasks().await.unwrap(), 0);
+    assert_eq!(state.list_tasks().len(), 1);
+
+    // The task was last heard from long before the process holding that number started
+    // (the machine restarted since): the session it stood for is gone.
+    state.backdate_task_for_test(&session, 3600);
+    assert_eq!(state.reap_reused_pids().await.unwrap(), 1);
+    assert!(state.list_tasks().is_empty());
 }
 
 #[tokio::test]

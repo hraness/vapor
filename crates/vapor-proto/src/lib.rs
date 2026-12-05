@@ -420,7 +420,12 @@ pub struct DispatchResponse {
 /// their own terminal so its status ("Needs you", working, ready) is tracked like a task.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdoptSessionRequest {
+    /// The wrapper's process id. Only meaningful on the machine named by `host_id`.
     pub pid: u32,
+    /// The installation the wrapper runs on. A daemon watches the process only when this
+    /// is its own installation; without it, or for another machine, the pid says nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<HostId>,
     pub session_id: SessionId,
     pub account_id: AccountId,
     pub provider: ProviderKind,
@@ -434,7 +439,11 @@ pub struct AdoptSessionRequest {
 /// Request payload for `POST /v1/tasks/{id}/attach`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachTaskRequest {
+    /// The wrapper's process id. Only meaningful on the machine named by `host_id`.
     pub pid: u32,
+    /// The installation the wrapper runs on; see [`AdoptSessionRequest::host_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<HostId>,
     pub session_id: SessionId,
     pub account_id: AccountId,
     #[serde(default)]

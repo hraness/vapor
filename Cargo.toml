@@ -49,6 +49,15 @@ rand_chacha = "0.9"
 # Faster local incremental link times on macOS/Linux while preserving full backtraces.
 debug = "line-tables-only"
 
+# The terminal parser and the routing core are the hot paths of the simulator and the
+# property tests; optimizing these two small zero-I/O crates keeps the test suite inside
+# its time budget. Debug assertions and overflow checks stay on.
+[profile.dev.package.vapor-vt]
+opt-level = 2
+
+[profile.dev.package.vapor-core]
+opt-level = 2
+
 [profile.release]
 # Keep the TLS/HTTP I/O shells small; retain speed optimization for the
 # budgeted routing and terminal parsing hot paths below.
