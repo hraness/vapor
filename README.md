@@ -40,7 +40,7 @@ Vapor pools your local **Claude Code**, **Codex**, and **Antigravity** accounts 
 
 Paired with [Rex](https://www.superlogical.com/rex), `vapor dispatch` routes prompts into the right repository, window bucket (`ci`, `ui`, `auth`, `main`), and calm 2-pane splits while publishing live `OSC 7501` status. Subscription routing stays completely loosely coupled so `vapor claude`, `vapor codex`, `vapor agy`, the Pool TUI (`vapor`), and [`Vapor.app`](https://github.com/hraness/vapor-mac) work in Ghostty, Kitty, iTerm2, or any POSIX terminal.
 
-Your provider credentials stay in their native local directories (`~/.claude`, `~/.codex`, `~/.gemini/antigravity-cli`, or `~/.config/vapor/profiles/*`). Local Vapor is free, MIT-licensed, requires no account, and collects zero telemetry. Optional Vapor Pro adds authenticated Cloud Relay access for $10/month.
+Your provider credentials stay in their native local directories (`~/.claude`, `~/.codex`, `~/.gemini/antigravity-cli`, or `~/.config/vapor/profiles/*`). Local Vapor is free, source-available under FSL-1.1-MIT, requires no account, and collects zero telemetry. Optional Vapor Pro adds authenticated Cloud Relay access for $10/month.
 
 ## Why Vapor
 
@@ -201,4 +201,4 @@ python3 docs/diagrams/generate.py
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+[FSL-1.1-MIT](LICENSE) (Functional Source License, MIT future license). You may use, modify, and redistribute Vapor for any purpose other than a competing commercial product or service. Each release becomes available under MIT two years after it ships.
