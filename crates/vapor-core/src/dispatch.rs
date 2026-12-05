@@ -1,7 +1,9 @@
 //! Pure, zero-I/O deterministic task router for self-organizing Rex dispatch.
 
 use serde::{Deserialize, Serialize};
-use vapor_proto::ProjectInfo;
+use vapor_proto::{ProjectInfo, ProviderKind};
+
+use crate::routing_config::{RouteOverride, RoutingConfig};
 
 /// Default maximum number of panes (blocks) allowed in a single Rex window before
 /// spilling into a new window (`<bucket>-2`, `<bucket>-3`, ...).
@@ -61,6 +63,25 @@ pub struct RoutePlan {
     pub placement: RoutePlacement,
 }
 
+/// Logical routing target before Rex placement adds any numbered spill suffix.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteIntent {
+    project: String,
+    cwd: String,
+    session_label: String,
+    window_label: String,
+    pane_label: String,
+}
+
+/// Declarative result retaining the logical target for safe plugin composition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDispatch {
+    pub plan: RoutePlan,
+    pub intent: RouteIntent,
+    pub provider: ProviderKind,
+    pub max_panes_per_window: usize,
+}
+
 /// Deterministically routes a user prompt into a Rex session, window bucket, and pane placement.
 ///
 /// Routing rules:
@@ -85,7 +106,65 @@ pub fn route_dispatch(
     default_cwd: &str,
     max_panes_per_window: usize,
 ) -> RoutePlan {
-    let cap = max_panes_per_window.max(1);
+    route_dispatch_with_config(
+        prompt,
+        explicit_project,
+        explicit_cwd,
+        None,
+        known_projects,
+        rex_sessions,
+        default_cwd,
+        max_panes_per_window,
+        &RoutingConfig::default(),
+    )
+}
+
+/// Deterministically routes a prompt using declarative [`RoutingConfig`] custom buckets,
+/// pane caps, and ordered [`crate::RoutingRule`] overrides.
+#[allow(clippy::too_many_arguments)]
+pub fn route_dispatch_with_config(
+    prompt: &str,
+    explicit_project: Option<&str>,
+    explicit_cwd: Option<&str>,
+    provider: Option<ProviderKind>,
+    known_projects: &[ProjectInfo],
+    rex_sessions: &[RexSessionInfo],
+    default_cwd: &str,
+    max_panes_per_window: usize,
+    config: &RoutingConfig,
+) -> RoutePlan {
+    resolve_dispatch_with_config(
+        prompt,
+        explicit_project,
+        explicit_cwd,
+        provider,
+        known_projects,
+        rex_sessions,
+        default_cwd,
+        max_panes_per_window,
+        config,
+    )
+    .plan
+}
+
+/// Like [`route_dispatch_with_config`], also returning the effective provider override
+/// from the matched rule or defaults, and the effective pane cap for later plugins.
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_dispatch_with_config(
+    prompt: &str,
+    explicit_project: Option<&str>,
+    explicit_cwd: Option<&str>,
+    provider: Option<ProviderKind>,
+    known_projects: &[ProjectInfo],
+    rex_sessions: &[RexSessionInfo],
+    default_cwd: &str,
+    max_panes_per_window: usize,
+    config: &RoutingConfig,
+) -> ResolvedDispatch {
+    let mut cap = config
+        .max_panes_per_window
+        .unwrap_or(max_panes_per_window)
+        .max(1);
     let (at_project, prompt_body) = extract_at_project(prompt);
 
     let (project, cwd) = resolve_project_and_cwd(
@@ -98,29 +177,142 @@ pub fn route_dispatch(
         default_cwd,
     );
 
-    let base_window = classify_window_bucket(prompt_body);
+    let base_window = classify_window_bucket_with_config(prompt_body, config);
     let pane_label = make_pane_slug(prompt_body);
+    // Apply policy to the requested bucket before computing live placement; a
+    // spill suffix in one session must not become the bucket in another session.
+    let mut intent = RouteIntent {
+        project: project.clone(),
+        cwd: cwd.clone(),
+        session_label: project.clone(),
+        window_label: base_window,
+        pane_label,
+    };
+    let mut provider = provider
+        .or(config.default_provider)
+        .unwrap_or(ProviderKind::Claude);
+    if let Some(rule) = config.matching_rule(&project, &cwd, prompt, Some(provider)) {
+        let overrides = rule.to_route_override();
+        provider = overrides.provider.unwrap_or(provider);
+        cap = overrides.max_panes_per_window.unwrap_or(cap).max(1);
+        intent = override_route_intent(intent, &overrides);
+    }
+    let plan = apply_route_override(intent.clone(), &RouteOverride::default(), rex_sessions, cap);
+    ResolvedDispatch {
+        plan,
+        intent,
+        provider,
+        max_panes_per_window: cap,
+    }
+}
 
-    let matching_session = find_matching_session(&project, rex_sessions);
+/// Applies sanitized [`RouteOverride`] fields on top of `base` and recalculates
+/// [`RoutePlacement`] safely against live `rex_sessions`.
+pub fn apply_route_override(
+    base: RouteIntent,
+    override_fields: &RouteOverride,
+    rex_sessions: &[RexSessionInfo],
+    max_panes: usize,
+) -> RoutePlan {
+    let cap = override_fields
+        .max_panes_per_window
+        .unwrap_or(max_panes)
+        .max(1);
+
+    let intent = override_route_intent(base, override_fields);
+    compute_route_plan(
+        intent.project,
+        intent.cwd,
+        intent.session_label,
+        intent.window_label,
+        intent.pane_label,
+        rex_sessions,
+        cap,
+    )
+}
+
+fn override_route_intent(base: RouteIntent, override_fields: &RouteOverride) -> RouteIntent {
+    let project_overridden = override_fields.project.is_some();
+    let project = override_fields
+        .project
+        .as_deref()
+        .map(sanitize_label)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(base.project);
+
+    let cwd = override_fields
+        .cwd
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or(base.cwd);
+
+    let session_target = override_fields
+        .session_label
+        .as_deref()
+        .map(sanitize_label)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if project_overridden {
+                project.clone()
+            } else {
+                base.session_label
+            }
+        });
+
+    let window_target = override_fields
+        .window_label
+        .as_deref()
+        .map(sanitize_label)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(base.window_label);
+
+    let pane_label = override_fields
+        .pane_label
+        .as_deref()
+        .map(sanitize_pane_label)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(base.pane_label);
+
+    RouteIntent {
+        project,
+        cwd,
+        session_label: session_target,
+        window_label: window_target,
+        pane_label,
+    }
+}
+
+fn compute_route_plan(
+    project: String,
+    cwd: String,
+    session_target: String,
+    base_window: String,
+    pane_label: String,
+    rex_sessions: &[RexSessionInfo],
+    cap: usize,
+) -> RoutePlan {
+    let matching_session = find_matching_session(&session_target, rex_sessions);
     let Some(session) = matching_session else {
         return RoutePlan {
-            session_label: project.clone(),
             project,
             cwd,
-            window_label: base_window.to_string(),
+            session_label: session_target,
+            window_label: base_window,
             pane_label,
             placement: RoutePlacement::NewSession,
         };
     };
 
-    if let Some(window) = find_splittable_window(session, base_window, cap)
+    if let Some(window) = find_splittable_window(session, &base_window, cap)
         && let Some(anchor_block_id) = window.block_ids.last().cloned()
     {
         let window_label = window
             .label
             .clone()
             .filter(|l| !l.trim().is_empty())
-            .unwrap_or_else(|| base_window.to_string());
+            .unwrap_or(base_window);
         return RoutePlan {
             project,
             cwd,
@@ -135,7 +327,7 @@ pub fn route_dispatch(
         };
     }
 
-    let window_label = next_available_window_label(session, base_window);
+    let window_label = next_available_window_label(session, &base_window);
     RoutePlan {
         project,
         cwd,
@@ -329,6 +521,36 @@ pub fn classify_window_bucket(prompt: &str) -> &'static str {
     "main"
 }
 
+/// Classifies the prompt into a Rex window bucket, checking custom `config.buckets`
+/// (in deterministic `BTreeMap` order) before built-in `ci`/`ui`/`auth`/`main`.
+pub fn classify_window_bucket_with_config(prompt: &str, config: &RoutingConfig) -> String {
+    if !config.buckets.is_empty() {
+        let tokens = tokenize_alnum(prompt);
+        let prompt_lower = prompt.to_ascii_lowercase();
+        for (bucket_name, keywords) in &config.buckets {
+            let clean_bucket = sanitize_label(bucket_name);
+            if clean_bucket.is_empty() {
+                continue;
+            }
+            let matched = keywords.iter().any(|kw| {
+                let needle = kw.trim().to_ascii_lowercase();
+                if needle.is_empty() {
+                    return false;
+                }
+                if needle.chars().all(|c| c.is_ascii_alphanumeric()) {
+                    tokens.iter().any(|tok| tok == &needle)
+                } else {
+                    prompt_lower.contains(&needle)
+                }
+            });
+            if matched {
+                return clean_bucket;
+            }
+        }
+    }
+    classify_window_bucket(prompt).to_string()
+}
+
 /// Builds a concise 2-3 word lowercase hyphenated pane slug (max 28 chars, fallback `"task"`).
 pub fn make_pane_slug(prompt: &str) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(3);
@@ -440,6 +662,9 @@ fn sanitize_label(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut prev_dash = false;
     for c in input.chars() {
+        if out.len() >= 64 {
+            break;
+        }
         if c.is_ascii_alphanumeric() {
             out.push(c.to_ascii_lowercase());
             prev_dash = false;
@@ -449,6 +674,16 @@ fn sanitize_label(input: &str) -> String {
         }
     }
     out.trim_end_matches('-').to_string()
+}
+
+fn sanitize_pane_label(input: &str) -> String {
+    let cleaned = sanitize_label(input);
+    if cleaned.len() <= MAX_PANE_SLUG_LEN {
+        return cleaned;
+    }
+    cleaned[..MAX_PANE_SLUG_LEN]
+        .trim_end_matches('-')
+        .to_string()
 }
 
 fn trim_trailing_slash(path: &str) -> &str {
@@ -775,26 +1010,38 @@ mod tests {
                     None
                 };
 
-                let plan = route_dispatch(
-                    prompt,
-                    explicit_project,
-                    explicit_cwd,
-                    &known_projects,
-                    &sessions,
-                    "/Users/dev",
-                    max_panes,
-                );
+                let config = if seed.is_multiple_of(2) {
+                    RoutingConfig {
+                        max_panes_per_window: Some(max_panes),
+                        buckets: [("release".into(), vec!["release".into()])].into(),
+                        rules: vec![crate::RoutingRule {
+                            prompt_contains: vec!["auth".into()],
+                            set_window: Some("security".into()),
+                            set_session: Some("ops".into()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }
+                } else {
+                    RoutingConfig::default()
+                };
+                let route = || {
+                    route_dispatch_with_config(
+                        prompt,
+                        explicit_project,
+                        explicit_cwd,
+                        None,
+                        &known_projects,
+                        &sessions,
+                        "/Users/dev",
+                        max_panes,
+                        &config,
+                    )
+                };
+                let plan = route();
 
-                // Determinism check: identical inputs produce identical output.
-                let plan_repeat = route_dispatch(
-                    prompt,
-                    explicit_project,
-                    explicit_cwd,
-                    &known_projects,
-                    &sessions,
-                    "/Users/dev",
-                    max_panes,
-                );
+                // Determinism check covers configured and default routing.
+                let plan_repeat = route();
                 assert_eq!(
                     plan, plan_repeat,
                     "seed {seed}: route_dispatch must be pure"
@@ -898,5 +1145,270 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn custom_buckets_take_precedence_over_builtin_buckets() {
+        let cfg = RoutingConfig::parse_toml(
+            r#"
+            [buckets]
+            deploy = ["release", "k8s"]
+            "#,
+        )
+        .expect("parse config");
+
+        let projects = vec![proj("vapor", "/Users/dev/src/vapor", false)];
+        let plan = route_dispatch_with_config(
+            "@vapor cut release for k8s",
+            None,
+            None,
+            None,
+            &projects,
+            &[],
+            "/Users/dev",
+            2,
+            &cfg,
+        );
+        // "release" would normally route to built-in "ci", but custom "deploy" wins.
+        assert_eq!(plan.window_label, "deploy");
+    }
+
+    #[test]
+    fn config_rules_override_window_pane_provider_and_pane_cap() {
+        let cfg = RoutingConfig::parse_toml(
+            r#"
+            max_panes_per_window = 3
+
+            [[rules]]
+            project = "vapor"
+            prompt_contains = ["migration"]
+            set_window = "DB_Ops!!"
+            set_pane = "Run_Super_Long_Migration_Script_Name_Over_Limit"
+            set_provider = "codex"
+            max_panes_per_window = 1
+            "#,
+        )
+        .expect("parse config");
+
+        let projects = vec![proj("vapor", "/Users/dev/src/vapor", true)];
+        let sessions = vec![RexSessionInfo {
+            id: "sess-vapor".to_string(),
+            label: "vapor".to_string(),
+            cwd: Some("/Users/dev/src/vapor".to_string()),
+            windows: vec![RexWindowInfo {
+                id: "win-db".to_string(),
+                label: Some("db-ops".to_string()),
+                block_ids: vec!["blk-1".to_string()],
+            }],
+        }];
+
+        let resolved = resolve_dispatch_with_config(
+            "@vapor apply schema migration",
+            None,
+            None,
+            Some(ProviderKind::Claude),
+            &projects,
+            &sessions,
+            "/Users/dev",
+            2,
+            &cfg,
+        );
+
+        assert_eq!(resolved.provider, ProviderKind::Codex);
+        let plan = resolved.plan;
+        // Rule max_panes_per_window = 1 forces spill to db-ops-2 instead of splitting win-db.
+        assert_eq!(plan.window_label, "db-ops-2");
+        assert_eq!(
+            plan.placement,
+            RoutePlacement::NewWindow {
+                session_id: "sess-vapor".to_string(),
+            }
+        );
+        // Pane label is sanitized and truncated <= MAX_PANE_SLUG_LEN.
+        assert!(plan.pane_label.len() <= MAX_PANE_SLUG_LEN);
+        assert!(!plan.pane_label.ends_with('-'));
+        assert!(
+            plan.pane_label
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+        );
+    }
+
+    #[test]
+    fn apply_route_override_sanitizes_labels_and_recalculates_placement() {
+        let sessions = vec![
+            RexSessionInfo {
+                id: "sess-vapor".to_string(),
+                label: "vapor".to_string(),
+                cwd: Some("/Users/dev/src/vapor".to_string()),
+                windows: vec![RexWindowInfo {
+                    id: "win-main".to_string(),
+                    label: Some("main".to_string()),
+                    block_ids: vec!["blk-1".to_string()],
+                }],
+            },
+            RexSessionInfo {
+                id: "sess-ops".to_string(),
+                label: "ops".to_string(),
+                cwd: Some("/Users/dev/src/ops".to_string()),
+                windows: vec![RexWindowInfo {
+                    id: "win-deploy".to_string(),
+                    label: Some("deploy".to_string()),
+                    block_ids: vec!["blk-9".to_string()],
+                }],
+            },
+        ];
+
+        let base = RouteIntent {
+            project: "vapor".to_string(),
+            cwd: "/Users/dev/src/vapor".to_string(),
+            session_label: "vapor".to_string(),
+            window_label: "main".to_string(),
+            pane_label: "task".to_string(),
+        };
+
+        // Redirect into existing "ops" session and "deploy" window -> recalculates SplitBlock on win-deploy.
+        let redirected = apply_route_override(
+            base.clone(),
+            &RouteOverride {
+                session_label: Some("OPS!!!".to_string()),
+                window_label: Some("Deploy".to_string()),
+                pane_label: Some("Ship Release #42".to_string()),
+                ..Default::default()
+            },
+            &sessions,
+            2,
+        );
+        assert_eq!(redirected.session_label, "ops");
+        assert_eq!(redirected.window_label, "deploy");
+        assert_eq!(redirected.pane_label, "ship-release-42");
+        assert_eq!(
+            redirected.placement,
+            RoutePlacement::SplitBlock {
+                session_id: "sess-ops".to_string(),
+                window_id: "win-deploy".to_string(),
+                anchor_block_id: "blk-9".to_string(),
+            }
+        );
+
+        // Redirect into a brand-new session -> recalculates to NewSession.
+        let new_sess = apply_route_override(
+            base,
+            &RouteOverride {
+                session_label: Some("brand_new".to_string()),
+                ..Default::default()
+            },
+            &sessions,
+            2,
+        );
+        assert_eq!(new_sess.session_label, "brand-new");
+        assert_eq!(new_sess.placement, RoutePlacement::NewSession);
+    }
+    #[test]
+    fn pane_only_override_keeps_spill_label_and_effective_rule_cap() {
+        let sessions = vec![RexSessionInfo {
+            id: "session".into(),
+            label: "vapor".into(),
+            cwd: None,
+            windows: vec![RexWindowInfo {
+                id: "win".into(),
+                label: Some("ci".into()),
+                block_ids: vec!["block".into()],
+            }],
+        }];
+        let config = RoutingConfig {
+            rules: vec![crate::RoutingRule {
+                set_pane: Some("ship".into()),
+                max_panes_per_window: Some(1),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let plan = route_dispatch_with_config(
+            "build",
+            Some("vapor"),
+            None,
+            None,
+            &[],
+            &sessions,
+            "/home/dev",
+            2,
+            &config,
+        );
+        assert_eq!(plan.window_label, "ci-2");
+        assert_eq!(plan.pane_label, "ship");
+        assert!(matches!(plan.placement, RoutePlacement::NewWindow { .. }));
+    }
+
+    #[test]
+    fn omitted_provider_matches_the_actual_claude_default() {
+        let config = RoutingConfig {
+            rules: vec![crate::RoutingRule {
+                provider: Some(ProviderKind::Claude),
+                set_window: Some("review".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let plan = route_dispatch_with_config(
+            "build",
+            None,
+            None,
+            None,
+            &[],
+            &[],
+            "/home/dev",
+            2,
+            &config,
+        );
+        assert_eq!(plan.window_label, "review");
+    }
+
+    #[test]
+    fn session_override_reuses_the_requested_bucket_before_spilling() {
+        let sessions = vec![
+            RexSessionInfo {
+                id: "original".into(),
+                label: "vapor".into(),
+                cwd: None,
+                windows: vec![RexWindowInfo {
+                    id: "original-ci".into(),
+                    label: Some("ci".into()),
+                    block_ids: vec!["a".into(), "b".into()],
+                }],
+            },
+            RexSessionInfo {
+                id: "target".into(),
+                label: "ops".into(),
+                cwd: None,
+                windows: vec![RexWindowInfo {
+                    id: "target-ci".into(),
+                    label: Some("ci".into()),
+                    block_ids: vec!["c".into()],
+                }],
+            },
+        ];
+        let config = RoutingConfig {
+            rules: vec![crate::RoutingRule {
+                set_session: Some("ops".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let plan = route_dispatch_with_config(
+            "build",
+            Some("vapor"),
+            None,
+            None,
+            &[],
+            &sessions,
+            "/home/dev",
+            2,
+            &config,
+        );
+        assert_eq!(plan.window_label, "ci");
+        assert!(
+            matches!(plan.placement, RoutePlacement::SplitBlock { ref window_id, .. } if window_id == "target-ci")
+        );
     }
 }

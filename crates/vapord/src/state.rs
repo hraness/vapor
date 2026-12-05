@@ -1,16 +1,18 @@
 //! Shared daemon state, atomic JSON persistence, lease reaper, and reset-hook dispatch.
 
 use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock, broadcast};
 use vapor_core::{
-    DEFAULT_MAX_PANES_PER_WINDOW, PoolLedger, RemoveAccountError, RexSessionInfo, RoutePlacement,
-    RoutingPolicy, extract_at_project, route_dispatch,
+    DEFAULT_MAX_PANES_PER_WINDOW, PoolLedger, RemoveAccountError, RexSessionInfo, RouteOverride,
+    RoutePlacement, RoutePlan, RoutingConfig, RoutingPolicy, apply_route_override,
+    extract_at_project, resolve_dispatch_with_config,
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AttachTaskRequest,
@@ -25,10 +27,99 @@ use crate::tasks::{TaskStore, save_tasks_atomic};
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const CODEX_CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
+const ROUTE_DISPATCH_PLUGIN_TIMEOUT: Duration = Duration::from_millis(1500);
+const SELECT_ACCOUNT_PLUGIN_TIMEOUT: Duration = Duration::from_millis(1000);
 const MAX_SCANNED_PROJECTS: usize = 200;
 const MAX_LISTED_PROJECTS: usize = 25;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 static TASK_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Runtime summary returned by `GET /v1/routing`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoutingStatus {
+    pub config_path: Option<String>,
+    pub rule_count: usize,
+    pub bucket_count: usize,
+    pub route_dispatch_plugin: Option<String>,
+    pub select_account_plugin: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RouteDispatchPluginRequest<'a> {
+    action: &'static str,
+    prompt: &'a str,
+    explicit_project: Option<&'a str>,
+    explicit_cwd: Option<&'a str>,
+    provider: ProviderKind,
+    known_projects: &'a [ProjectInfo],
+    rex_sessions: &'a [RexSessionInfo],
+    accounts: &'a [AccountRecord],
+    default_plan: &'a RoutePlan,
+}
+
+#[derive(Serialize)]
+struct SelectAccountPluginRequest<'a> {
+    action: &'static str,
+    request: &'a AcquireLeaseRequest,
+    accounts: &'a [AccountRecord],
+}
+
+#[derive(Deserialize)]
+struct SelectAccountPluginResponse {
+    #[serde(default)]
+    account_id: Option<String>,
+}
+
+/// Loads declarative routing configuration from `<home>/.config/vapor/routing.toml`
+/// (falling back to `routing.json`). Fails open to `RoutingConfig::default()` if absent or malformed.
+pub fn load_routing_config(home_dir: &Path) -> (Option<PathBuf>, RoutingConfig) {
+    let config_dir = home_dir.join(".config").join("vapor");
+    let toml_path = config_dir.join("routing.toml");
+    let json_path = config_dir.join("routing.json");
+
+    let (path, is_toml) = if toml_path.is_file() {
+        (toml_path, true)
+    } else if json_path.is_file() {
+        (json_path, false)
+    } else {
+        return (None, RoutingConfig::default());
+    };
+
+    let read_config = || -> io::Result<String> {
+        let file = std::fs::File::open(&path)?;
+        let mut raw = String::new();
+        file.take((vapor_core::routing_config::MAX_ROUTING_CONFIG_BYTES + 1) as u64)
+            .read_to_string(&mut raw)?;
+        Ok(raw)
+    };
+    let raw = match read_config() {
+        Ok(raw) => raw,
+        Err(err) => {
+            eprintln!(
+                "vapord: routing: failed reading {} (failing open to defaults): {err}",
+                path.display()
+            );
+            return (Some(path), RoutingConfig::default());
+        }
+    };
+
+    let parsed = if is_toml {
+        RoutingConfig::parse_toml(&raw)
+    } else {
+        RoutingConfig::parse_json(&raw)
+    };
+
+    match parsed {
+        Ok(cfg) => (Some(path), cfg),
+        Err(err) => {
+            eprintln!(
+                "vapord: routing: malformed config {} (failing open to defaults): {err}",
+                path.display()
+            );
+            (Some(path), RoutingConfig::default())
+        }
+    }
+}
 
 fn default_home_dir() -> PathBuf {
     std::env::var_os("HOME")
@@ -355,17 +446,89 @@ impl DaemonState {
             .unwrap_or_default();
         let known_projects = merge_projects_with_rex(scanned, &rex_sessions);
 
-        let plan = route_dispatch(
+        let (_, mut routing_config) = load_routing_config(&home);
+        for rule in &mut routing_config.rules {
+            if rule
+                .set_cwd
+                .as_deref()
+                .is_some_and(|cwd| !Path::new(cwd.trim()).is_dir())
+            {
+                eprintln!(
+                    "vapord: routing rule returned an unavailable cwd; ignoring cwd override"
+                );
+                rule.set_cwd = None;
+            }
+        }
+        let resolved = resolve_dispatch_with_config(
             &prompt,
             req.project.as_deref(),
             validated_cwd,
+            req.provider,
             &known_projects,
             &rex_sessions,
             &default_cwd,
             DEFAULT_MAX_PANES_PER_WINDOW,
+            &routing_config,
         );
 
-        let provider = req.provider.unwrap_or(ProviderKind::Claude);
+        let mut plan = resolved.plan;
+        let mut provider = resolved.provider;
+
+        if self
+            .inner
+            .plugins
+            .active_capability_plugin("route_dispatch")
+            .is_some()
+        {
+            let accounts = self.snapshot().await.accounts;
+            let plugin_req = RouteDispatchPluginRequest {
+                action: "route_dispatch",
+                prompt: &prompt,
+                explicit_project: req.project.as_deref(),
+                explicit_cwd: validated_cwd,
+                provider,
+                known_projects: &known_projects,
+                rex_sessions: &rex_sessions,
+                accounts: &accounts,
+                default_plan: &plan,
+            };
+            match self
+                .inner
+                .plugins
+                .invoke_json_action::<_, RouteOverride>(
+                    "route_dispatch",
+                    &plugin_req,
+                    Some(ROUTE_DISPATCH_PLUGIN_TIMEOUT),
+                )
+                .await
+            {
+                Some(Ok((plugin_name, mut resp))) => {
+                    if let Some(ref override_cwd) = resp.cwd
+                        && !Path::new(override_cwd.trim()).is_dir()
+                    {
+                        eprintln!(
+                            "vapord: route_dispatch plugin '{plugin_name}' returned unavailable cwd; ignoring cwd override"
+                        );
+                        resp.cwd = None;
+                    }
+                    plan = apply_route_override(
+                        resolved.intent,
+                        &resp,
+                        &rex_sessions,
+                        resolved.max_panes_per_window,
+                    );
+                    if let Some(override_provider) = resp.provider {
+                        provider = override_provider;
+                    }
+                }
+                Some(Err(err)) => {
+                    eprintln!(
+                        "vapord: route_dispatch plugin failed (failing open to default_plan): {err}"
+                    );
+                }
+                None => {}
+            }
+        }
         let now = Self::now_secs();
         let seq = TASK_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
         let task_id = format!("task-{now}-{seq}");
@@ -576,6 +739,25 @@ impl DaemonState {
     /// Lists all discovered plugins as public `PluginInfo` summaries.
     pub fn list_plugins(&self) -> Vec<PluginInfo> {
         self.inner.plugins.list_info()
+    }
+
+    /// Returns active declarative routing config summary and routing capability plugins.
+    pub fn routing_status(&self) -> RoutingStatus {
+        let home = self.effective_home_dir();
+        let (config_path, config) = load_routing_config(&home);
+        RoutingStatus {
+            config_path: config_path.map(|p| p.display().to_string()),
+            rule_count: config.rules.len(),
+            bucket_count: config.buckets.len(),
+            route_dispatch_plugin: self
+                .inner
+                .plugins
+                .active_capability_plugin("route_dispatch"),
+            select_account_plugin: self
+                .inner
+                .plugins
+                .active_capability_plugin("select_account"),
+        }
     }
 
     /// Invokes a named hook plugin once with a sample `PoolEvent::Snapshot` payload.
@@ -978,10 +1160,49 @@ impl DaemonState {
 
     /// Attempts to acquire a lease matching `req`, persisting and broadcasting on success.
     pub async fn acquire_lease(&self, req: AcquireLeaseRequest) -> io::Result<Option<Lease>> {
+        let preferred_account = if self
+            .inner
+            .plugins
+            .active_capability_plugin("select_account")
+            .is_some()
+        {
+            let accounts = self.snapshot().await.accounts;
+            let plugin_req = SelectAccountPluginRequest {
+                action: "select_account",
+                request: &req,
+                accounts: &accounts,
+            };
+            match self
+                .inner
+                .plugins
+                .invoke_json_action::<_, SelectAccountPluginResponse>(
+                    "select_account",
+                    &plugin_req,
+                    Some(SELECT_ACCOUNT_PLUGIN_TIMEOUT),
+                )
+                .await
+            {
+                Some(Ok((_, resp))) => resp
+                    .account_id
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .map(AccountId),
+                Some(Err(err)) => {
+                    eprintln!(
+                        "vapord: select_account plugin failed (failing open to default ranking): {err}"
+                    );
+                    None
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
         let now = Self::now_secs();
         let lease = {
             let mut ledger = self.inner.ledger.write().await;
-            ledger.acquire(&req, now, &self.inner.policy)
+            ledger.acquire_with_preferred(&req, now, &self.inner.policy, preferred_account.as_ref())
         };
 
         if let Some(ref lease) = lease {

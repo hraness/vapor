@@ -27,11 +27,20 @@ fn arb_window(id_prefix: String) -> impl Strategy<Value = RexWindowInfo> {
 
 fn arb_session(idx: usize) -> impl Strategy<Value = RexSessionInfo> {
     let prefix = format!("s{idx}");
-    prop::collection::vec(arb_window(prefix), 0..=4).prop_map(move |windows| RexSessionInfo {
-        id: format!("sess-{idx}"),
-        label: format!("proj-{idx}"),
-        cwd: Some(format!("/Users/dev/src/proj-{idx}")),
-        windows,
+    prop::collection::vec(arb_window(prefix.clone()), 0..=4).prop_map(move |mut windows| {
+        // Rex IDs identify one live object; generated windows must preserve that contract.
+        for (window_index, window) in windows.iter_mut().enumerate() {
+            window.id = format!("{prefix}-win-{window_index}");
+            for (block_index, block) in window.block_ids.iter_mut().enumerate() {
+                *block = format!("{prefix}-win-{window_index}-blk-{block_index}");
+            }
+        }
+        RexSessionInfo {
+            id: format!("sess-{idx}"),
+            label: format!("proj-{idx}"),
+            cwd: Some(format!("/Users/dev/src/proj-{idx}")),
+            windows,
+        }
     })
 }
 
@@ -121,6 +130,48 @@ proptest! {
                 win.block_ids.contains(anchor_block_id),
                 "SplitBlock anchor must exist in target window"
             );
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    #[test]
+    fn routing_config_parsers_never_panic(raw in ".{0,2048}") {
+        let _ = vapor_core::RoutingConfig::parse_toml(&raw);
+        let _ = vapor_core::RoutingConfig::parse_json(&raw);
+    }
+
+    #[test]
+    fn configured_dispatch_preserves_live_placement_and_label_bounds(
+        prompt in ".{0,120}",
+        label in ".{0,120}",
+        cap in 1usize..=5usize,
+        sessions in (0usize..=4usize).prop_flat_map(|n| {
+            (0..n).map(arb_session).collect::<Vec<_>>()
+        }),
+    ) {
+        let config = vapor_core::RoutingConfig {
+            rules: vec![vapor_core::RoutingRule {
+                set_session: Some("proj-0".into()),
+                set_window: Some(label.clone()),
+                set_pane: Some(label),
+                max_panes_per_window: Some(cap),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let plan = vapor_core::route_dispatch_with_config(
+            &prompt, None, None, None, &[], &sessions, "/home/dev", 2, &config,
+        );
+        prop_assert!(!plan.pane_label.is_empty());
+        prop_assert!(plan.pane_label.len() <= 28);
+        if let RoutePlacement::SplitBlock { session_id, window_id, anchor_block_id } = &plan.placement {
+            let session = sessions.iter().find(|s| s.id == *session_id).unwrap();
+            let window = session.windows.iter().find(|w| w.id == *window_id).unwrap();
+            prop_assert!(window.block_ids.len() < cap);
+            prop_assert!(window.block_ids.contains(anchor_block_id));
         }
     }
 }

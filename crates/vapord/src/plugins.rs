@@ -1,19 +1,21 @@
 //! Lifecycle plugin manifest loader, observer dispatcher, and capability action router.
 
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::process::Command;
+use tokio::process::{Child, Command};
 use tokio::sync::Semaphore;
 use vapor_proto::{PluginActionRequest, PluginActionResponse, PluginInfo, PoolEvent};
 
 const DEFAULT_MODE: &str = "hook";
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_MAX_CONCURRENCY: usize = 1;
+const MAX_HOOK_OUTPUT_BYTES: u64 = 1024 * 1024;
 
 /// Parsed plugin manifest loaded from `plugin.toml` or `plugin.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -661,6 +663,12 @@ impl PluginRegistry {
             .map(|entry| &entry.manifest)
     }
 
+    /// Returns the name of the first enabled `"hook"` plugin declaring `capability`.
+    pub fn active_capability_plugin(&self, capability: &str) -> Option<String> {
+        self.capability_provider(capability)
+            .map(|manifest| manifest.name.clone())
+    }
+
     /// Non-blocking fan-out of a `PoolEvent` to all enabled `"hook"` plugins subscribed
     /// to `event.event_name()` or `"*"`.
     pub fn dispatch_event(&self, event: &PoolEvent) {
@@ -739,6 +747,24 @@ impl PluginRegistry {
         capability: &str,
         request: &PluginActionRequest,
     ) -> Result<(String, PluginActionResponse), String> {
+        match self.invoke_json_action(capability, request, None).await {
+            Some(result) => result,
+            None => Err(format!(
+                "no enabled hook plugin provides capability '{capability}'"
+            )),
+        }
+    }
+
+    /// Invokes the first enabled `"hook"` plugin providing `capability` with an arbitrary
+    /// JSON request/response pair and an optional upper timeout clamp.
+    ///
+    /// Returns `None` if no enabled `"hook"` plugin declares `capability`.
+    pub async fn invoke_json_action<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        capability: &str,
+        request: &Req,
+        max_timeout: Option<Duration>,
+    ) -> Option<Result<(String, Resp), String>> {
         let entry = self
             .entries
             .iter()
@@ -747,42 +773,66 @@ impl PluginRegistry {
                     && entry.manifest.mode == "hook"
                     && entry.manifest.capabilities.iter().any(|c| c == capability)
             })
-            .cloned()
-            .ok_or_else(|| format!("no enabled hook plugin provides capability '{capability}'"))?;
+            .cloned()?;
 
-        let payload = serde_json::to_string(request)
-            .map_err(|err| format!("failed serializing plugin action request: {err}"))?;
+        let payload = match serde_json::to_string(request) {
+            Ok(json) => json,
+            Err(err) => {
+                return Some(Err(format!(
+                    "failed serializing plugin action request: {err}"
+                )));
+            }
+        };
 
-        let _permit = entry
-            .semaphore
-            .acquire_owned()
-            .await
-            .map_err(|_| format!("plugin '{}' semaphore closed", entry.manifest.name))?;
+        let manifest_timeout = Duration::from_secs(entry.manifest.timeout_secs.max(1));
+        let timeout = match max_timeout {
+            Some(limit) => manifest_timeout.min(limit.max(Duration::from_millis(1))),
+            None => manifest_timeout,
+        };
+        let deadline = tokio::time::Instant::now() + timeout;
+        let _permit = match tokio::time::timeout_at(
+            deadline,
+            entry.semaphore.clone().acquire_owned(),
+        )
+        .await
+        {
+            Ok(Ok(permit)) => permit,
+            Ok(Err(_)) => {
+                return Some(Err(format!(
+                    "plugin '{}' semaphore closed",
+                    entry.manifest.name
+                )));
+            }
+            Err(_) => {
+                return Some(Err(format!(
+                    "plugin '{}' timed out waiting for a slot",
+                    entry.manifest.name
+                )));
+            }
+        };
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let output = match run_hook_process_with_timeout(&entry.manifest, &payload, remaining).await
+        {
+            Ok(out) => out,
+            Err(err) => return Some(Err(err)),
+        };
 
-        let output = run_hook_process(&entry.manifest, &payload).await?;
         if !output.status.success() {
-            let stderr = output.stderr.trim();
-            return if stderr.is_empty() {
-                Err(format!(
-                    "plugin '{}' exited with {}",
-                    entry.manifest.name, output.status
-                ))
-            } else {
-                Err(format!(
-                    "plugin '{}' exited with {}: {}",
-                    entry.manifest.name, output.status, stderr
-                ))
-            };
+            // Plugin output can include request details. Keep daemon diagnostics to
+            // plugin identity and exit status instead of echoing arbitrary stderr.
+            return Some(Err(format!(
+                "plugin '{}' exited with {}",
+                entry.manifest.name, output.status
+            )));
         }
 
-        let response = parse_action_response(&output.stdout).map_err(|err| {
-            format!(
-                "plugin '{}' returned invalid action response: {err}",
+        match parse_json_response::<Resp>(&output.stdout) {
+            Ok(response) => Some(Ok((entry.manifest.name, response))),
+            Err(_) => Some(Err(format!(
+                "plugin '{}' returned invalid action response",
                 entry.manifest.name
-            )
-        })?;
-
-        Ok((entry.manifest.name, response))
+            ))),
+        }
     }
 
     /// Runs a named `"hook"` plugin once with `sample_event` on stdin and returns its
@@ -848,13 +898,13 @@ impl PluginRegistry {
     }
 }
 
-fn parse_action_response(stdout: &str) -> Result<PluginActionResponse, String> {
+fn parse_json_response<Resp: DeserializeOwned>(stdout: &str) -> Result<Resp, String> {
     let trimmed = stdout.trim();
     if trimmed.is_empty() {
         return Err("empty stdout".to_string());
     }
 
-    if let Ok(resp) = serde_json::from_str::<PluginActionResponse>(trimmed) {
+    if let Ok(resp) = serde_json::from_str::<Resp>(trimmed) {
         return Ok(resp);
     }
 
@@ -864,8 +914,7 @@ fn parse_action_response(stdout: &str) -> Result<PluginActionResponse, String> {
         .map(str::trim)
         .find(|line| !line.is_empty())
     {
-        return serde_json::from_str::<PluginActionResponse>(last_line)
-            .map_err(|err| format!("{err} (last line: {last_line:?})"));
+        return serde_json::from_str::<Resp>(last_line).map_err(|err| err.to_string());
     }
 
     Err("no JSON response line found on stdout".to_string())
@@ -881,6 +930,15 @@ async fn run_hook_process(
     manifest: &PluginManifest,
     stdin_payload: &str,
 ) -> Result<ProcessOutput, String> {
+    let timeout = Duration::from_secs(manifest.timeout_secs.max(1));
+    run_hook_process_with_timeout(manifest, stdin_payload, timeout).await
+}
+
+async fn run_hook_process_with_timeout(
+    manifest: &PluginManifest,
+    stdin_payload: &str,
+    timeout: Duration,
+) -> Result<ProcessOutput, String> {
     let (program, args) = manifest
         .command
         .split_first()
@@ -895,11 +953,19 @@ async fn run_hook_process(
         .spawn()
         .map_err(|err| format!("failed spawning '{}': {err}", program))?;
 
+    collect_hook_output(&mut child, stdin_payload, timeout, &manifest.name).await
+}
+
+async fn collect_hook_output(
+    child: &mut Child,
+    stdin_payload: &str,
+    timeout: Duration,
+    name: &str,
+) -> Result<ProcessOutput, String> {
     let child_stdin = child.stdin.take();
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();
 
-    let timeout = Duration::from_secs(manifest.timeout_secs.max(1));
     let io_and_wait = async {
         let write_stdin = async {
             if let Some(mut stdin) = child_stdin {
@@ -919,22 +985,30 @@ async fn run_hook_process(
 
         let read_stdout = async {
             let mut buf = Vec::new();
-            if let Some(mut stdout) = child_stdout {
+            if let Some(stdout) = child_stdout {
                 stdout
+                    .take(MAX_HOOK_OUTPUT_BYTES + 1)
                     .read_to_end(&mut buf)
                     .await
                     .map_err(|err| format!("failed reading stdout: {err}"))?;
+            }
+            if buf.len() > MAX_HOOK_OUTPUT_BYTES as usize {
+                return Err("plugin stdout exceeds 1 MiB".into());
             }
             Ok::<Vec<u8>, String>(buf)
         };
 
         let read_stderr = async {
             let mut buf = Vec::new();
-            if let Some(mut stderr) = child_stderr {
+            if let Some(stderr) = child_stderr {
                 stderr
+                    .take(MAX_HOOK_OUTPUT_BYTES + 1)
                     .read_to_end(&mut buf)
                     .await
                     .map_err(|err| format!("failed reading stderr: {err}"))?;
+            }
+            if buf.len() > MAX_HOOK_OUTPUT_BYTES as usize {
+                return Err("plugin stderr exceeds 1 MiB".into());
             }
             Ok::<Vec<u8>, String>(buf)
         };
@@ -960,9 +1034,9 @@ async fn run_hook_process(
             let _ = child.kill().await;
             let _ = child.wait().await;
             Err(format!(
-                "plugin '{}' timed out after {}s",
-                manifest.name,
-                timeout.as_secs()
+                "plugin '{}' timed out after {}ms",
+                name,
+                timeout.as_millis()
             ))
         }
     }
@@ -1504,5 +1578,104 @@ echo '{{"status":"submitted"}}'
             summary.contains("\"type\":\"reset_eligible\""),
             "expected echoed event JSON in summary: {summary}"
         );
+    }
+    #[tokio::test(start_paused = true)]
+    async fn routing_timeout_includes_waiting_for_a_plugin_slot() {
+        let manifest = PluginManifest {
+            name: "busy-router".into(),
+            command: vec!["must-not-launch".into()],
+            mode: "hook".into(),
+            events: Vec::new(),
+            capabilities: vec!["route_dispatch".into()],
+            timeout_secs: 30,
+            max_concurrency: 1,
+            enabled: true,
+            manifest_path: PathBuf::from("plugin.toml"),
+        };
+        let registry = PluginRegistry::from_manifests(vec![manifest]);
+        let _occupied = registry.entries[0]
+            .semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_millis(20),
+            registry.invoke_json_action::<_, serde_json::Value>(
+                "route_dispatch",
+                &serde_json::json!({"action":"route_dispatch"}),
+                Some(Duration::from_millis(10)),
+            ),
+        )
+        .await;
+        assert!(
+            matches!(result, Ok(Some(Err(ref message))) if message.contains("timed out")),
+            "the routing deadline must include semaphore contention: {result:?}"
+        );
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn invalid_action_diagnostics_do_not_echo_response_values() {
+        let tmp = TempDir::new("response-redaction");
+        let script = tmp.path().join("hook.sh");
+        write_executable_script(
+            &script,
+            r#"#!/bin/sh
+cat >/dev/null
+printf '%s\n' '{"provider":"sensitive-plugin-output"}'
+"#,
+        );
+        let registry = PluginRegistry::from_manifests(vec![PluginManifest {
+            name: "router".into(),
+            command: vec![script.display().to_string()],
+            mode: "hook".into(),
+            events: vec![],
+            capabilities: vec!["route_dispatch".into()],
+            timeout_secs: 2,
+            max_concurrency: 1,
+            enabled: true,
+            manifest_path: tmp.path().join("plugin.toml"),
+        }]);
+        let error = registry
+            .invoke_json_action::<_, vapor_core::RouteOverride>(
+                "route_dispatch",
+                &serde_json::json!({"action":"route_dispatch"}),
+                None,
+            )
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert!(
+            !error.contains("sensitive-plugin-output"),
+            "response value leaked: {error}"
+        );
+    }
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn routing_execution_deadline_kills_and_reaps_the_owned_child() {
+        // No real sleep or wall-clock assertion: the child has no way to exit
+        // until the virtual routing deadline stops it.
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "while :; do :; done"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        assert!(child.id().is_some());
+        let result = collect_hook_output(
+            &mut child,
+            "{}",
+            Duration::from_millis(10),
+            "blocked-router",
+        )
+        .await;
+        assert!(matches!(result, Err(ref error) if error.contains("timed out")));
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "timed-out child must be reaped"
+        );
+        assert!(child.id().is_none());
     }
 }
