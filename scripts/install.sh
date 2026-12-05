@@ -82,7 +82,16 @@ main() {
     base_url="https://github.com/${REPO}/releases/download/${version}"
 
     tmpdir="$(mktemp -d)"
-    trap 'rm -rf "$tmpdir"' EXIT INT TERM
+    vapor_stage=""
+    vapord_stage=""
+    cleanup() {
+        # These are exact mktemp-owned paths; never sweep sibling stage names.
+        if [ -n "$vapor_stage" ]; then rm -f "$vapor_stage"; fi
+        if [ -n "$vapord_stage" ]; then rm -f "$vapord_stage"; fi
+        rm -rf "$tmpdir"
+    }
+    trap cleanup EXIT
+    trap 'exit 1' HUP INT TERM
 
     log "Installing vapor ${version} (${target})..."
     curl -fsSL "${base_url}/${archive}" -o "${tmpdir}/${archive}" || \
@@ -108,9 +117,23 @@ main() {
     fi
 
     mkdir -p "$INSTALL_DIR"
-    cp "${extract_dir}/vapor" "${INSTALL_DIR}/vapor"
-    cp "${extract_dir}/vapord" "${INSTALL_DIR}/vapord"
-    chmod +x "${INSTALL_DIR}/vapor" "${INSTALL_DIR}/vapord"
+    for binary in vapor vapord; do
+        if [ -d "${INSTALL_DIR}/${binary}" ]; then
+            err "install destination is a directory: ${INSTALL_DIR}/${binary}"
+        fi
+    done
+
+    # Stage both verified binaries on the destination filesystem before publishing
+    # either path. Rename keeps a running executable's original inode intact.
+    vapor_stage="$(mktemp "${INSTALL_DIR}/.vapor-install.XXXXXX")"
+    vapord_stage="$(mktemp "${INSTALL_DIR}/.vapord-install.XXXXXX")"
+    cp "${extract_dir}/vapor" "$vapor_stage"
+    cp "${extract_dir}/vapord" "$vapord_stage"
+    chmod 755 "$vapor_stage" "$vapord_stage"
+    mv -f "$vapor_stage" "${INSTALL_DIR}/vapor"
+    vapor_stage=""
+    mv -f "$vapord_stage" "${INSTALL_DIR}/vapord"
+    vapord_stage=""
 
     log ""
     log "Installed vapor and vapord to ${INSTALL_DIR}"
