@@ -1822,8 +1822,12 @@ with socket.socket(socket.AF_UNIX) as connection:
             connection.read(&mut acknowledgement),
         )
         .await;
+        // Linux can reset the socket when the killed peer has unread data;
+        // macOS reports EOF. Both prove closure, while a surviving child sends
+        // an acknowledgement and writes the marker checked below.
         assert!(
-            matches!(response, Ok(Ok(0))),
+            matches!(&response, Ok(Ok(0)))
+                || matches!(&response, Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionReset),
             "descendant survived: {response:?}"
         );
         assert!(
