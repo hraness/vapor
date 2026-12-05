@@ -511,6 +511,9 @@ impl StatusTracker {
 // Continuing a turn that failed transiently
 // ---------------------------------------------------------------------------
 
+/// How far before the typed sentence a keystroke still counts as typed after it.
+const TYPED_SLACK_MS: u64 = 5;
+
 /// What the session loop saw at one instant.
 #[derive(Debug, Clone, Copy)]
 pub struct Observed {
@@ -627,7 +630,11 @@ impl Continuation {
             // is sent only if the sentence is still all there is: a person who typed since,
             // or a question or menu that appeared since, keeps it. The sentence then stays
             // in the composer for the person, and this failure is not tried again.
-            let person_typed_since = last_typed_ms.is_some_and(|at| at >= typed_ms);
+            // With a few milliseconds to spare: the two times come from clocks read at
+            // different instants, and a key from just before the sentence would have
+            // stopped the sentence itself.
+            let person_typed_since =
+                last_typed_ms.is_some_and(|at| at.saturating_add(TYPED_SLACK_MS) >= typed_ms);
             let withheld = person_typed_since || !clear_to_submit || working;
             if !withheld && now < due {
                 return ContinueAction::Nothing;
@@ -1085,6 +1092,20 @@ mod tests {
             clear_to_submit: true,
         };
         assert_eq!(c.tick(later, &modes, &mut read), ContinueAction::Nothing);
+
+        // A key that landed in the instant between reading the clock and writing the
+        // sentence can look a millisecond older than the sentence. It still counts.
+        let (mut c, typed_at, typed_ms) = typed_and_awaiting_enter();
+        let seen = Observed {
+            now: typed_at + ENTER_DELAY,
+            now_ms: typed_ms + 150,
+            at_empty_prompt: false,
+            working: false,
+            last_typed_ms: Some(typed_ms - 1),
+            clear_to_submit: true,
+        };
+        assert_eq!(c.tick(seen, &modes, &mut read), ContinueAction::Nothing);
+        assert_eq!(c.pending_enter, None);
     }
 
     #[test]

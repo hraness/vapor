@@ -60,6 +60,7 @@ mod unix_e2e {
         let on_yes = frame_file(dir, "question-yes", &claude_folder_question(folder, true));
         format!(
             "#!/bin/sh\n\
+             {WATCHDOG}\n\
              stty -icanon -echo\n\
              cat '{on_no}'\n\
              k1=$(dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
@@ -257,10 +258,18 @@ mod unix_e2e {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Mock clients redraw at once, so supervision can run at a tenth of its real waits.
+    /// Mock clients redraw at once, so supervision can run at a fifth of its real waits.
+    /// Not faster: on a loaded machine a mock takes tens of milliseconds to start `stty`
+    /// or `cat`, and the waits have to stay well above that.
     fn fast_pace() -> Pace {
-        Pace::default().faster(10)
+        Pace::default().faster(5)
     }
+
+    /// Shell that ends a mock client stuck on a read, so a test that goes wrong fails on
+    /// its assertions instead of hanging.
+    const WATCHDOG: &str = "( sleep 20; kill -KILL $$ ) </dev/null >/dev/null 2>&1 &\n\
+        watchdog=$!\n\
+        trap 'kill $watchdog 2>/dev/null' EXIT";
 
     /// Shell that prints a UTC timestamp with milliseconds, as the clients write them.
     const STAMP: &str = "perl -MPOSIX=strftime -MTime::HiRes=time -e \
@@ -495,21 +504,22 @@ mod unix_e2e {
         // Runs a turn, records an API failure the client marks as transient, and returns to
         // an empty prompt. The first line typed there is echoed back. The mock then runs
         // another turn and returns to the prompt with that same failure still the last
-        // thing in the conversation, and reports anything typed in the next 0.4 s.
+        // thing in the conversation, and reports anything typed in the next 0.6 s.
         let script = dir.join("mock_claude.sh");
         write_executable_script(
             &script,
             &format!(
                 "#!/bin/sh\n\
+                 {WATCHDOG}\n\
                  cat '{working}'\n\
-                 sleep 0.1\n\
+                 sleep 0.3\n\
                  now=$({STAMP})\n\
                  printf '{{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit\",\"apiError\":null,\"apiErrorStatus\":429,\"apiErrorIsTransient\":true,\"sessionId\":\"s\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"API Error\"}}]}}}}\\n' \"$now\" > '{transcript}'\n\
                  cat '{idle}'\n\
                  IFS= read -r line\n\
                  cat '{working}'\n\
-                 sleep 0.1\n\
-                 stty -icanon -echo min 0 time 4\n\
+                 sleep 0.3\n\
+                 stty -icanon -echo min 0 time 6\n\
                  cat '{idle}'\n\
                  more=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                  printf \"\\033[2J\\033[HTYPED: %s\\r\\nAFTER more=[%s]\\r\\n\" \"$line\" \"$more\"\n\
@@ -570,11 +580,12 @@ mod unix_e2e {
             &script,
             &format!(
                 "#!/bin/sh\n\
+                 {WATCHDOG}\n\
                  cat '{working}'\n\
-                 sleep 0.1\n\
+                 sleep 0.3\n\
                  now=$({STAMP})\n\
                  printf '{{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit\",\"apiError\":null,\"apiErrorStatus\":429,\"apiErrorIsTransient\":true,\"sessionId\":\"s\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"API Error\"}}]}}}}\\n' \"$now\" > '{transcript}'\n\
-                 stty -icanon -echo min 0 time 4\n\
+                 stty -icanon -echo min 0 time 8\n\
                  cat '{idle}'\n\
                  keys=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                  printf \"\\033[2J\\033[HDONE keys=[%s]\\r\\n\" \"$keys\"\n\

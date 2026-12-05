@@ -576,7 +576,8 @@ struct Autopilot {
 
 /// Strips `--no-auto-approve` / `--no-auto-continue` from provider args (anything after a
 /// bare `--` belongs to the provider) and applies `VAPOR_AUTO_APPROVE` /
-/// `VAPOR_AUTO_CONTINUE`, where `0`, `false`, `off` or `no` switch a behaviour off.
+/// `VAPOR_AUTO_CONTINUE`: unset, empty or a plain "on" (`1`, `true`, `on`, `yes`) leaves a
+/// behaviour on, and any other value switches it off.
 fn extract_autopilot_flags(
     args: &mut Vec<String>,
     env_value: impl Fn(&str) -> Option<String>,

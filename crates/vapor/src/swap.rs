@@ -917,7 +917,13 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                     AttentionKind::Permission,
                     "Asking whether to work in this folder",
                 ))),
-                Some(AttentionKind::Permission) if !folder_waits => tracker.set_hold(None),
+                // Not while the screen is waiting to be redrawn at a new width: the
+                // question is unreadable then, not gone.
+                Some(AttentionKind::Permission)
+                    if !folder_waits && active.screen.drawn_since_resize() =>
+                {
+                    tracker.set_hold(None);
+                }
                 // A person who is typing, or a turn that is running, has taken it from here.
                 Some(AttentionKind::Error)
                     if tracker.is_working()
@@ -943,6 +949,7 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                 working: tracker.is_working(),
                 last_typed_ms,
                 clear_to_submit: view.folder_question.is_none()
+                    && osc_status_for_screen(view.classification) != Some(ProgramStatus::Blocked)
                     && tracker.is_idle()
                     && tracker.hold_kind().is_none()
                     && rotation.phase() == RotationPhase::Running,
@@ -1424,8 +1431,9 @@ fn allowed_folders(provider: ProviderKind, cwd: &str) -> Vec<String> {
 
 /// The session's folder in every spelling a client may print: as given and resolved. For
 /// Codex, which saves its answer for the repository the folder belongs to, also that
-/// repository's root, unless the root is the home folder or the filesystem root: a home
-/// folder kept in git is not a project, and answering for it would answer for everything.
+/// repository's root, unless the root is the home folder, a folder above it or the
+/// filesystem root: a home folder kept in git is not a project, and answering for it would
+/// answer for everything.
 fn allowed_folders_in(provider: ProviderKind, cwd: &str, home: Option<&Path>) -> Vec<String> {
     let mut folders = vec![cwd.to_string()];
     let mut add = |path: &Path| {
@@ -1441,10 +1449,12 @@ fn allowed_folders_in(provider: ProviderKind, cwd: &str, home: Option<&Path>) ->
     }
     if provider == ProviderKind::Codex {
         let home = home.map(|home| std::fs::canonicalize(home).unwrap_or_else(|_| home.into()));
+        // The home folder, anything above it, and the filesystem root.
         let too_wide = |root: &Path| {
             root.parent().is_none()
                 || home.as_deref().is_some_and(|home| {
-                    root == home || std::fs::canonicalize(root).is_ok_and(|real| real == home)
+                    home.starts_with(root)
+                        || std::fs::canonicalize(root).is_ok_and(|real| home.starts_with(real))
                 })
         };
         for base in std::iter::once(&given).chain(resolved.as_ref()) {
@@ -1755,7 +1765,9 @@ mod tests {
 
     #[test]
     fn the_launch_question_is_answered_for_the_sessions_folder_and_little_else() {
-        let home = fs::canonicalize(unique_temp_dir("allowed-folders")).unwrap();
+        // The home folder sits one level down, so the test owns the folder above it too.
+        let top = fs::canonicalize(unique_temp_dir("allowed-folders")).unwrap();
+        let home = top.join("home");
         let repo = home.join("src").join("app");
         let below = repo.join("crates").join("core");
         fs::create_dir_all(&below).unwrap();
@@ -1786,12 +1798,19 @@ mod tests {
             allowed_folders_in(ProviderKind::Codex, &text(&downloads), Some(&home)),
             vec![text(&downloads)]
         );
+        // Nor is anything above the home folder, however it came to hold a `.git`.
+        fs::remove_dir_all(home.join(".git")).unwrap();
+        fs::create_dir_all(top.join(".git")).unwrap();
+        assert_eq!(
+            allowed_folders_in(ProviderKind::Codex, &text(&downloads), Some(&home)),
+            vec![text(&downloads)]
+        );
         // Started in the home folder itself, that is the session's own folder.
         assert_eq!(
             allowed_folders_in(ProviderKind::Codex, &text(&home), Some(&home)),
             vec![text(&home)]
         );
-        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&top);
     }
 
     fn unique_temp_dir(label: &str) -> PathBuf {
