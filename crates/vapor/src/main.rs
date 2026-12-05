@@ -1140,7 +1140,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 return Ok(0);
             }
             println!(
-                "{:<24} {:<8} {:<8} {:<28} CAPABILITIES",
+                "{:<24} {:<8} {:<9} {:<28} CAPABILITIES",
                 "NAME", "MODE", "ENABLED", "EVENTS"
             );
             for p in &plugins {
@@ -1161,7 +1161,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                     (false, false) => "no",
                 };
                 println!(
-                    "{:<24} {:<8} {:<8} {:<28} {caps}",
+                    "{:<24} {:<8} {:<9} {:<28} {caps}",
                     p.name, p.mode, enabled, events
                 );
                 if let Some(err) = &p.last_error {
@@ -1190,8 +1190,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 println!("  {}", file.name);
             }
             println!(
-                "Vapor now asks this copy instead of builtin:{builtin}. Edit name.sh; the next                  rename uses it.
-Delete the folder to go back to the built-in."
+                "Vapor now asks this copy instead of builtin:{builtin}. Edit name.sh: the next rename uses it.\nDelete the folder to go back to the built-in."
             );
             reload_after_scaffold().await;
             Ok(0)

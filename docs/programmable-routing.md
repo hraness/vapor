@@ -7,7 +7,7 @@ Vapor has two routing decisions: where a dispatched prompt goes in Rex, and whic
 Create `~/.config/vapor/routing.toml` (or `routing.json`). The daemon reads it for each dispatch, so saving a policy changes the next dispatch without a restart.
 
 ```toml
-max_panes_per_window = 2
+max_panes_per_window = 4
 default_provider = "claude"
 
 [buckets]
@@ -20,6 +20,8 @@ set_window = "database"
 set_provider = "codex"
 max_panes_per_window = 1
 ```
+
+`max_panes_per_window` is how many panes a Rex window (a tab) holds before the next one is opened; the default is 4. Panes are placed so they stay as equal as they can: the second to the right of the first, the third below the first, the fourth below the second, giving a 2×2 grid. Windows of one bucket are named `main`, `main-2`, `main-3` and so on. The first of them with room is used, so a window that lost a pane is filled again before a later one. When all of them are full, the pane of a dispatched task that has exited (and whose program Rex confirms has ended) gives up its place to the new task instead of another window being opened.
 
 Custom buckets run before the built-in `ci`, `ui`, `auth`, and `main` buckets. They match whole alphanumeric words (or substrings for multiword/punctuation keywords), in alphabetical bucket-name order. Rules run in file order; the first matching rule applies. All specified matchers must match:
 
@@ -49,7 +51,7 @@ timeout_secs = 2
 max_concurrency = 1
 ```
 
-Plugins load at daemon startup. Each invocation receives one JSON object on stdin and returns one JSON object on stdout. A final JSON line after diagnostic lines is also accepted. Hooks are owner-controlled executables: a dispatch hook receives the prompt, account metadata and local paths. Do not print credentials or secrets. Output streams are limited to 1 MiB each.
+Plugins load at daemon startup and again whenever the plugins folder changes; [extensions](extensions.md) describes the folder, the environment a plugin runs in and the other capabilities. Each invocation receives one JSON object on stdin and returns one JSON object on stdout. A final JSON line after diagnostic lines is also accepted. Hooks are owner-controlled executables: a dispatch hook receives the prompt, account metadata and local paths. Do not print credentials or secrets. Output streams are limited to 1 MiB each.
 
 For `route_dispatch`, the request contains `action: "route_dispatch"`, `prompt`, `explicit_project`, `explicit_cwd`, `provider`, `known_projects`, `rex_sessions`, `accounts`, and `default_plan`. `default_plan` is the result after declarative rules. Return any subset of:
 

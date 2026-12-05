@@ -2314,4 +2314,102 @@ with socket.socket(socket.AF_UNIX) as connection:
             .expect("cancelled owned leader is reaped")
             .unwrap();
     }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_example_plugins_load_and_the_example_namer_answers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let examples = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins");
+        let registry = PluginRegistry::load_from_dir(&examples);
+        let listed: Vec<PluginInfo> = registry
+            .list_info()
+            .into_iter()
+            .filter(|plugin| !plugin.builtin)
+            .collect();
+        assert_eq!(
+            listed.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+            vec![
+                "notify-needs-you",
+                "project-prefix-namer",
+                "session-journal"
+            ]
+        );
+        for plugin in &listed {
+            assert_eq!(
+                plugin.command,
+                vec!["./run.sh".to_string()],
+                "{}",
+                plugin.name
+            );
+            let script = Path::new(&plugin.manifest_path).with_file_name("run.sh");
+            let mode = std::fs::metadata(&script).unwrap().permissions().mode();
+            assert!(mode & 0o111 != 0, "{} must be executable", script.display());
+        }
+
+        let env = vec![
+            (
+                "VAPOR_TERMINAL_TITLE".to_string(),
+                "⠙ fix the sync test | api".to_string(),
+            ),
+            (
+                "VAPOR_TASK_CWD".to_string(),
+                "/Users/dev/src/api".to_string(),
+            ),
+            ("VAPOR_TASK_PROJECT".to_string(), "api".to_string()),
+        ];
+        let (name, stdout) = registry
+            .invoke_raw_action("name_task", "{}".to_string(), env, None)
+            .await
+            .expect("a plugin names tasks")
+            .expect("it runs");
+        assert_eq!(name, "project-prefix-namer");
+        assert_eq!(
+            parse_name_answer(&stdout).unwrap().as_deref(),
+            Some("api · fix the sync test")
+        );
+    }
+
+    #[test]
+    fn name_answers_are_json_or_plain_text() {
+        assert_eq!(parse_name_answer("").unwrap(), None);
+        assert_eq!(parse_name_answer("{}\n").unwrap(), None);
+        assert_eq!(parse_name_answer(r#"{"title": null}"#).unwrap(), None);
+        assert_eq!(
+            parse_name_answer(r#"{"title": "  Router   lint "}"#)
+                .unwrap()
+                .as_deref(),
+            Some("Router lint")
+        );
+        assert_eq!(
+            parse_name_answer("\n  Router lint\nsecond line\n")
+                .unwrap()
+                .as_deref(),
+            Some("Router lint")
+        );
+        assert!(parse_name_answer(r#"{"title": 7}"#).is_err());
+        assert!(parse_name_answer("{not json").is_err());
+    }
+
+    #[test]
+    fn a_relative_command_is_taken_from_the_plugins_folder() {
+        let dir = Path::new("/plugins/namer");
+        assert_eq!(
+            resolve_program("./name.sh", Some(dir)),
+            dir.join("./name.sh")
+        );
+        assert_eq!(resolve_program("bin/run", Some(dir)), dir.join("bin/run"));
+        // A bare name is left for PATH, and an absolute path is used as given.
+        assert_eq!(
+            resolve_program("python3", Some(dir)),
+            PathBuf::from("python3")
+        );
+        assert_eq!(
+            resolve_program("/usr/local/bin/notify", Some(dir)),
+            PathBuf::from("/usr/local/bin/notify")
+        );
+        assert_eq!(
+            resolve_program("./name.sh", None),
+            PathBuf::from("./name.sh")
+        );
+    }
 }

@@ -1,0 +1,6 @@
+# notify-needs-you: a desktop notification when a session is waiting on you or has ended.
+
+name = "notify-needs-you"
+command = ["./run.sh"]
+events = ["task_lifecycle"]
+timeout_secs = 10
