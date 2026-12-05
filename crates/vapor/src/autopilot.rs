@@ -52,6 +52,8 @@ pub struct Pace {
     pub idle_recheck: Duration,
     /// Pause between typing the continue sentence and pressing Enter.
     pub enter_delay: Duration,
+    /// The least time between two reports of the client's window title to the daemon.
+    pub title_report_pause: Duration,
 }
 
 impl Default for Pace {
@@ -68,6 +70,7 @@ impl Default for Pace {
             idle_settle: Duration::from_millis(1500),
             idle_recheck: Duration::from_secs(20),
             enter_delay: Duration::from_millis(150),
+            title_report_pause: Duration::from_secs(2),
         }
     }
 }
@@ -89,6 +92,7 @@ impl Pace {
             idle_settle: self.idle_settle / factor,
             idle_recheck: self.idle_recheck / factor,
             enter_delay: self.enter_delay / factor,
+            title_report_pause: self.title_report_pause / factor,
         }
     }
 }

@@ -1,0 +1,5 @@
+# session-journal: a dated log of what each session did and when.
+
+name = "session-journal"
+command = ["./run.sh"]
+events = ["task_lifecycle"]

@@ -426,6 +426,74 @@ mod unix_e2e {
     }
 
     #[test]
+    fn real_pty_reports_the_clients_window_title_without_its_animated_glyph() {
+        let dir = unique_temp_dir("window-title");
+        let cfg = dir.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        // As Claude Code does: its own name first, then the topic behind a spinning glyph.
+        let script = dir.join("mock_claude.sh");
+        let idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE);
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 printf '\\033]0;\\342\\234\\263 Claude Code\\007'\n\
+                 cat '{idle}'\n\
+                 sleep 0.1\n\
+                 for glyph in '\\342\\227\\220' '\\342\\227\\221' '\\342\\227\\220' '\\342\\234\\263'; do\n\
+                   printf \"\\033]0;$glyph Router lint cleanup\\007\"\n\
+                   sleep 0.02\n\
+                 done\n\
+                 printf '\\033]0;\\007'\n\
+                 sleep 0.03\n\
+                 exit 0\n"
+            ),
+        );
+
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+        config.session_id = SessionId("e2e-title-1".to_string());
+        config.cols = 200;
+        config.pace = fast_pace();
+        config.pace.title_report_pause = Duration::from_millis(60);
+
+        let script_str = script.to_string_lossy().into_owned();
+        let (events, sink) = event_log();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script_str.clone();
+                spec
+            })
+            .with_event_callback(sink)
+            .run_with_writer(SharedBuf::default(), None)
+            .expect("session should run");
+        assert_eq!(outcome.exit_code, 0);
+
+        let titles: Vec<String> = events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|event| match event {
+                PoolEvent::SessionTitle { session_id, title } => {
+                    assert_eq!(session_id.0, "e2e-title-1");
+                    Some(title.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        // Once per change: the glyph spinning in front of the same title is not a change,
+        // and the title cleared on exit is not a name.
+        assert_eq!(titles, vec!["Claude Code", "Router lint cleanup"]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you() {
         let dir = unique_temp_dir("other-folder");
         let cfg = dir.join("cfg");
@@ -443,7 +511,7 @@ mod unix_e2e {
             &script,
             &format!(
                 "#!/bin/sh\n\
-                 stty -icanon -echo min 0 time 5\n\
+                 stty -icanon -echo min 0 time 2\n\
                  cat '{question}'\n\
                  keys=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                  printf \"\\033[2J\\033[HDONE keys=[%s]\\r\\n\" \"$keys\"\n\
@@ -459,6 +527,7 @@ mod unix_e2e {
         config.session_id = SessionId("e2e-other-1".to_string());
         config.cols = 200;
         config.pace = fast_pace();
+        config.pace.needs_you_hold = Duration::from_millis(50);
 
         let script_str = script.to_string_lossy().into_owned();
         let (events, sink) = event_log();
@@ -512,14 +581,14 @@ mod unix_e2e {
                 "#!/bin/sh\n\
                  {WATCHDOG}\n\
                  cat '{working}'\n\
-                 sleep 0.3\n\
+                 sleep 0.08\n\
                  now=$({STAMP})\n\
                  printf '{{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit\",\"apiError\":null,\"apiErrorStatus\":429,\"apiErrorIsTransient\":true,\"sessionId\":\"s\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"API Error\"}}]}}}}\\n' \"$now\" > '{transcript}'\n\
                  cat '{idle}'\n\
                  IFS= read -r line\n\
                  cat '{working}'\n\
-                 sleep 0.3\n\
-                 stty -icanon -echo min 0 time 6\n\
+                 sleep 0.08\n\
+                 stty -icanon -echo min 0 time 3\n\
                  cat '{idle}'\n\
                  more=$(dd bs=64 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                  printf \"\\033[2J\\033[HTYPED: %s\\r\\nAFTER more=[%s]\\r\\n\" \"$line\" \"$more\"\n\
@@ -538,9 +607,10 @@ mod unix_e2e {
         config.session_id = SessionId("e2e-continue-1".to_string());
         config.continue_policy.first_wait_ms = 0;
         config.pace = fast_pace();
+        config.pace.idle_settle = Duration::from_millis(60);
         // Read the conversation again several times while the mock waits at its second
         // prompt: every one of those readings finds the failure already continued.
-        config.pace.idle_recheck = Duration::from_millis(100);
+        config.pace.idle_recheck = Duration::from_millis(50);
 
         let script_str = script.to_string_lossy().into_owned();
         let host_out = SharedBuf::default();
@@ -582,10 +652,10 @@ mod unix_e2e {
                 "#!/bin/sh\n\
                  {WATCHDOG}\n\
                  cat '{working}'\n\
-                 sleep 0.3\n\
+                 sleep 0.08\n\
                  now=$({STAMP})\n\
                  printf '{{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit\",\"apiError\":null,\"apiErrorStatus\":429,\"apiErrorIsTransient\":true,\"sessionId\":\"s\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"API Error\"}}]}}}}\\n' \"$now\" > '{transcript}'\n\
-                 stty -icanon -echo min 0 time 8\n\
+                 stty -icanon -echo min 0 time 3\n\
                  cat '{idle}'\n\
                  keys=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
                  printf \"\\033[2J\\033[HDONE keys=[%s]\\r\\n\" \"$keys\"\n\
@@ -604,6 +674,7 @@ mod unix_e2e {
         config.session_id = SessionId("e2e-continue-off".to_string());
         config.continue_policy.first_wait_ms = 0;
         config.pace = fast_pace();
+        config.pace.idle_settle = Duration::from_millis(60);
         config.auto_continue = false;
 
         let script_str = script.to_string_lossy().into_owned();

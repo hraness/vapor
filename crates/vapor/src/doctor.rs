@@ -1194,6 +1194,7 @@ mod tests {
             model: None,
             attention: None,
             origin: TaskOrigin::Dispatch,
+            title_pinned: false,
         };
         let tasks = vec![
             mk("1", TaskState::Launching),

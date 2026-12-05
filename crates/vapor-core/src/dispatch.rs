@@ -6,8 +6,9 @@ use vapor_proto::{ProjectInfo, ProviderKind};
 use crate::routing_config::{RouteOverride, RoutingConfig};
 
 /// Default maximum number of panes (blocks) allowed in a single Rex window before
-/// spilling into a new window (`<bucket>-2`, `<bucket>-3`, ...).
-pub const DEFAULT_MAX_PANES_PER_WINDOW: usize = 2;
+/// spilling into a new window (`<bucket>-2`, `<bucket>-3`, ...). Four panes tile as a 2×2
+/// grid, the most that stays readable side by side.
+pub const DEFAULT_MAX_PANES_PER_WINDOW: usize = 4;
 
 const MAX_PANE_SLUG_LEN: usize = 28;
 
@@ -20,12 +21,55 @@ pub struct RexBlockInfo {
     pub cwd: Option<String>,
 }
 
+/// Where a block sits in its window, in thousandths of the window's width and height, and
+/// whether its place can be handed to a new task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RexBlockSlot {
+    pub block_id: String,
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+    /// The block's program has ended and nothing is tracking it any more: a new task may
+    /// take its place instead of opening another window.
+    #[serde(default)]
+    pub reusable: bool,
+}
+
 /// Lightweight metadata for a Rex window within a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RexWindowInfo {
     pub id: String,
     pub label: Option<String>,
     pub block_ids: Vec<String>,
+    /// The window's tiled layout, when Rex reported it. Empty when unknown, in which case
+    /// placement falls back to the order of `block_ids`.
+    #[serde(default)]
+    pub slots: Vec<RexBlockSlot>,
+}
+
+/// The side of the anchor block a new pane is placed on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitDirection {
+    #[default]
+    Right,
+    Below,
+}
+
+impl SplitDirection {
+    /// The value Rex's `--split` flag takes.
+    #[must_use]
+    pub const fn as_rex_arg(self) -> &'static str {
+        match self {
+            Self::Right => "right",
+            Self::Below => "below",
+        }
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Lightweight metadata for an active Rex session.
@@ -49,6 +93,13 @@ pub enum RoutePlacement {
         session_id: String,
         window_id: String,
         anchor_block_id: String,
+        /// Which side of the anchor the new pane takes.
+        #[serde(default)]
+        direction: SplitDirection,
+        /// The anchor is a finished pane whose place the new pane takes: it is closed once
+        /// the new pane exists.
+        #[serde(default, skip_serializing_if = "is_false")]
+        replaces_anchor: bool,
     },
 }
 
@@ -71,6 +122,13 @@ pub struct RouteIntent {
     session_label: String,
     window_label: String,
     pane_label: String,
+}
+
+impl RouteIntent {
+    /// Base window bucket label before any numbered spill suffix (`-2`, `-3`, ...).
+    pub fn window_label(&self) -> &str {
+        &self.window_label
+    }
 }
 
 /// Declarative result retaining the logical target for safe plugin composition.
@@ -305,9 +363,16 @@ fn compute_route_plan(
         };
     };
 
-    if let Some(window) = find_splittable_window(session, &base_window, cap)
-        && let Some(anchor_block_id) = window.block_ids.last().cloned()
-    {
+    let target = find_splittable_window(session, &base_window, cap)
+        .and_then(|window| next_split(window).map(|(anchor, dir)| (window, anchor, dir, false)))
+        .or_else(|| {
+            // Every group is full. A finished pane nothing tracks any more gives up its
+            // place before another group is opened.
+            matching_windows(session, &base_window).find_map(|window| {
+                reusable_split(window).map(|(anchor, dir)| (window, anchor, dir, true))
+            })
+        });
+    if let Some((window, anchor_block_id, direction, replaces_anchor)) = target {
         let window_label = window
             .label
             .clone()
@@ -323,6 +388,8 @@ fn compute_route_plan(
                 session_id: session.id.clone(),
                 window_id: window.id.clone(),
                 anchor_block_id,
+                direction,
+                replaces_anchor,
             },
         };
     }
@@ -595,18 +662,15 @@ fn find_matching_session<'a>(
     })
 }
 
-fn find_splittable_window<'a>(
+/// The windows of one group family: `base_window` and its numbered spill windows
+/// (`<base>-2`, `<base>-3`, ...), in the order Rex lists them.
+fn matching_windows<'a>(
     session: &'a RexSessionInfo,
     base_window: &str,
-    cap: usize,
-) -> Option<&'a RexWindowInfo> {
+) -> impl Iterator<Item = &'a RexWindowInfo> {
     let base_lower = base_window.to_ascii_lowercase();
     let prefix = format!("{base_lower}-");
-
-    session.windows.iter().find(|w| {
-        if w.block_ids.is_empty() || w.block_ids.len() >= cap {
-            return false;
-        }
+    session.windows.iter().filter(move |w| {
         let Some(label) = w.label.as_deref() else {
             return false;
         };
@@ -616,6 +680,75 @@ fn find_splittable_window<'a>(
                 !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
             })
     })
+}
+
+/// The first window of the family that still has room: an earlier group with a free place
+/// is filled before a later one.
+fn find_splittable_window<'a>(
+    session: &'a RexSessionInfo,
+    base_window: &str,
+    cap: usize,
+) -> Option<&'a RexWindowInfo> {
+    matching_windows(session, base_window)
+        .find(|w| !w.block_ids.is_empty() && w.block_ids.len() < cap)
+}
+
+/// A pane as wide as it is tall, or wider, is split side by side; a taller one is split top
+/// and bottom. Rects are fractions of a window that is itself wider than tall, so a pane
+/// spanning the full window splits side by side first.
+fn direction_for(slot: &RexBlockSlot) -> SplitDirection {
+    if slot.w >= slot.h {
+        SplitDirection::Right
+    } else {
+        SplitDirection::Below
+    }
+}
+
+/// The block to split next and the side the new pane takes, so panes stay as equal as they
+/// can: one pane becomes two columns, two become three with the left column halved, three
+/// become a 2×2 grid. With the layout known the largest pane is split (top-left first among
+/// equals), which also evens a window out again after a pane was closed.
+fn next_split(window: &RexWindowInfo) -> Option<(String, SplitDirection)> {
+    let known = !window.slots.is_empty()
+        && window
+            .block_ids
+            .iter()
+            .all(|id| window.slots.iter().any(|slot| &slot.block_id == id));
+    if known {
+        let slot = window
+            .slots
+            .iter()
+            .filter(|slot| window.block_ids.contains(&slot.block_id))
+            .min_by_key(|slot| {
+                (
+                    std::cmp::Reverse(u32::from(slot.w) * u32::from(slot.h)),
+                    slot.y,
+                    slot.x,
+                )
+            })?;
+        return Some((slot.block_id.clone(), direction_for(slot)));
+    }
+    // Without a layout, go by the order Rex lists blocks in (layout order): the grid above,
+    // then columns appended on the right.
+    let ids = &window.block_ids;
+    let (anchor, direction) = match ids.len() {
+        0 => return None,
+        1 => (&ids[0], SplitDirection::Right),
+        2 => (&ids[0], SplitDirection::Below),
+        3 => (&ids[2], SplitDirection::Below),
+        _ => (ids.last()?, SplitDirection::Right),
+    };
+    Some((anchor.clone(), direction))
+}
+
+/// A finished pane in `window` whose place a new task may take.
+fn reusable_split(window: &RexWindowInfo) -> Option<(String, SplitDirection)> {
+    window
+        .slots
+        .iter()
+        .filter(|slot| slot.reusable && window.block_ids.contains(&slot.block_id))
+        .min_by_key(|slot| (slot.y, slot.x))
+        .map(|slot| (slot.block_id.clone(), direction_for(slot)))
 }
 
 fn next_available_window_label(session: &RexSessionInfo, base_window: &str) -> String {
@@ -806,6 +939,7 @@ mod tests {
             label: "vapor".to_string(),
             cwd: Some("/Users/dev/src/vapor".to_string()),
             windows: vec![RexWindowInfo {
+                slots: Vec::new(),
                 id: "win-1".to_string(),
                 label: Some("auth".to_string()),
                 block_ids: vec!["blk-1".to_string()],
@@ -829,6 +963,8 @@ mod tests {
                 session_id: "sess-vapor".to_string(),
                 window_id: "win-1".to_string(),
                 anchor_block_id: "blk-1".to_string(),
+                direction: SplitDirection::Right,
+                replaces_anchor: false,
             }
         );
 
@@ -855,6 +991,7 @@ mod tests {
 
         // Apply new window auth-2 with 1 block.
         sessions[0].windows.push(RexWindowInfo {
+            slots: Vec::new(),
             id: "win-2".to_string(),
             label: Some("auth-2".to_string()),
             block_ids: vec!["blk-3".to_string()],
@@ -877,6 +1014,8 @@ mod tests {
                 session_id: "sess-vapor".to_string(),
                 window_id: "win-2".to_string(),
                 anchor_block_id: "blk-3".to_string(),
+                direction: SplitDirection::Right,
+                replaces_anchor: false,
             }
         );
     }
@@ -924,6 +1063,7 @@ mod tests {
             label: "vapor".to_string(),
             cwd: Some("/Users/dev/src/vapor".to_string()),
             windows: vec![RexWindowInfo {
+                slots: Vec::new(),
                 id: "win-deploy".to_string(),
                 label: Some("ci-deploy".to_string()),
                 block_ids: vec!["blk-1".to_string()],
@@ -1083,6 +1223,7 @@ mod tests {
                             label: plan.session_label.clone(),
                             cwd: Some(plan.cwd.clone()),
                             windows: vec![RexWindowInfo {
+                                slots: Vec::new(),
                                 id: win_id,
                                 label: Some(plan.window_label.clone()),
                                 block_ids: vec![blk_id],
@@ -1097,6 +1238,7 @@ mod tests {
                         let win_id = format!("win-{next_win_id}");
                         next_win_id += 1;
                         sess.windows.push(RexWindowInfo {
+                            slots: Vec::new(),
                             id: win_id,
                             label: Some(plan.window_label.clone()),
                             block_ids: vec![blk_id],
@@ -1106,6 +1248,7 @@ mod tests {
                         session_id,
                         window_id,
                         anchor_block_id,
+                        ..
                     } => {
                         let sess = sessions
                             .iter_mut()
@@ -1198,6 +1341,7 @@ mod tests {
             label: "vapor".to_string(),
             cwd: Some("/Users/dev/src/vapor".to_string()),
             windows: vec![RexWindowInfo {
+                slots: Vec::new(),
                 id: "win-db".to_string(),
                 label: Some("db-ops".to_string()),
                 block_ids: vec!["blk-1".to_string()],
@@ -1265,6 +1409,7 @@ mod tests {
                 label: "vapor".to_string(),
                 cwd: Some("/Users/dev/src/vapor".to_string()),
                 windows: vec![RexWindowInfo {
+                    slots: Vec::new(),
                     id: "win-main".to_string(),
                     label: Some("main".to_string()),
                     block_ids: vec!["blk-1".to_string()],
@@ -1275,6 +1420,7 @@ mod tests {
                 label: "ops".to_string(),
                 cwd: Some("/Users/dev/src/ops".to_string()),
                 windows: vec![RexWindowInfo {
+                    slots: Vec::new(),
                     id: "win-deploy".to_string(),
                     label: Some("deploy".to_string()),
                     block_ids: vec!["blk-9".to_string()],
@@ -1311,6 +1457,8 @@ mod tests {
                 session_id: "sess-ops".to_string(),
                 window_id: "win-deploy".to_string(),
                 anchor_block_id: "blk-9".to_string(),
+                direction: SplitDirection::Right,
+                replaces_anchor: false,
             }
         );
 
@@ -1334,6 +1482,7 @@ mod tests {
             label: "vapor".into(),
             cwd: None,
             windows: vec![RexWindowInfo {
+                slots: Vec::new(),
                 id: "win".into(),
                 label: Some("ci".into()),
                 block_ids: vec!["block".into()],
@@ -1395,6 +1544,7 @@ mod tests {
                 label: "vapor".into(),
                 cwd: None,
                 windows: vec![RexWindowInfo {
+                    slots: Vec::new(),
                     id: "original-ci".into(),
                     label: Some("ci".into()),
                     block_ids: vec!["a".into(), "b".into()],
@@ -1405,6 +1555,7 @@ mod tests {
                 label: "ops".into(),
                 cwd: None,
                 windows: vec![RexWindowInfo {
+                    slots: Vec::new(),
                     id: "target-ci".into(),
                     label: Some("ci".into()),
                     block_ids: vec!["c".into()],
@@ -1432,6 +1583,263 @@ mod tests {
         assert_eq!(plan.window_label, "ci");
         assert!(
             matches!(plan.placement, RoutePlacement::SplitBlock { ref window_id, .. } if window_id == "target-ci")
+        );
+    }
+
+    fn slot(id: &str, x: u16, y: u16, w: u16, h: u16) -> RexBlockSlot {
+        RexBlockSlot {
+            block_id: id.to_string(),
+            x,
+            y,
+            w,
+            h,
+            reusable: false,
+        }
+    }
+
+    fn window(id: &str, label: &str, slots: Vec<RexBlockSlot>) -> RexWindowInfo {
+        RexWindowInfo {
+            id: id.to_string(),
+            label: Some(label.to_string()),
+            block_ids: slots.iter().map(|s| s.block_id.clone()).collect(),
+            slots,
+        }
+    }
+
+    fn vapor_session(windows: Vec<RexWindowInfo>) -> Vec<RexSessionInfo> {
+        vec![RexSessionInfo {
+            id: "sess-vapor".to_string(),
+            label: "vapor".to_string(),
+            cwd: Some("/Users/dev/src/vapor".to_string()),
+            windows,
+        }]
+    }
+
+    fn plan_for(sessions: &[RexSessionInfo], cap: usize) -> RoutePlan {
+        let projects = vec![proj("vapor", "/Users/dev/src/vapor", true)];
+        route_dispatch(
+            "@vapor tidy the changelog",
+            None,
+            None,
+            &projects,
+            sessions,
+            "/Users/dev",
+            cap,
+        )
+    }
+
+    /// Splits `anchor` the way Rex does: the anchor keeps the left or top half and the new
+    /// block follows it in layout order.
+    fn apply_split(window: &mut RexWindowInfo, anchor: &str, direction: SplitDirection, new: &str) {
+        let at = window
+            .slots
+            .iter()
+            .position(|s| s.block_id == anchor)
+            .expect("anchor is in the window");
+        let old = window.slots[at].clone();
+        let (kept, added) = match direction {
+            SplitDirection::Right => (
+                slot(anchor, old.x, old.y, old.w / 2, old.h),
+                slot(new, old.x + old.w / 2, old.y, old.w / 2, old.h),
+            ),
+            SplitDirection::Below => (
+                slot(anchor, old.x, old.y, old.w, old.h / 2),
+                slot(new, old.x, old.y + old.h / 2, old.w, old.h / 2),
+            ),
+        };
+        window.slots[at] = kept;
+        window.slots.insert(at + 1, added);
+        window.block_ids = window.slots.iter().map(|s| s.block_id.clone()).collect();
+    }
+
+    #[test]
+    fn default_group_holds_four_panes() {
+        assert_eq!(DEFAULT_MAX_PANES_PER_WINDOW, 4);
+    }
+
+    #[test]
+    fn four_panes_tile_as_a_grid_then_a_new_group_opens() {
+        for layout_known in [true, false] {
+            let mut sessions = vapor_session(vec![window(
+                "win-1",
+                "main",
+                vec![slot("b1", 0, 0, 1000, 1000)],
+            )]);
+            let mut steps = Vec::new();
+            for new in ["b2", "b3", "b4"] {
+                let mut seen = sessions.clone();
+                if !layout_known {
+                    seen[0].windows[0].slots.clear();
+                }
+                let plan = plan_for(&seen, DEFAULT_MAX_PANES_PER_WINDOW);
+                let RoutePlacement::SplitBlock {
+                    window_id,
+                    anchor_block_id,
+                    direction,
+                    replaces_anchor,
+                    ..
+                } = plan.placement
+                else {
+                    panic!(
+                        "pane {new} should split the first group: {:?}",
+                        plan.placement
+                    );
+                };
+                assert_eq!(window_id, "win-1");
+                assert!(!replaces_anchor);
+                apply_split(
+                    &mut sessions[0].windows[0],
+                    &anchor_block_id,
+                    direction,
+                    new,
+                );
+                steps.push((anchor_block_id, direction));
+            }
+            assert_eq!(
+                steps,
+                vec![
+                    ("b1".to_string(), SplitDirection::Right),
+                    ("b1".to_string(), SplitDirection::Below),
+                    ("b2".to_string(), SplitDirection::Below),
+                ],
+                "layout_known={layout_known}"
+            );
+            let quarters: Vec<_> = sessions[0].windows[0]
+                .slots
+                .iter()
+                .map(|s| (s.block_id.as_str(), s.x, s.y, s.w, s.h))
+                .collect();
+            assert_eq!(
+                quarters,
+                vec![
+                    ("b1", 0, 0, 500, 500),
+                    ("b3", 0, 500, 500, 500),
+                    ("b2", 500, 0, 500, 500),
+                    ("b4", 500, 500, 500, 500),
+                ]
+            );
+
+            let fifth = plan_for(&sessions, DEFAULT_MAX_PANES_PER_WINDOW);
+            assert_eq!(fifth.window_label, "main-2");
+            assert_eq!(
+                fifth.placement,
+                RoutePlacement::NewWindow {
+                    session_id: "sess-vapor".to_string()
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn an_earlier_group_with_a_free_place_is_filled_before_a_later_one() {
+        // The first group lost its bottom-right pane; the second group has room too.
+        let sessions = vapor_session(vec![
+            window(
+                "win-1",
+                "main",
+                vec![
+                    slot("b1", 0, 0, 500, 500),
+                    slot("b3", 0, 500, 500, 500),
+                    slot("b2", 500, 0, 500, 1000),
+                ],
+            ),
+            window("win-2", "main-2", vec![slot("b5", 0, 0, 1000, 1000)]),
+        ]);
+        let plan = plan_for(&sessions, 4);
+        assert_eq!(plan.window_label, "main");
+        assert_eq!(
+            plan.placement,
+            RoutePlacement::SplitBlock {
+                session_id: "sess-vapor".to_string(),
+                window_id: "win-1".to_string(),
+                anchor_block_id: "b2".to_string(),
+                direction: SplitDirection::Below,
+                replaces_anchor: false,
+            },
+            "the pane that grew into the freed place is the one split again"
+        );
+    }
+
+    #[test]
+    fn a_finished_pane_gives_up_its_place_before_a_new_group_opens() {
+        let mut full = window(
+            "win-1",
+            "main",
+            vec![
+                slot("b1", 0, 0, 500, 500),
+                slot("b3", 0, 500, 500, 500),
+                slot("b2", 500, 0, 500, 500),
+                slot("b4", 500, 500, 500, 500),
+            ],
+        );
+        // Nothing reusable: a new group.
+        let plan = plan_for(&vapor_session(vec![full.clone()]), 4);
+        assert!(matches!(plan.placement, RoutePlacement::NewWindow { .. }));
+
+        full.slots[1].reusable = true;
+        let plan = plan_for(&vapor_session(vec![full.clone()]), 4);
+        assert_eq!(plan.window_label, "main");
+        assert_eq!(
+            plan.placement,
+            RoutePlacement::SplitBlock {
+                session_id: "sess-vapor".to_string(),
+                window_id: "win-1".to_string(),
+                anchor_block_id: "b3".to_string(),
+                direction: SplitDirection::Right,
+                replaces_anchor: true,
+            }
+        );
+
+        // A group with room is still preferred over taking a finished pane's place.
+        let sessions = vapor_session(vec![
+            full,
+            window("win-2", "main-2", vec![slot("b5", 0, 0, 1000, 1000)]),
+        ]);
+        let plan = plan_for(&sessions, 4);
+        assert_eq!(plan.window_label, "main-2");
+        assert!(matches!(
+            plan.placement,
+            RoutePlacement::SplitBlock {
+                replaces_anchor: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn a_lower_cap_still_spills_after_two_panes() {
+        let mut sessions = vapor_session(vec![window(
+            "win-1",
+            "main",
+            vec![slot("b1", 0, 0, 1000, 1000)],
+        )]);
+        let plan = plan_for(&sessions, 2);
+        assert!(matches!(plan.placement, RoutePlacement::SplitBlock { .. }));
+        apply_split(
+            &mut sessions[0].windows[0],
+            "b1",
+            SplitDirection::Right,
+            "b2",
+        );
+        let plan = plan_for(&sessions, 2);
+        assert_eq!(plan.window_label, "main-2");
+        assert!(matches!(plan.placement, RoutePlacement::NewWindow { .. }));
+    }
+
+    #[test]
+    fn placement_without_the_new_fields_still_parses() {
+        let old =
+            r#"{"kind":"split_block","session_id":"s","window_id":"w","anchor_block_id":"b"}"#;
+        let parsed: RoutePlacement = serde_json::from_str(old).expect("older plugin answer");
+        assert_eq!(
+            parsed,
+            RoutePlacement::SplitBlock {
+                session_id: "s".into(),
+                window_id: "w".into(),
+                anchor_block_id: "b".into(),
+                direction: SplitDirection::Right,
+                replaces_anchor: false,
+            }
         );
     }
 }

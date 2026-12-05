@@ -1192,6 +1192,48 @@ impl VaporClient {
             .map_err(|e| format!("invalid task JSON from vapord: {e}"))
     }
 
+    /// Pins `title` as a task's name, or with `None` returns it to its automatic name
+    /// (`POST /v1/tasks/{id}/rename`).
+    pub async fn rename_task(&self, id: &str, title: Option<&str>) -> Result<TaskRecord, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .ok_or_else(|| "vapord daemon not configured".to_string())?;
+        let path = format!("/v1/tasks/{}/rename", encode_path_segment(id));
+        let body = serde_json::to_vec(&vapor_proto::RenameTaskRequest {
+            title: title.map(ToString::to_string),
+        })
+        .map_err(|e| format!("failed to serialize rename request: {e}"))?;
+        let resp = self.req_async(ep, "POST", &path, Some(&body)).await?;
+        if resp.status == 404 {
+            return Err(format!("task `{id}` not found"));
+        }
+        if !(200..300).contains(&resp.status) {
+            return Err(format!("vapord {path} returned HTTP {}", resp.status));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("invalid task JSON from vapord: {e}"))
+    }
+
+    /// Asks the daemon to scan its plugins folder again (`POST /v1/plugins/reload`) and
+    /// returns the plugins it then has.
+    pub async fn reload_plugins(&self) -> Result<Vec<PluginInfo>, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .ok_or_else(|| "vapord daemon not reachable".to_string())?;
+        let resp = self
+            .req_async(ep, "POST", "/v1/plugins/reload", None)
+            .await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(format!(
+                "vapord /v1/plugins/reload returned HTTP {}",
+                resp.status
+            ));
+        }
+        parse_plugin_list(&resp.body)
+    }
+
     /// Attaches a live PTY process/session/account to a tracked task (`POST /v1/tasks/{id}/attach`).
     pub async fn attach_task(
         &self,
@@ -2202,6 +2244,9 @@ mod tests {
                         command: vec!["tokscale".into(), "sync".into()],
                         manifest_path: "/tmp/plugins/tokscale/plugin.toml".into(),
                         enabled: true,
+                        builtin: false,
+                        last_error: None,
+                        last_run_secs: None,
                     }];
                     ("200 OK", serde_json::to_string(&plugins).unwrap())
                 } else if first_line.starts_with("POST /v1/plugins/tokscale/test ") {

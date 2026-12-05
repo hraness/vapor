@@ -11,6 +11,7 @@ use vapor::daemon::{
     status_daemon, stop_daemon, uninstall_daemon,
 };
 use vapor::doctor::{collect_doctor_report, format_doctor_report};
+use vapor::plugin_scaffold::{self, Scaffold};
 use vapor::rex::{RexEnv, open_url_via_rex, rex_status_summary};
 use vapor::swap::{PtySessionRunner, RunnerConfig};
 use vapor_proto::{
@@ -73,6 +74,25 @@ enum Command {
     PluginTest {
         name: String,
     },
+    PluginReload,
+    /// Write an editable copy of a built-in into the plugins folder.
+    PluginEject {
+        builtin: String,
+        force: bool,
+        dir: Option<PathBuf>,
+    },
+    /// Scaffold a new plugin in the plugins folder.
+    PluginNew {
+        name: String,
+        scaffold: Scaffold,
+        force: bool,
+        dir: Option<PathBuf>,
+    },
+    /// Pin a task's name, or with `title: None` return it to its automatic name.
+    TaskRename {
+        id: String,
+        title: Option<String>,
+    },
     RexStatus,
     Dispatch {
         project: Option<String>,
@@ -119,15 +139,12 @@ where
         "plugin" | "plugins" => parse_plugin_args(iter),
         "rex" => parse_rex_args(iter),
         "dispatch" => parse_dispatch_args(iter),
-        "tasks" => {
-            if let Some(flag) = iter.next() {
-                if matches!(flag.as_str(), "-h" | "--help") {
-                    return Ok(Command::Help);
-                }
-                return Err(format!("unexpected argument `{flag}` for `vapor tasks`"));
-            }
-            Ok(Command::Tasks)
-        }
+        "tasks" => match iter.next().as_deref() {
+            None => Ok(Command::Tasks),
+            Some("-h" | "--help") => Ok(Command::Help),
+            Some("rename") => parse_task_rename_args(iter),
+            Some(flag) => Err(format!("unexpected argument `{flag}` for `vapor tasks`")),
+        },
         "doctor" => parse_doctor_args(iter),
         "login" => parse_login_args(iter),
         "logout" => {
@@ -433,15 +450,153 @@ where
     }
 }
 
+/// `vapor tasks rename <id> <title...>` pins a name; `vapor tasks rename <id> --auto`
+/// returns the task to its automatic name.
+fn parse_task_rename_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    const USAGE: &str =
+        "usage: vapor tasks rename <id> <title...> | vapor tasks rename <id> --auto";
+    let Some(id) = iter.next().filter(|v| !v.is_empty()) else {
+        return Err(USAGE.to_string());
+    };
+    if matches!(id.as_str(), "-h" | "--help") {
+        return Ok(Command::Help);
+    }
+    let rest: Vec<String> = iter.collect();
+    if rest.iter().any(|arg| arg == "--auto") {
+        if rest.len() > 1 {
+            return Err(format!("`--auto` takes no title ({USAGE})"));
+        }
+        return Ok(Command::TaskRename { id, title: None });
+    }
+    let title = rest.join(" ");
+    if title.trim().is_empty() {
+        return Err(format!("missing a title, or `--auto` ({USAGE})"));
+    }
+    Ok(Command::TaskRename {
+        id,
+        title: Some(title.trim().to_string()),
+    })
+}
+
+/// The flags `plugin eject` and `plugin new` share, plus `--capability` / `--events`.
+struct ScaffoldFlags {
+    positional: Vec<String>,
+    force: bool,
+    dir: Option<PathBuf>,
+    capability: Option<String>,
+    events: Option<Vec<String>>,
+}
+
+fn parse_scaffold_flags<I>(iter: I, command: &str) -> Result<ScaffoldFlags, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut flags = ScaffoldFlags {
+        positional: Vec::new(),
+        force: false,
+        dir: None,
+        capability: None,
+        events: None,
+    };
+    let mut iter = iter.peekable();
+    while let Some(arg) = iter.next() {
+        let mut value = |flag: &str| {
+            iter.next()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| format!("`{flag}` needs a value for `vapor plugin {command}`"))
+        };
+        match arg.as_str() {
+            "--force" => flags.force = true,
+            "--dir" => flags.dir = Some(PathBuf::from(value("--dir")?)),
+            "--capability" if command == "new" => flags.capability = Some(value("--capability")?),
+            "--events" if command == "new" => {
+                flags.events = Some(
+                    value("--events")?
+                        .split(',')
+                        .map(|event| event.trim().to_string())
+                        .filter(|event| !event.is_empty())
+                        .collect(),
+                );
+            }
+            other if other.starts_with('-') => {
+                return Err(format!(
+                    "unknown flag `{other}` for `vapor plugin {command}`"
+                ));
+            }
+            _ => flags.positional.push(arg),
+        }
+    }
+    Ok(flags)
+}
+
 fn parse_plugin_args<I>(mut iter: I) -> Result<Command, String>
 where
     I: Iterator<Item = String>,
 {
+    const EXPECTED: &str = "expected: ls, test, reload, new, eject";
     let Some(sub) = iter.next() else {
-        return Err("missing `plugin` subcommand (expected: ls, test)".to_string());
+        return Err(format!("missing `plugin` subcommand ({EXPECTED})"));
     };
     match sub.as_str() {
         "ls" | "list" => Ok(Command::PluginLs),
+        "reload" => match iter.next() {
+            None => Ok(Command::PluginReload),
+            Some(extra) => Err(format!(
+                "unexpected argument `{extra}` for `vapor plugin reload`"
+            )),
+        },
+        "eject" => {
+            let flags = parse_scaffold_flags(iter, "eject")?;
+            let [builtin] = flags.positional.as_slice() else {
+                return Err(format!(
+                    "usage: vapor plugin eject <built-in> [--force] [--dir <plugins-dir>] (built-ins: {})",
+                    plugin_scaffold::EJECTABLE.join(", ")
+                ));
+            };
+            // Fail on a name that cannot be ejected before touching anything.
+            plugin_scaffold::eject_files(builtin)?;
+            Ok(Command::PluginEject {
+                builtin: builtin
+                    .strip_prefix("builtin:")
+                    .unwrap_or(builtin)
+                    .to_string(),
+                force: flags.force,
+                dir: flags.dir,
+            })
+        }
+        "new" => {
+            let flags = parse_scaffold_flags(iter, "new")?;
+            let [name] = flags.positional.as_slice() else {
+                return Err(
+                    "usage: vapor plugin new <name> [--capability name_task | --events a,b] [--force] [--dir <plugins-dir>]"
+                        .to_string(),
+                );
+            };
+            plugin_scaffold::validate_plugin_name(name)?;
+            let scaffold = match (flags.capability, flags.events) {
+                (Some(_), Some(_)) => {
+                    return Err("pass `--capability` or `--events`, not both".to_string());
+                }
+                (Some(capability), None) => {
+                    plugin_scaffold::validate_capability(&capability)?;
+                    Scaffold::Capability(capability)
+                }
+                (None, Some(events)) => {
+                    plugin_scaffold::validate_events(&events)?;
+                    Scaffold::Events(events)
+                }
+                (None, None) => Scaffold::Events(vec!["task_lifecycle".to_string()]),
+            };
+            Ok(Command::PluginNew {
+                name: name.clone(),
+                scaffold,
+                force: flags.force,
+                dir: flags.dir,
+            })
+        }
         "test" => {
             let Some(name) = iter.next().filter(|v| !v.is_empty()) else {
                 return Err("missing `<name>` for `vapor plugin test`".to_string());
@@ -458,7 +613,7 @@ where
         }
         "-h" | "--help" => Ok(Command::Help),
         other => Err(format!(
-            "unknown `plugin` subcommand `{other}` (expected: ls, test)"
+            "unknown `plugin` subcommand `{other}` ({EXPECTED})"
         )),
     }
 }
@@ -651,6 +806,8 @@ USAGE:
       above or VAPOR_AUTO_APPROVE=0 / VAPOR_AUTO_CONTINUE=0.
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor tasks
+  vapor tasks rename <id> <title...>      Pin a name; automatic renaming leaves it alone
+  vapor tasks rename <id> --auto          Unpin: the name follows the work again
   vapor pool ls
   vapor pool add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>]
   vapor pool import
@@ -666,8 +823,13 @@ USAGE:
   vapor cloud status
   vapor cloud link --json-stdin
   vapor cloud unlink --json-stdin
-  vapor plugin ls
+  vapor plugin ls                         Plugins and built-ins, with each one's last error
   vapor plugin test <name>
+  vapor plugin reload                     Reread the plugins folder now
+  vapor plugin new <name> [--capability name_task | --events a,b] [--force]
+  vapor plugin eject session-namer [--force]
+      Write an editable copy of the built-in session namer into
+      ~/.config/vapor/plugins/session-namer/. See docs/extensions.md.
   vapor rex status
   vapor doctor [--json]
   vapor --help | --version
@@ -971,7 +1133,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 let home = env::var_os("HOME")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from("."));
-                scan_local_plugins(&home)
+                offline_plugin_list(&home)
             };
 
             if plugins.is_empty() {
@@ -981,7 +1143,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 return Ok(0);
             }
             println!(
-                "{:<20} {:<8} {:<8} {:<28} CAPABILITIES",
+                "{:<24} {:<8} {:<9} {:<28} CAPABILITIES",
                 "NAME", "MODE", "ENABLED", "EVENTS"
             );
             for p in &plugins {
@@ -995,11 +1157,73 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 } else {
                     p.capabilities.join(",")
                 };
-                let enabled = if p.enabled { "yes" } else { "no" };
+                // A built-in that is listed as off has handed its job to a plugin.
+                let enabled = match (p.enabled, p.builtin) {
+                    (true, _) => "yes",
+                    (false, true) => "replaced",
+                    (false, false) => "no",
+                };
                 println!(
-                    "{:<20} {:<8} {:<8} {:<28} {caps}",
+                    "{:<24} {:<8} {:<9} {:<28} {caps}",
                     p.name, p.mode, enabled, events
                 );
+                if let Some(err) = &p.last_error {
+                    println!("  last run failed: {err}");
+                }
+            }
+            Ok(0)
+        }
+        Command::PluginReload => {
+            let client = VaporClient::from_env()?;
+            let plugins = client.reload_plugins().await?;
+            let loaded = plugins.iter().filter(|p| !p.builtin).count();
+            println!("Reloaded: {loaded} plugin(s). Run `vapor plugin ls` to see them.");
+            Ok(0)
+        }
+        Command::PluginEject {
+            builtin,
+            force,
+            dir,
+        } => {
+            let files = plugin_scaffold::eject_files(&builtin)?;
+            let plugins_dir = dir.unwrap_or_else(default_plugins_dir);
+            let written = plugin_scaffold::write_plugin(&plugins_dir, &builtin, &files, force)?;
+            println!("Wrote {}", written.display());
+            for file in &files {
+                println!("  {}", file.name);
+            }
+            println!(
+                "Vapor now asks this copy instead of builtin:{builtin}. Edit name.sh: the next rename uses it.\nDelete the folder to go back to the built-in."
+            );
+            reload_after_scaffold().await;
+            Ok(0)
+        }
+        Command::PluginNew {
+            name,
+            scaffold,
+            force,
+            dir,
+        } => {
+            let files = plugin_scaffold::new_plugin_files(&name, &scaffold);
+            let plugins_dir = dir.unwrap_or_else(default_plugins_dir);
+            let written = plugin_scaffold::write_plugin(&plugins_dir, &name, &files, force)?;
+            println!("Wrote {}", written.display());
+            for file in &files {
+                println!("  {}", file.name);
+            }
+            println!(
+                "Edit run.sh, then check it with `vapor plugin ls` and `vapor plugin test {name}`."
+            );
+            reload_after_scaffold().await;
+            Ok(0)
+        }
+        Command::TaskRename { id, title } => {
+            let client = VaporClient::from_env()?;
+            let task = client.rename_task(&id, title.as_deref()).await?;
+            if task.title_pinned {
+                println!("{}: named \"{}\" (pinned)", task.id, task.title);
+            } else {
+                println!("{}: automatic name \"{}\"", task.id, task.title);
             }
             Ok(0)
         }
@@ -1224,6 +1448,48 @@ fn format_task_state(state: TaskState) -> &'static str {
     }
 }
 
+/// `~/.config/vapor/plugins`, where the daemon looks for plugins unless told otherwise.
+fn default_plugins_dir() -> PathBuf {
+    env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".config")
+        .join("vapor")
+        .join("plugins")
+}
+
+/// Has a running daemon pick a new plugin up at once. It would notice by itself within a
+/// second or two, and a daemon that is not running reads the folder when it starts.
+async fn reload_after_scaffold() {
+    if let Ok(client) = VaporClient::from_env()
+        && client.health().await.unwrap_or(false)
+    {
+        let _ = client.reload_plugins().await;
+    }
+}
+
+fn offline_plugin_list(home: &Path) -> Vec<PluginInfo> {
+    let local = scan_local_plugins(home);
+    let namer_replaced = local
+        .iter()
+        .any(|p| p.enabled && p.mode == "hook" && p.capabilities.iter().any(|c| c == "name_task"));
+    let mut all = Vec::with_capacity(local.len() + 1);
+    all.push(PluginInfo {
+        name: "builtin:session-namer".to_string(),
+        mode: "builtin".to_string(),
+        events: Vec::new(),
+        capabilities: vec!["name_task".to_string()],
+        command: Vec::new(),
+        manifest_path: String::new(),
+        enabled: !namer_replaced,
+        builtin: true,
+        last_error: None,
+        last_run_secs: None,
+    });
+    all.extend(local);
+    all
+}
+
 fn scan_local_plugins(home: &Path) -> Vec<PluginInfo> {
     let dir = home.join(".config").join("vapor").join("plugins");
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -1232,7 +1498,12 @@ fn scan_local_plugins(home: &Path) -> Vec<PluginInfo> {
     let mut subdirs: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_dir())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with('.'))
+        })
         .collect();
     subdirs.sort();
 
@@ -1289,6 +1560,9 @@ fn parse_local_plugin_json(raw: &str, manifest_path: &Path) -> Option<PluginInfo
         command,
         manifest_path: manifest_path.display().to_string(),
         enabled,
+        builtin: false,
+        last_error: None,
+        last_run_secs: None,
     })
 }
 
@@ -1368,6 +1642,9 @@ fn parse_local_plugin_toml(raw: &str, manifest_path: &Path) -> Option<PluginInfo
         command,
         manifest_path: manifest_path.display().to_string(),
         enabled,
+        builtin: false,
+        last_error: None,
+        last_run_secs: None,
     })
 }
 
@@ -1727,6 +2004,117 @@ mod tests {
     }
 
     #[test]
+    fn parses_task_rename_and_plugin_scaffolding_commands() {
+        assert_eq!(
+            parse_args(vec_s(&[
+                "tasks", "rename", "task-1", "Router", "lint", "cleanup"
+            ]))
+            .unwrap(),
+            Command::TaskRename {
+                id: "task-1".into(),
+                title: Some("Router lint cleanup".into()),
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["tasks", "rename", "task-1", "--auto"])).unwrap(),
+            Command::TaskRename {
+                id: "task-1".into(),
+                title: None,
+            }
+        );
+        for bad in [
+            &["tasks", "rename"][..],
+            &["tasks", "rename", "task-1"],
+            &["tasks", "rename", "task-1", "--auto", "name"],
+        ] {
+            assert!(parse_args(vec_s(bad)).is_err(), "{bad:?}");
+        }
+
+        assert_eq!(
+            parse_args(vec_s(&["plugin", "reload"])).unwrap(),
+            Command::PluginReload
+        );
+        assert_eq!(
+            parse_args(vec_s(&[
+                "plugin",
+                "eject",
+                "builtin:session-namer",
+                "--force"
+            ]))
+            .unwrap(),
+            Command::PluginEject {
+                builtin: "session-namer".into(),
+                force: true,
+                dir: None,
+            }
+        );
+        assert!(parse_args(vec_s(&["plugin", "eject", "dispatcher"])).is_err());
+        assert!(parse_args(vec_s(&["plugin", "eject"])).is_err());
+
+        assert_eq!(
+            parse_args(vec_s(&["plugin", "new", "notify"])).unwrap(),
+            Command::PluginNew {
+                name: "notify".into(),
+                scaffold: Scaffold::Events(vec!["task_lifecycle".into()]),
+                force: false,
+                dir: None,
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&[
+                "plugin",
+                "new",
+                "namer",
+                "--capability",
+                "name_task",
+                "--dir",
+                "/tmp/plugins"
+            ]))
+            .unwrap(),
+            Command::PluginNew {
+                name: "namer".into(),
+                scaffold: Scaffold::Capability("name_task".into()),
+                force: false,
+                dir: Some(PathBuf::from("/tmp/plugins")),
+            }
+        );
+        assert_eq!(
+            parse_args(vec_s(&[
+                "plugin",
+                "new",
+                "log",
+                "--events",
+                "limit_hit, task_removed"
+            ]))
+            .unwrap(),
+            Command::PluginNew {
+                name: "log".into(),
+                scaffold: Scaffold::Events(vec!["limit_hit".into(), "task_removed".into()]),
+                force: false,
+                dir: None,
+            }
+        );
+        for bad in [
+            &["plugin", "new"][..],
+            &["plugin", "new", "Bad Name"],
+            &["plugin", "new", "x", "--events", "no_such_event"],
+            &[
+                "plugin",
+                "new",
+                "x",
+                "--events",
+                "limit_hit",
+                "--capability",
+                "name_task",
+            ],
+            &["plugin", "new", "x", "--nope"],
+            &["plugin", "reload", "extra"],
+        ] {
+            assert!(parse_args(vec_s(bad)).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
     fn parses_dispatch_tasks_and_extracts_task_flag() {
         assert_eq!(
             parse_args(vec_s(&[
@@ -1887,6 +2275,19 @@ mod tests {
             vec!["session_ended", "handoff_committed"]
         );
         assert!(plugins[1].enabled);
+
+        // Hidden dot-directories are ignored, and the offline CLI list includes the built-in namer.
+        let hidden = dir.join(".config/vapor/plugins/.hidden");
+        fs::create_dir_all(&hidden).unwrap();
+        fs::write(
+            hidden.join("plugin.toml"),
+            "name = \"hidden\"\ncommand = [\"/bin/true\"]\ncapabilities = [\"name_task\"]\n",
+        )
+        .unwrap();
+        let listed = offline_plugin_list(&dir);
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0].name, "builtin:session-namer");
+        assert!(listed[0].builtin && listed[0].enabled);
 
         let _ = fs::remove_dir_all(&dir);
     }

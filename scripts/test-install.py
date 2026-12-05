@@ -69,8 +69,11 @@ if name.endswith(".tar.gz"):
     # large debug daemon for the identical-install and blocked-path cases.
     # Content hashes invalidate the cache when the failed-staging fixture
     # changes its CLI, retaining every installer and preservation assertion.
-    inputs = "".join(hashlib.sha256((payload / binary).read_bytes()).hexdigest()
-                     for binary in ("vapor", "vapord"))
+    daemon_stat = (payload / "vapord").stat()
+    inputs = (
+        hashlib.sha256((payload / "vapor").read_bytes()).hexdigest()
+        + f":{daemon_stat.st_size}:{daemon_stat.st_mtime_ns}"
+    )
     archive, identity = payload / name, payload / f"{name}.inputs"
     if not archive.exists() or not identity.exists() or identity.read_text() != inputs:
         directory = name.removesuffix(".tar.gz")

@@ -19,8 +19,28 @@ fn dst_100_seeds_fast() {
     let mut total_network_drops = 0u64;
     let mut total_lease_expirations = 0u64;
 
-    for seed in 0..100u64 {
-        let report = run_seed(seed, 200, FaultConfig::aggressive());
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().min(8))
+        .unwrap_or(4);
+    let reports: Vec<_> = std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(workers);
+        for worker in 0..workers {
+            handles.push(s.spawn(move || {
+                let mut local = Vec::new();
+                let mut seed = worker as u64;
+                while seed < 100 {
+                    local.push(run_seed(seed, 200, FaultConfig::aggressive()));
+                    seed += workers as u64;
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("DST seed worker panicked"))
+            .collect()
+    });
+    for report in reports {
         total_events += report.total_events;
         total_swaps += report.total_swaps_committed;
         total_withdrawals += report.total_withdrawals;
@@ -116,6 +136,7 @@ fn dst_traces_pass_tla_validator() {
     let mut validated_files = 0usize;
     let mut validated_events = 0usize;
 
+    let mut trace_jobs = Vec::new();
     for (label, seed, ticks, config) in scenarios {
         let report = run_seed(seed, ticks, config);
         for (sess_id, trace) in &report.session_traces {
@@ -126,27 +147,37 @@ fn dst_traces_pass_tla_validator() {
             );
             let trace_file = tmp.join(format!("vapor_dst_tla_{label}_{seed}_{}.jsonl", sess_id.0));
             write_trace_jsonl(&trace_file, trace).expect("write JSONL trace");
+            validated_files += 1;
+            validated_events += trace.len();
+            trace_jobs.push((label, sess_id.0.clone(), trace_file));
+        }
+    }
 
-            let output = Command::new("python3")
-                .arg(&validator_path)
-                .arg(&trace_file)
-                .output()
-                .expect("failed to invoke python3 validate_trace.py");
-
-            let _ = std::fs::remove_file(&trace_file);
-
+    std::thread::scope(|s| {
+        let mut handles = Vec::with_capacity(trace_jobs.len());
+        for (label, sess_id, trace_file) in trace_jobs {
+            let validator = &validator_path;
+            handles.push(s.spawn(move || {
+                let output = Command::new("python3")
+                    .arg(validator)
+                    .arg(&trace_file)
+                    .output()
+                    .expect("failed to invoke python3 validate_trace.py");
+                let _ = std::fs::remove_file(&trace_file);
+                (label, sess_id, output)
+            }));
+        }
+        for h in handles {
+            let (label, sess_id, output) = h.join().expect("validator thread panicked");
             assert!(
                 output.status.success(),
-                "validate_trace.py failed for {label}/{} (status={}):\nstdout: {}\nstderr: {}",
-                sess_id.0,
+                "validate_trace.py failed for {label}/{sess_id} (status={}):\nstdout: {}\nstderr: {}",
                 output.status,
                 String::from_utf8_lossy(&output.stdout),
                 String::from_utf8_lossy(&output.stderr),
             );
-            validated_files += 1;
-            validated_events += trace.len();
         }
-    }
+    });
 
     assert_eq!(
         validated_files, 9,

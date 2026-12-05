@@ -1,18 +1,19 @@
 //! Shared daemon state, atomic JSON persistence, lease reaper, and reset-hook dispatch.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock as StdRwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::{Mutex, RwLock, broadcast};
 use vapor_core::{
-    DEFAULT_MAX_PANES_PER_WINDOW, PoolLedger, RemoveAccountError, RexSessionInfo, RouteOverride,
-    RoutePlacement, RoutePlan, RoutingConfig, RoutingPolicy, apply_route_override,
-    extract_at_project, resolve_dispatch_with_config,
+    DEFAULT_MAX_PANES_PER_WINDOW, NameSignals, PoolLedger, RemoveAccountError, RexSessionInfo,
+    RouteOverride, RoutePlacement, RoutePlan, RoutingConfig, RoutingPolicy, apply_route_override,
+    builtin_session_name, extract_at_project, make_pane_slug, resolve_dispatch_with_config,
+    tidy_title,
 };
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
@@ -22,8 +23,8 @@ use vapor_proto::{
     TaskOrigin, TaskRecord, TaskState,
 };
 
-use crate::plugins::{PluginRegistry, default_plugins_dir};
-use crate::rex_client::{CliRexClient, RexClient};
+use crate::plugins::{PluginRegistry, default_plugins_dir, parse_name_answer, task_env, wire_word};
+use crate::rex_client::{BlockProcess, CliRexClient, RexClient, locate_focus_target};
 use crate::tasks::{TaskStore, save_tasks_atomic};
 
 /// Whether a process with this pid still exists. A pid we may not signal still exists.
@@ -108,6 +109,17 @@ const EVENT_CHANNEL_CAPACITY: usize = 256;
 const CODEX_CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
 const ROUTE_DISPATCH_PLUGIN_TIMEOUT: Duration = Duration::from_millis(1500);
 const SELECT_ACCOUNT_PLUGIN_TIMEOUT: Duration = Duration::from_millis(1000);
+/// How long a `name_task` plugin may take. Naming never holds anything up, so this is
+/// generous enough for a plugin that asks a model; past it the built-in namer answers.
+const NAME_TASK_PLUGIN_TIMEOUT: Duration = Duration::from_secs(10);
+/// The least time between two automatic renames of one task. A title that changes sooner
+/// waits, and the newest one is applied when the time is up.
+const AUTO_RENAME_INTERVAL: Duration = Duration::from_secs(5);
+/// A task first heard of this long after it was created was not just created (it was loaded
+/// from disk after a restart).
+const CREATED_WINDOW_SECS: u64 = 10;
+/// The most finished panes checked for reuse on one dispatch.
+const MAX_REUSE_CHECKS: usize = 8;
 const MAX_SCANNED_PROJECTS: usize = 200;
 const MAX_LISTED_PROJECTS: usize = 25;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -280,7 +292,120 @@ pub struct DaemonState {
     inner: Arc<DaemonStateInner>,
 }
 
+/// What the daemon remembers about a task's name while it runs. Not persisted: after a
+/// restart the wrapper's next title report fills it in again.
+#[derive(Debug, Clone, Default)]
+struct NamingNote {
+    /// The window title the client last set, as the wrapper reported it.
+    terminal_title: Option<String>,
+    last_auto_rename: Option<Instant>,
+    /// A rename is already waiting for [`AUTO_RENAME_INTERVAL`] to pass.
+    flush_scheduled: bool,
+    /// Monotonic counter bumped on every manual pin/unpin so a slow unpin plugin cannot
+    /// overwrite a pin or rename that arrived while it was running.
+    rename_epoch: u64,
+}
+
+/// How a task last looked to plugins, to tell what changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SeenTask {
+    state: TaskState,
+    needs_you: bool,
+    title: String,
+}
+
+impl SeenTask {
+    fn of(task: &TaskRecord) -> Self {
+        Self {
+            state: task.state,
+            needs_you: task.attention.is_some(),
+            title: task.title.clone(),
+        }
+    }
+}
+
+/// The `task_lifecycle` transitions between how a task last looked and how it looks now.
+/// `previous` is `None` for a task not seen before; it counts as created only when
+/// `just_created` (a task loaded from disk is not new).
+fn lifecycle_transitions(
+    previous: Option<&SeenTask>,
+    task: &TaskRecord,
+    just_created: bool,
+) -> Vec<&'static str> {
+    let Some(previous) = previous else {
+        return if just_created {
+            vec!["created"]
+        } else {
+            Vec::new()
+        };
+    };
+    let mut transitions = Vec::new();
+    if previous.title != task.title {
+        transitions.push("renamed");
+    }
+    if previous.state != task.state {
+        transitions.push("state_changed");
+        match task.state {
+            TaskState::Idle => transitions.push("idle"),
+            TaskState::Exited | TaskState::Failed
+                if !matches!(previous.state, TaskState::Exited | TaskState::Failed) =>
+            {
+                transitions.push("exited");
+            }
+            _ => {}
+        }
+    }
+    if task.attention.is_some() && !previous.needs_you {
+        transitions.push("needs_you");
+    }
+    transitions
+}
+
+struct RuntimeNotes {
+    naming: StdMutex<HashMap<String, NamingNote>>,
+    seen: StdMutex<HashMap<String, SeenTask>>,
+    /// The least time between two automatic renames of one task, in milliseconds.
+    auto_rename_interval_ms: AtomicU64,
+    /// Serializes Rex pane relabelling so rapid renames always apply in order.
+    relabel_lock: Mutex<()>,
+}
+
+impl Default for RuntimeNotes {
+    fn default() -> Self {
+        Self {
+            naming: StdMutex::default(),
+            seen: StdMutex::default(),
+            auto_rename_interval_ms: AtomicU64::new(AUTO_RENAME_INTERVAL.as_millis() as u64),
+            relabel_lock: Mutex::new(()),
+        }
+    }
+}
+
+/// Input of the `name_task` capability.
+#[derive(Serialize)]
+struct NameTaskPluginRequest<'a> {
+    action: &'static str,
+    /// Why a name is asked for now: created, terminal_title, idle or unpinned.
+    reason: &'a str,
+    task: &'a TaskRecord,
+    signals: &'a NameSignals,
+}
+
+/// The name a task falls back to when nothing better is known: its prompt's slug, or its
+/// folder for a session started by hand.
+fn base_title(task: &TaskRecord) -> String {
+    if task.origin == TaskOrigin::Terminal || task.prompt.trim().is_empty() {
+        let folder = Path::new(task.cwd.trim_end_matches('/'))
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty());
+        return folder.unwrap_or_else(|| task.cwd.clone());
+    }
+    make_pane_slug(extract_at_project(&task.prompt).1)
+}
+
 struct DaemonStateInner {
+    runtime: Arc<RuntimeNotes>,
     ledger: Arc<RwLock<PoolLedger>>,
     tasks: Arc<StdRwLock<TaskStore>>,
     policy: RoutingPolicy,
@@ -302,6 +427,39 @@ fn derive_tasks_path(state_path: Option<&Path>) -> Option<PathBuf> {
     state_path.map(|p| p.with_file_name("tasks.json"))
 }
 
+fn sanitize_bucket_label(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_dash = false;
+    for c in input.chars() {
+        if out.len() >= 64 {
+            break;
+        }
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            prev_dash = false;
+        } else if matches!(c, '-' | '_' | '.' | ' ') && !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+fn window_in_bucket_family(window: &vapor_core::RexWindowInfo, base_window: &str) -> bool {
+    let Some(label) = window.label.as_deref() else {
+        return false;
+    };
+    let base_lower = base_window.trim().to_ascii_lowercase();
+    let label_lower = label.trim().to_ascii_lowercase();
+    if label_lower == base_lower {
+        return true;
+    }
+    let prefix = format!("{base_lower}-");
+    label_lower
+        .strip_prefix(&prefix)
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
+}
+
 impl DaemonState {
     /// Creates a new in-memory `DaemonState` with an empty `PoolLedger`.
     pub fn new(
@@ -313,6 +471,7 @@ impl DaemonState {
         let tasks_path = derive_tasks_path(state_path.as_deref());
         Self {
             inner: Arc::new(DaemonStateInner {
+                runtime: Arc::default(),
                 ledger: Arc::new(RwLock::new(PoolLedger::new())),
                 tasks: Arc::new(StdRwLock::new(TaskStore::new())),
                 policy,
@@ -370,6 +529,7 @@ impl DaemonState {
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         Ok(Self {
             inner: Arc::new(DaemonStateInner {
+                runtime: Arc::default(),
                 ledger: Arc::new(RwLock::new(ledger)),
                 tasks: Arc::new(StdRwLock::new(tasks)),
                 policy,
@@ -393,6 +553,7 @@ impl DaemonState {
     pub fn with_plugins(self, plugins: PluginRegistry) -> Self {
         Self {
             inner: Arc::new(DaemonStateInner {
+                runtime: Arc::clone(&self.inner.runtime),
                 ledger: Arc::clone(&self.inner.ledger),
                 tasks: Arc::clone(&self.inner.tasks),
                 policy: self.inner.policy.clone(),
@@ -416,6 +577,7 @@ impl DaemonState {
     pub fn with_rex_client(self, rex_client: Arc<dyn RexClient>) -> Self {
         Self {
             inner: Arc::new(DaemonStateInner {
+                runtime: Arc::clone(&self.inner.runtime),
                 ledger: Arc::clone(&self.inner.ledger),
                 tasks: Arc::clone(&self.inner.tasks),
                 policy: self.inner.policy.clone(),
@@ -439,6 +601,7 @@ impl DaemonState {
     pub fn with_home_dir(self, home_dir: PathBuf) -> Self {
         Self {
             inner: Arc::new(DaemonStateInner {
+                runtime: Arc::clone(&self.inner.runtime),
                 ledger: Arc::clone(&self.inner.ledger),
                 tasks: Arc::clone(&self.inner.tasks),
                 policy: self.inner.policy.clone(),
@@ -462,6 +625,7 @@ impl DaemonState {
     pub fn with_host_id(self, host_id: HostId) -> Self {
         Self {
             inner: Arc::new(DaemonStateInner {
+                runtime: Arc::clone(&self.inner.runtime),
                 ledger: Arc::clone(&self.inner.ledger),
                 tasks: Arc::clone(&self.inner.tasks),
                 policy: self.inner.policy.clone(),
@@ -539,9 +703,11 @@ impl DaemonState {
             None
         };
 
+        if let PoolEvent::SessionTitle { session_id, title } = &event {
+            self.observe_terminal_title(session_id, title);
+        }
         if !event.is_host_local() {
-            self.inner.plugins.dispatch_event(&event);
-            let _ = self.inner.events.send(event);
+            self.publish(event);
         }
 
         if let Some(task) = updated_task {
@@ -552,12 +718,13 @@ impl DaemonState {
                 if let Ok(mut store) = self.inner.tasks.write() {
                     store.remove(&task.id);
                 }
+                // The row goes away, but plugins still hear that the session ended.
+                self.note_lifecycle(&task);
                 PoolEvent::TaskRemoved { task_id: task.id }
             } else {
                 PoolEvent::TaskUpdated(task)
             };
-            self.inner.plugins.dispatch_event(&task_event);
-            let _ = self.inner.events.send(task_event);
+            self.publish(task_event);
             if self.inner.tasks_path.is_some()
                 && let Ok(handle) = tokio::runtime::Handle::try_current()
             {
@@ -569,6 +736,441 @@ impl DaemonState {
                 });
             }
         }
+    }
+
+    /// Sends an event to plugins and live subscribers, and tells `task_lifecycle` plugins
+    /// what changed about a task.
+    fn publish(&self, event: PoolEvent) {
+        match &event {
+            PoolEvent::TaskUpdated(task) => self.note_lifecycle(task),
+            PoolEvent::TaskRemoved { task_id } => {
+                if let Ok(mut seen) = self.inner.runtime.seen.lock() {
+                    seen.remove(task_id);
+                }
+                if let Ok(mut naming) = self.inner.runtime.naming.lock() {
+                    naming.remove(task_id);
+                }
+            }
+            _ => {}
+        }
+        self.inner.plugins.dispatch_event(&event);
+        let _ = self.inner.events.send(event);
+    }
+
+    /// Works out what changed about `task` since plugins last saw it and sends each change
+    /// as a `task_lifecycle` event. Fire and forget: nothing waits on a plugin.
+    fn note_lifecycle(&self, task: &TaskRecord) {
+        let previous = match self.inner.runtime.seen.lock() {
+            Ok(mut seen) => seen.insert(task.id.clone(), SeenTask::of(task)),
+            Err(_) => return,
+        };
+        let just_created =
+            Self::now_secs().saturating_sub(task.created_at_secs) <= CREATED_WINDOW_SECS;
+        let transitions = lifecycle_transitions(previous.as_ref(), task, just_created);
+        if transitions.is_empty() {
+            return;
+        }
+        // A plugin that names tasks gets asked when a task appears and each time a turn
+        // ends; the built-in namer only has something new when the terminal title changes.
+        if transitions.iter().any(|t| matches!(*t, "created" | "idle"))
+            && !task.title_pinned
+            && self
+                .inner
+                .plugins
+                .active_capability_plugin("name_task")
+                .is_some()
+        {
+            let reason = if transitions.contains(&"created") {
+                "created"
+            } else {
+                "idle"
+            };
+            self.schedule_auto_name(task.id.clone(), reason, Duration::ZERO);
+        }
+        if !self.inner.plugins.has_subscriber("task_lifecycle") {
+            return;
+        }
+        let terminal_title = self.terminal_title_of(&task.id);
+        for transition in transitions {
+            let payload = serde_json::json!({
+                "event": "task_lifecycle",
+                "transition": transition,
+                "task": task,
+                "previous_state": previous.as_ref().map(|seen| seen.state),
+                "previous_title": previous.as_ref().map(|seen| seen.title.as_str()),
+                "terminal_title": terminal_title,
+            });
+            let mut env = task_env(task);
+            env.push(("VAPOR_TRANSITION".to_string(), transition.to_string()));
+            env.push((
+                "VAPOR_TERMINAL_TITLE".to_string(),
+                terminal_title.clone().unwrap_or_default(),
+            ));
+            self.inner
+                .plugins
+                .dispatch_payload("task_lifecycle", payload.to_string(), env);
+        }
+    }
+
+    fn terminal_title_of(&self, task_id: &str) -> Option<String> {
+        self.inner
+            .runtime
+            .naming
+            .lock()
+            .ok()?
+            .get(task_id)?
+            .terminal_title
+            .clone()
+    }
+
+    /// Records the window title a session's client set and renames its task to follow it.
+    fn observe_terminal_title(&self, session_id: &vapor_proto::SessionId, title: &str) {
+        let Some(task) = self.inner.tasks.read().ok().and_then(|store| {
+            store
+                .list()
+                .into_iter()
+                .find(|task| task.session_id.as_ref() == Some(session_id))
+        }) else {
+            return;
+        };
+        let title = title.trim();
+        let changed = match self.inner.runtime.naming.lock() {
+            Ok(mut naming) => {
+                let note = naming.entry(task.id.clone()).or_default();
+                let new = (!title.is_empty()).then(|| title.to_string());
+                let changed = note.terminal_title != new;
+                note.terminal_title = new;
+                changed
+            }
+            Err(_) => false,
+        };
+        if changed && !task.title_pinned {
+            self.schedule_auto_name(task.id, "terminal_title", Duration::ZERO);
+        }
+    }
+
+    /// Names `task_id` automatically after `delay`, off the caller's path.
+    fn schedule_auto_name(&self, task_id: String, reason: &'static str, delay: Duration) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let state = self.clone();
+        handle.spawn(async move {
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+                if let Ok(mut naming) = state.inner.runtime.naming.lock()
+                    && let Some(note) = naming.get_mut(&task_id)
+                {
+                    note.flush_scheduled = false;
+                }
+            }
+            state.auto_name_task(&task_id, reason).await;
+        });
+    }
+
+    /// The name the namer gives `task` now: a `name_task` plugin's answer, or the built-in
+    /// namer's when there is no such plugin or it failed. `None` keeps the current name.
+    async fn propose_task_name(&self, task: &TaskRecord, reason: &str) -> Option<String> {
+        let signals = NameSignals {
+            terminal_title: self.terminal_title_of(&task.id),
+            prompt: task.prompt.clone(),
+            cwd: task.cwd.clone(),
+            headline: task.headline.clone(),
+            state: wire_word(&task.state),
+        };
+        let request = NameTaskPluginRequest {
+            action: "name_task",
+            reason,
+            task,
+            signals: &signals,
+        };
+        if let Ok(payload) = serde_json::to_string(&request) {
+            let mut env = task_env(task);
+            env.push((
+                "VAPOR_TERMINAL_TITLE".to_string(),
+                signals.terminal_title.clone().unwrap_or_default(),
+            ));
+            env.push(("VAPOR_NAME_REASON".to_string(), reason.to_string()));
+            match self
+                .inner
+                .plugins
+                .invoke_raw_action("name_task", payload, env, Some(NAME_TASK_PLUGIN_TIMEOUT))
+                .await
+            {
+                Some(Ok((plugin, stdout))) => match parse_name_answer(&stdout) {
+                    Ok(answer) => return answer,
+                    Err(err) => {
+                        let err = format!("plugin '{plugin}' gave an unusable name: {err}");
+                        self.inner.plugins.record_failure(&plugin, &err);
+                        eprintln!("vapord: {err}; using the built-in namer");
+                    }
+                },
+                Some(Err(err)) => {
+                    eprintln!("vapord: name_task plugin failed ({err}); using the built-in namer");
+                }
+                None => {}
+            }
+        }
+        builtin_session_name(&signals)
+    }
+
+    /// Renames a task to follow its work, unless a person pinned its name. At most one
+    /// automatic rename per task every [`AUTO_RENAME_INTERVAL`]; a change that comes sooner
+    /// is applied when the interval is up.
+    async fn auto_name_task(&self, task_id: &str, reason: &'static str) {
+        let Some(task) = self.get_task(task_id) else {
+            return;
+        };
+        if task.title_pinned {
+            return;
+        }
+        let wait = match self.inner.runtime.naming.lock() {
+            Ok(mut naming) => {
+                let note = naming.entry(task_id.to_string()).or_default();
+                let interval = Duration::from_millis(
+                    self.inner
+                        .runtime
+                        .auto_rename_interval_ms
+                        .load(Ordering::Relaxed),
+                );
+                let wait = note
+                    .last_auto_rename
+                    .map(|at| interval.saturating_sub(at.elapsed()))
+                    .filter(|wait| !wait.is_zero());
+                match wait {
+                    Some(_) if note.flush_scheduled => return,
+                    Some(wait) => {
+                        note.flush_scheduled = true;
+                        Some(wait)
+                    }
+                    None => None,
+                }
+            }
+            Err(_) => return,
+        };
+        if let Some(wait) = wait {
+            self.schedule_auto_name(task_id.to_string(), reason, wait);
+            return;
+        }
+
+        let Some(title) = self.propose_task_name(&task, reason).await else {
+            return;
+        };
+        let renamed = {
+            let Ok(mut store) = self.inner.tasks.write() else {
+                return;
+            };
+            // The task may have been pinned, renamed or dismissed while the namer ran.
+            match store.get(task_id) {
+                Some(mut current) if !current.title_pinned && current.title != title => {
+                    current.title = title;
+                    current.updated_at_secs = Self::now_secs();
+                    store.upsert(current.clone());
+                    Some(current)
+                }
+                _ => None,
+            }
+        };
+        let Some(renamed) = renamed else {
+            return;
+        };
+        if let Ok(mut naming) = self.inner.runtime.naming.lock() {
+            naming
+                .entry(task_id.to_string())
+                .or_default()
+                .last_auto_rename = Some(Instant::now());
+        }
+        self.after_rename(renamed).await;
+    }
+
+    /// Persists a renamed task, relabels its Rex pane and tells subscribers.
+    async fn after_rename(&self, task: TaskRecord) {
+        if let Err(err) = self.persist_tasks().await {
+            eprintln!("vapord: failed to persist tasks.json after a rename: {err}");
+        }
+        self.relabel_rex_block(&task);
+        self.emit_event(PoolEvent::TaskUpdated(task));
+    }
+
+    /// Gives a dispatched task's Rex pane a label that follows its title. Best effort, and
+    /// only for panes the daemon made: a pane a person opened keeps the label they see.
+    /// Window labels are left alone, since routing finds a task's group by them.
+    fn relabel_rex_block(&self, task: &TaskRecord) {
+        if task.origin != TaskOrigin::Dispatch || task.rex_block.is_none() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let state = self.clone();
+        let task_id = task.id.clone();
+        handle.spawn(async move {
+            let _guard = state.inner.runtime.relabel_lock.lock().await;
+            let Some(latest) = state.get_task(&task_id) else {
+                return;
+            };
+            let Some(block_id) = latest.rex_block.clone() else {
+                return;
+            };
+            let slug = make_pane_slug(&latest.title);
+            let rex = Arc::clone(&state.inner.rex_client);
+            let _ = tokio::task::spawn_blocking(move || {
+                if !latest.rex_session.is_empty()
+                    && rex
+                        .rename_block(&latest.rex_session, &block_id, &slug)
+                        .is_ok()
+                {
+                    return;
+                }
+                let sessions = rex.list_sessions().unwrap_or_default();
+                let target = locate_focus_target(
+                    &sessions,
+                    &latest.rex_session,
+                    latest.rex_window.as_deref(),
+                    Some(block_id.as_str()),
+                );
+                if let (Some(session), Some(block)) = (target.session_id, target.block_id) {
+                    let _ = rex.rename_block(&session, &block, &slug);
+                }
+            })
+            .await;
+        });
+    }
+
+    /// Pins `title` as the task's name, or with `None` (or a blank title) unpins it and
+    /// returns the task to its automatic name. `Ok(None)` when there is no such task.
+    pub async fn rename_task(
+        &self,
+        id: &str,
+        title: Option<&str>,
+    ) -> io::Result<Option<TaskRecord>> {
+        let pinned = title.and_then(tidy_title);
+        let Some(task) = self.get_task(id) else {
+            return Ok(None);
+        };
+        let epoch = {
+            let mut notes = self
+                .inner
+                .runtime
+                .naming
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let note = notes.entry(id.to_string()).or_default();
+            note.rename_epoch = note.rename_epoch.wrapping_add(1);
+            note.rename_epoch
+        };
+        let title = match &pinned {
+            Some(title) => title.clone(),
+            None => {
+                let mut unpinned = task.clone();
+                unpinned.title_pinned = false;
+                self.propose_task_name(&unpinned, "unpinned")
+                    .await
+                    .unwrap_or_else(|| base_title(&task))
+            }
+        };
+        let renamed = {
+            let mut store = self
+                .inner
+                .tasks
+                .write()
+                .map_err(|_| io::Error::other("task store lock poisoned"))?;
+            let Some(mut current) = store.get(id) else {
+                return Ok(None);
+            };
+            if pinned.is_none() {
+                let latest_epoch = self
+                    .inner
+                    .runtime
+                    .naming
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(id)
+                    .map(|n| n.rename_epoch);
+                if latest_epoch != Some(epoch) {
+                    return Ok(Some(current));
+                }
+            }
+            current.title = title;
+            current.title_pinned = pinned.is_some();
+            current.updated_at_secs = Self::now_secs();
+            store.upsert(current.clone());
+            current
+        };
+        self.after_rename(renamed.clone()).await;
+        Ok(Some(renamed))
+    }
+
+    /// Marks the panes of finished dispatched tasks in `(session_id, base_window)` as free to
+    /// take over, after checking with Rex that their program really ended. Scoping the check
+    /// to the target session and window family ensures exited panes in other projects cannot
+    /// exhaust [`MAX_REUSE_CHECKS`] or add extra `rex` calls.
+    async fn mark_reusable_slots(
+        &self,
+        sessions: &mut [RexSessionInfo],
+        session_id: &str,
+        base_window: &str,
+    ) -> bool {
+        let finished: Vec<String> = self
+            .list_tasks()
+            .into_iter()
+            .filter(|task| {
+                task.state == TaskState::Exited
+                    && task.origin == TaskOrigin::Dispatch
+                    && task
+                        .host_id
+                        .as_ref()
+                        .is_none_or(|h| h == &self.inner.host_id)
+            })
+            .filter_map(|task| task.rex_block)
+            .collect();
+        let mut candidates = Vec::new();
+        for (si, session) in sessions.iter().enumerate() {
+            if session.id != session_id {
+                continue;
+            }
+            for (wi, window) in session.windows.iter().enumerate() {
+                if !window_in_bucket_family(window, base_window) {
+                    continue;
+                }
+                for (bi, slot) in window.slots.iter().enumerate() {
+                    if !slot.reusable
+                        && finished.contains(&slot.block_id)
+                        && candidates.len() < MAX_REUSE_CHECKS
+                    {
+                        candidates.push((si, wi, bi, session.id.clone(), slot.block_id.clone()));
+                    }
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return false;
+        }
+        let rex = Arc::clone(&self.inner.rex_client);
+        let ended = tokio::task::spawn_blocking(move || {
+            candidates
+                .into_iter()
+                .filter(|(_, _, _, session, block)| {
+                    matches!(
+                        rex.block_process(session, block),
+                        Ok(Some(BlockProcess::Exited))
+                    )
+                })
+                .map(|(si, wi, bi, _, _)| (si, wi, bi))
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        for &(si, wi, bi) in &ended {
+            sessions[si].windows[wi].slots[bi].reusable = true;
+        }
+        !ended.is_empty()
+    }
+
+    /// Scans the plugins folder again and returns the plugins now loaded.
+    pub fn reload_plugins(&self) -> Vec<PluginInfo> {
+        self.inner.plugins.reload();
+        self.inner.plugins.list_info()
     }
 
     /// Lists known local git repositories under `~/src` merged with active Rex sessions.
@@ -629,7 +1231,7 @@ impl DaemonState {
         let home = self.effective_home_dir();
         let default_cwd = home.to_string_lossy().into_owned();
         let rex_for_list = Arc::clone(&self.inner.rex_client);
-        let rex_sessions =
+        let mut rex_sessions =
             tokio::task::spawn_blocking(move || rex_for_list.list_sessions().unwrap_or_default())
                 .await
                 .unwrap_or_default();
@@ -655,7 +1257,7 @@ impl DaemonState {
                 rule.set_cwd = None;
             }
         }
-        let resolved = resolve_dispatch_with_config(
+        let mut resolved = resolve_dispatch_with_config(
             &prompt,
             req.project.as_deref(),
             validated_cwd,
@@ -666,6 +1268,29 @@ impl DaemonState {
             DEFAULT_MAX_PANES_PER_WINDOW,
             &routing_config,
         );
+        // Every group is full. Before opening another, see whether a finished task's pane
+        // can give up its place.
+        if let RoutePlacement::NewWindow { ref session_id } = resolved.plan.placement.clone()
+            && self
+                .mark_reusable_slots(
+                    &mut rex_sessions,
+                    session_id,
+                    resolved.intent.window_label(),
+                )
+                .await
+        {
+            resolved = resolve_dispatch_with_config(
+                &prompt,
+                req.project.as_deref(),
+                validated_cwd,
+                req.provider,
+                &known_projects,
+                &rex_sessions,
+                &default_cwd,
+                DEFAULT_MAX_PANES_PER_WINDOW,
+                &routing_config,
+            );
+        }
 
         let mut plan = resolved.plan;
         let mut provider = resolved.provider;
@@ -707,12 +1332,31 @@ impl DaemonState {
                         );
                         resp.cwd = None;
                     }
+                    let base_intent = resolved.intent.clone();
+                    let target_bucket = resp
+                        .window_label
+                        .as_deref()
+                        .map(sanitize_bucket_label)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| base_intent.window_label().to_string());
                     plan = apply_route_override(
-                        resolved.intent,
+                        base_intent.clone(),
                         &resp,
                         &rex_sessions,
                         resolved.max_panes_per_window,
                     );
+                    if let RoutePlacement::NewWindow { ref session_id } = plan.placement.clone()
+                        && self
+                            .mark_reusable_slots(&mut rex_sessions, session_id, &target_bucket)
+                            .await
+                    {
+                        plan = apply_route_override(
+                            base_intent,
+                            &resp,
+                            &rex_sessions,
+                            resolved.max_panes_per_window,
+                        );
+                    }
                     if let Some(override_provider) = resp.provider {
                         provider = override_provider;
                     }
@@ -751,6 +1395,7 @@ impl DaemonState {
             model: None,
             attention: None,
             origin: TaskOrigin::Dispatch,
+            title_pinned: false,
         };
 
         {
@@ -786,15 +1431,26 @@ impl DaemonState {
                 session_id,
                 window_id,
                 anchor_block_id,
-            } => rex_for_spawn.split_block(
-                session_id,
-                window_id,
-                anchor_block_id,
-                &plan_for_spawn.cwd,
-                &plan_for_spawn.pane_label,
-                &task_id_for_spawn,
-                provider,
-            ),
+                direction,
+                replaces_anchor,
+            } => {
+                let spawned = rex_for_spawn.split_block(
+                    session_id,
+                    window_id,
+                    anchor_block_id,
+                    *direction,
+                    &plan_for_spawn.cwd,
+                    &plan_for_spawn.pane_label,
+                    &task_id_for_spawn,
+                    provider,
+                );
+                // The new pane took half of a finished one: close that one so the new pane
+                // has its whole place.
+                if *replaces_anchor && spawned.is_ok() {
+                    let _ = rex_for_spawn.close_block(session_id, anchor_block_id);
+                }
+                spawned
+            }
         })
         .await
         .map_err(|e| DispatchError::Failed(format!("rex dispatch task panicked: {e}")))?;
@@ -1531,6 +2187,15 @@ impl DaemonState {
         .await
     }
 
+    /// Shortens the pause between automatic renames, so tests need not wait for it.
+    #[doc(hidden)]
+    pub fn set_auto_rename_interval_for_test(&self, interval: Duration) {
+        self.inner
+            .runtime
+            .auto_rename_interval_ms
+            .store(interval.as_millis() as u64, Ordering::Relaxed);
+    }
+
     /// Makes a task look as if it was last heard from `secs_ago` seconds ago.
     #[doc(hidden)]
     pub fn backdate_task_for_test(&self, session_id: &vapor_proto::SessionId, secs_ago: u64) {
@@ -1578,8 +2243,7 @@ impl DaemonState {
             } else {
                 PoolEvent::TaskUpdated(task)
             };
-            self.inner.plugins.dispatch_event(&event);
-            let _ = self.inner.events.send(event);
+            self.publish(event);
         }
         self.persist_tasks().await?;
         Ok(count)

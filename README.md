@@ -126,7 +126,9 @@ Use one or all of them.
 | `vapor pool claim-reset <id>` | Use a free reset. |
 | `vapor dispatch [--project <p>] [--cwd <dir>] [--provider <claude\|codex\|agy>] <prompt>` | Send a task into its own Rex pane. Needs Rex. |
 | `vapor tasks` | List tasks and their state, including sessions you started by hand. |
-| `vapor plugin ls` · `vapor plugin test <name>` | See installed plugins and try one. |
+| `vapor tasks rename <id> <name>` · `rename <id> --auto` | Give a session a name that sticks, or let its name follow the work again. |
+| `vapor plugin ls` · `vapor plugin reload` · `vapor plugin test <name>` | See installed plugins and built-ins, reread the plugins folder, and try one. |
+| `vapor plugin new <name>` · `vapor plugin eject session-namer` | Start a plugin, or get an editable copy of a built-in. |
 | `vapor daemon install\|start\|restart\|stop\|status` | Manage the local service on a Mac. On Linux, run `vapord --state ~/.config/vapor/pool.json` yourself. |
 | `vapor login` · `vapor cloud status` | Link this machine to Cloud Relay (Vapor Pro). |
 | `vapor doctor [--json]` | Check the service, Rex, Vapor Browser and your sign-ins. |
@@ -158,10 +160,10 @@ vapor dispatch "@api audit the websocket backoff"
 vapor tasks
 ```
 
-Vapor works out the project, puts the task in a window for its kind of work (`ci`, `ui`, `auth` or `main`), and keeps two panes to a window. Change any of that in `~/.config/vapor/routing.toml`:
+Vapor works out the project and puts the task in a Rex tab for its kind of work (`ci`, `ui`, `auth` or `main`). A tab holds four panes, tiled two by two; the fifth task opens the next tab (`main-2`). A tab that has lost a pane is filled again before a new one is opened, and when every tab is full a finished task's pane gives up its place. Change any of that in `~/.config/vapor/routing.toml`:
 
 ```toml
-max_panes_per_window = 2
+max_panes_per_window = 4
 default_provider = "claude"
 
 [[rules]]
@@ -173,19 +175,26 @@ set_window = "ci"
 
 [Rule syntax and routing plugins](docs/programmable-routing.md).
 
+A session's name follows its work: it starts as the first words of the prompt, then takes the title the agent gives its own window. `vapor tasks rename <id> <name>` pins a name of your own.
+
 ### Plugins
 
-A plugin is a folder with a manifest and a command. Vapor runs the command when something happens and writes the event to its stdin as JSON.
+A plugin is a folder with a manifest and a program, often a short shell script. Vapor runs it when something happens, from its own folder, with the event as JSON on stdin and the useful parts in the environment (`VAPOR_TASK_TITLE`, `VAPOR_TRANSITION` and so on).
+
+```bash
+vapor plugin new notify      # writes ~/.config/vapor/plugins/notify/{plugin.toml,run.sh}
+```
 
 ```toml
 # ~/.config/vapor/plugins/notify/plugin.toml
 name = "notify"
-mode = "hook"
-events = ["limit_hit", "handoff_committed"]
-command = ["/usr/local/bin/notify-slack"]
+command = ["./run.sh"]
+events = ["task_lifecycle", "limit_hit"]
 ```
 
-Events: `session_started`, `session_ended`, `limit_hit`, `handoff_committed`, `reset_eligible`. A plugin can also answer a question: `select_account` (which account should this session get), `route_dispatch` (where should this task go) and `claim_reset:<provider>`. A plugin that is slow or fails is ignored. Plugins are read when the service starts, so run `vapor daemon restart` after adding one. [Plugin guide](https://vapor.town/docs/plugins).
+Events include `task_lifecycle` (a task was created, needs you, finished a turn, ended or was renamed), `session_started`, `session_ended`, `limit_hit`, `handoff_committed` and `reset_eligible`. A plugin can also answer a question: `name_task` (what should this session be called), `select_account` (which account should this session get), `route_dispatch` (where should this task go) and `claim_reset:<provider>`. A plugin that is slow or fails is skipped, and `vapor plugin ls` shows its last error. New and edited plugins are picked up without a restart.
+
+Vapor's own session namer is listed there too, as `builtin:session-namer`. `vapor plugin eject session-namer` writes it out as a script you can edit; while your copy exists, Vapor uses it instead. [Extensions guide](docs/extensions.md) · [examples](examples/plugins).
 
 ### Two machines
 

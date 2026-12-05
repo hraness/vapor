@@ -1,0 +1,8 @@
+# project-prefix-namer: names sessions "project · topic".
+#
+# While this plugin is installed Vapor asks it instead of the built-in namer.
+
+name = "project-prefix-namer"
+command = ["./run.sh"]
+capabilities = ["name_task"]
+timeout_secs = 5

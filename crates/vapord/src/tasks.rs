@@ -170,6 +170,7 @@ impl TaskStore {
             model: None,
             attention: None,
             origin: TaskOrigin::Terminal,
+            title_pinned: false,
         };
         self.upsert(task.clone());
         task
@@ -460,6 +461,7 @@ mod tests {
             model: None,
             attention: None,
             origin: TaskOrigin::Dispatch,
+            title_pinned: false,
         }
     }
 
