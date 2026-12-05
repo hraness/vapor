@@ -762,7 +762,8 @@ mod tests {
             leases: snapshot.leases,
             tasks: vec![task],
             projects: vec![project],
-            version: VERSION,
+            // Release versions are data, independent from the v1 wire schema.
+            version: "0.1.0",
         };
         let encoded: Value =
             serde_json::from_str(&serialize_remote_message(&hello).unwrap()).unwrap();
@@ -972,6 +973,7 @@ mod tests {
         assert_eq!(hello["type"], "host_hello");
         assert_eq!(hello["hostId"], "mac-relay-test");
         assert_eq!(hello["hostName"], "MacBook-Test");
+        assert_eq!(hello["version"], VERSION);
         assert_eq!(hello["accounts"].as_array().unwrap().len(), 1);
         assert_eq!(hello["accounts"][0]["id"], "claude:work");
         assert!(hello["accounts"][0]["config_dir"].is_null());
