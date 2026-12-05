@@ -1,5 +1,5 @@
 {
-  "description": "Code-enforced test-time & hot-path performance budgets for hraness/vapor. CI fails on regression and prints ratchet hints when headroom exceeds 20%.",
+  "description": "Code-enforced test-time & hot-path performance budgets for vaportown/vapor. CI fails on regression and prints ratchet hints when headroom exceeds 20%.",
   "ratchetHeadroomRatio": 0.2,
   "budgets": {
     "workspace_test_ms": {

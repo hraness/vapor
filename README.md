@@ -41,7 +41,7 @@
 - **Keeps a session moving.** It answers the agent's "work in this folder?" question, retries a turn that died of an overloaded API, and marks a session that is waiting on you.
 - **Uses the free resets you have earned.** Codex resets are claimed automatically. Claude's takes one click.
 - **Shows what every subscription has left.** 5-hour and weekly usage, time to reset and running sessions, in the menu bar or full screen in a terminal.
-- **Gives your agents one browser to share.** [Vapor Browser](https://github.com/hraness/vapor-browser), which comes inside the Mac app, keeps a sign-in per site for all of them, apart from your own browser, and hands you the window when a site needs a person.
+- **Gives your agents one browser to share.** [Vapor Browser](https://github.com/vaportown/vapor-browser), which comes inside the Mac app, keeps a sign-in per site for all of them, apart from your own browser, and hands you the window when a site needs a person.
 - **Leaves your sign-ins where they are.** Each account stays signed in through the vendor's own CLI, with credentials wherever that CLI keeps them. No proxy, no stored tokens, no account with us.
 
 Free on one machine, with the source here under FSL-1.1-MIT. [Vapor Pro](https://vapor.town/pricing) is $10 a month and links several machines.
@@ -51,16 +51,16 @@ Free on one machine, with the source here under FSL-1.1-MIT. [Vapor Pro](https:/
 **Mac menu bar app + CLI** (Apple silicon, macOS 14 or later):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hraness/vapor-mac/main/scripts/install.sh | sh -s -- --with-vapor
+curl -fsSL https://raw.githubusercontent.com/vaportown/vapor-mac/main/scripts/install.sh | sh -s -- --with-vapor
 ```
 
 **CLI only** (Apple silicon Macs, Linux x86_64 and ARM64):
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/hraness/vapor/main/scripts/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/vaportown/vapor/main/scripts/install.sh | sh
 ```
 
-This puts `vapor` and `vapord` in `~/.local/bin` (change it with `VAPOR_INSTALL_DIR`). From source: `cargo install --git https://github.com/hraness/vapor.git vapor vapord`.
+This puts `vapor` and `vapord` in `~/.local/bin` (change it with `VAPOR_INSTALL_DIR`). From source: `cargo install --git https://github.com/vaportown/vapor.git vapor vapord`.
 
 Then:
 
@@ -92,9 +92,9 @@ Use one or all of them.
 | Piece | What it is | Needs |
 | --- | --- | --- |
 | **`vapor`** (this repo) | The CLI and its local service: `vapor claude`, account commands, a full-screen view | macOS or Linux, any terminal |
-| **[Vapor for Mac](https://github.com/hraness/vapor-mac)** | The menu bar app: send tasks with `⌘⇧V`, watch subscriptions and tasks | Apple silicon Mac, macOS 14+. Sending tasks needs [Rex](https://www.superlogical.com/rex). |
-| **[Vapor Browser](https://github.com/hraness/vapor-browser)** | A browser your agents share | Apple silicon Mac, macOS 14+. Inside Vapor.app, or installed on its own. |
-| **[Claude reset helper](https://github.com/hraness/vapor-plugin-claude-reset)** | Presses Claude's "Reset for free" for you | Apple silicon Mac, macOS 14+. A separate install. |
+| **[Vapor for Mac](https://github.com/vaportown/vapor-mac)** | The menu bar app: send tasks with `⌘⇧V`, watch subscriptions and tasks | Apple silicon Mac, macOS 14+. Sending tasks needs [Rex](https://www.superlogical.com/rex). |
+| **[Vapor Browser](https://github.com/vaportown/vapor-browser)** | A browser your agents share | Apple silicon Mac, macOS 14+. Inside Vapor.app, or installed on its own. |
+| **[Claude reset helper](https://github.com/vaportown/vapor-plugin-claude-reset)** | Presses Claude's "Reset for free" for you | Apple silicon Mac, macOS 14+. A separate install. |
 | **Plugins** | Your own program, run on a limit or a switch, or asked which account to use | Anything that reads stdin |
 | **[Cloud Relay](https://vapor.town/docs/cloud-relay)** (Vapor Pro) | See and reach several machines | A Vapor account, $10 a month |
 
@@ -141,7 +141,7 @@ A wrapped session is supervised so it keeps moving without you, and says so when
 
 - **Launch question.** When the client asks whether to work in the folder the session was started in, Vapor answers it: one key at a time, Enter only while the pointer is drawn on the accepting choice. It never answers for another folder, never approves anything wider (bypassing permissions, MCP servers, managed settings), and stops for good once you type. After an account switch the new client's question is answered the same way, before your keys reach it. For Codex, which saves its answer for the whole repository, the repository root counts as the session's folder unless that is your home folder. `--no-auto-approve` or `VAPOR_AUTO_APPROVE=0` switches it off.
 - **Interrupted turns.** When a turn dies of a transient failure (an overloaded or unreachable API), Vapor waits 15 seconds, doubling up to 30 minutes, and asks the agent to continue from the last confirmed result. Each failure is retried once, at most 12 times in six hours, only at an empty prompt, only when the conversation file can be nobody else's, and never after you typed. Usage limits are handled by account rotation instead. `--no-auto-continue` or `VAPOR_AUTO_CONTINUE=0` switches it off. Claude Code and Codex only.
-- **Needs you.** The client's own `OSC 7501` status reports (permission, question, sign-in) are the authority for whether a session waits on a person; Vapor answers the protocol's capability query itself outside Rex, so this works in any terminal. `vapord` shows such a session as `waiting` with the request's kind and text (`attention` on `/v1/tasks`), which [`Vapor.app`](https://github.com/hraness/vapor-mac) turns into its menu bar count. Sessions started by hand (`vapor claude` without `--task`) are listed too, and forgotten when they end. A session that ends without a word (its terminal was closed, the machine restarted) is cleared within seconds when it ran on the daemon's own machine; one that ran on another machine stays listed until it is dismissed.
+- **Needs you.** The client's own `OSC 7501` status reports (permission, question, sign-in) are the authority for whether a session waits on a person; Vapor answers the protocol's capability query itself outside Rex, so this works in any terminal. `vapord` shows such a session as `waiting` with the request's kind and text (`attention` on `/v1/tasks`), which [`Vapor.app`](https://github.com/vaportown/vapor-mac) turns into its menu bar count. Sessions started by hand (`vapor claude` without `--task`) are listed too, and forgotten when they end. A session that ends without a word (its terminal was closed, the machine restarted) is cleared within seconds when it ran on the daemon's own machine; one that ran on another machine stays listed until it is dismissed.
 - **Terminal.** The host terminal is put in raw mode for the session and restored on exit, and the client's PTY follows the real window size, so the client's own interface behaves as it does unwrapped.
 
 ### Resets
@@ -150,7 +150,7 @@ A wrapped session is supervised so it keeps moving without you, and says so when
   <img alt="A terminal showing Codex continuing on the same account after Vapor redeemed a banked reset, with the account's 5-hour usage back at 0%." src="docs/images/reset-claim.png" width="100%" />
 </p>
 
-Claude and Codex sometimes grant a free reset of your limit. When a Codex account hits its limit with a reset banked, Vapor redeems it and the session stays where it is. Claude's reset is a button on claude.ai, so it needs the [helper](https://github.com/hraness/vapor-plugin-claude-reset), a separate install, and is claimed when you ask: **Claim Reset** in the menu, or `vapor pool claim-reset claude:work`. [More](https://vapor.town/docs/reset-claiming).
+Claude and Codex sometimes grant a free reset of your limit. When a Codex account hits its limit with a reset banked, Vapor redeems it and the session stays where it is. Claude's reset is a button on claude.ai, so it needs the [helper](https://github.com/vaportown/vapor-plugin-claude-reset), a separate install, and is claimed when you ask: **Claim Reset** in the menu, or `vapor pool claim-reset claude:work`. [More](https://vapor.town/docs/reset-claiming).
 
 ### Sending tasks and routing them
 
@@ -238,7 +238,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-The images in `docs/images` come from the products' own UI code: the menu from [vapor-mac](https://github.com/hraness/vapor-mac) (`scripts/render-marketing.sh`), the browser window from [vapor-browser](https://github.com/hraness/vapor-browser) (`scripts/render-marketing.sh`), and the terminal replays from [vaportown](https://github.com/hraness/vaportown) (`scripts/product-shots.mjs`).
+The images in `docs/images` come from the products' own UI code: the menu from [vapor-mac](https://github.com/vaportown/vapor-mac) (`scripts/render-marketing.sh`), the browser window from [vapor-browser](https://github.com/vaportown/vapor-browser) (`scripts/render-marketing.sh`), and the terminal replays from [vaportown](https://github.com/vaportown/vaportown) (`scripts/product-shots.mjs`).
 
 ## License
 

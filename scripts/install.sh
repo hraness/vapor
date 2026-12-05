@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-REPO="hraness/vapor"
+REPO="vaportown/vapor"
 INSTALL_DIR="${VAPOR_INSTALL_DIR:-$HOME/.local/bin}"
 
 log() {
