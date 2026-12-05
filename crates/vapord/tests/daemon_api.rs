@@ -146,7 +146,7 @@ async fn full_http_api_lifecycle() {
     assert_eq!(status, 200);
     let health: HealthResponse = serde_json::from_str(&body).expect("parse health");
     assert_eq!(health.status, "ok");
-    assert_eq!(health.version, "0.1.0");
+    assert_eq!(health.version, env!("CARGO_PKG_VERSION"));
 
     // 2. Upsert accounts
     let acc1 = make_account("claude-a", ProviderKind::Claude);

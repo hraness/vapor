@@ -1540,7 +1540,7 @@ checksum = "1fc81956842c57dac11422a97c3b8195a1ff727f06e85c84ed2e8aa277c9a0fd"
 
 [[package]]
 name = "vapor"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "portable-pty",
  "serde",
@@ -1555,7 +1555,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proptest",
  "serde",
@@ -1565,7 +1565,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-proto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -1573,7 +1573,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-providers"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proptest",
  "serde",
@@ -1585,7 +1585,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-sim"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossterm",
  "rand 0.9.5",
@@ -1601,7 +1601,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-tui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64",
  "crossterm",
@@ -1616,14 +1616,14 @@ dependencies = [
 
 [[package]]
 name = "vapor-vt"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "vapord"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "serde",
