@@ -15,7 +15,7 @@ Vapor is a source-available (FSL-1.1-MIT), Linux-first subscription router and i
 4. **Regression-First Bug Fixes:**
    Every bug fix in `vapor-core`, `vapor-vt`, `vapor-providers`, `vapor-tui`, or `vapord` must add a failing regression test—or a pinned `vapor-sim` DST seed—before applying the fix.
 5. **Public Product Hygiene:**
-   Keep `hraness/vapor` 100% general-purpose and free of personal/legacy machine references. Never read or log auth tokens or secrets.
+   Keep `vaportown/vapor` 100% general-purpose and free of personal/legacy machine references. Never read or log auth tokens or secrets.
 
 ---
 

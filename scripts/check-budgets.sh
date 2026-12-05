@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Code-enforced test-time and critical hot-path performance budget gate for hraness/vapor.
+# Code-enforced test-time and critical hot-path performance budget gate for vaportown/vapor.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

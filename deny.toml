@@ -1,4 +1,4 @@
-# Supply-chain policy for hraness/vapor (checked with `cargo deny check`).
+# Supply-chain policy for vaportown/vapor (checked with `cargo deny check`).
 [graph]
 all-features = false
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Code-enforced repository hygiene & architectural boundary gate for hraness/vapor.
+# Code-enforced repository hygiene & architectural boundary gate for vaportown/vapor.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
