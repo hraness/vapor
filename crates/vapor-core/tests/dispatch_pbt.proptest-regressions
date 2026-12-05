@@ -1,0 +1,8 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+# Retains the seed that exposed duplicate IDs in the topology generator.
+cc 9725e292d58bf5216195147e1b0e4fdcaa8539f816959a6fd0d4f349860bec0e

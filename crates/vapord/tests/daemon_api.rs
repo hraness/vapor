@@ -19,7 +19,7 @@ use vapor_proto::{
 };
 use vapord::http::{
     HealthResponse, ReleaseLeaseRequest, ReleaseLeaseResponse, RenewLeaseRequest,
-    RenewLeaseResponse, serve_tcp,
+    RenewLeaseResponse, RoutingStatus, serve_tcp,
 };
 use vapord::plugins::PluginRegistry;
 use vapord::rex_client::{RexClient, RexSpawnResult};
@@ -1428,4 +1428,426 @@ async fn dispatch_validates_prompt_and_cwd_and_serializes_concurrent_spawns() {
 
     handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn declarative_routing_toml_overrides_window_pane_and_provider() {
+    let dir = unique_temp_dir("routing-toml");
+    let home = dir.join("home");
+    let vapor_repo = home.join("src").join("vapor");
+    std::fs::create_dir_all(vapor_repo.join(".git")).unwrap();
+
+    let vapor_cfg_dir = home.join(".config").join("vapor");
+    std::fs::create_dir_all(&vapor_cfg_dir).unwrap();
+    let routing_toml = vapor_cfg_dir.join("routing.toml");
+    std::fs::write(
+        &routing_toml,
+        r#"
+max_panes_per_window = 3
+
+[buckets]
+deploy = ["deploy", "helm"]
+
+[[rules]]
+project = "vapor"
+prompt_contains = ["migration"]
+set_window = "db-ops"
+set_pane = "run-migration"
+set_provider = "codex"
+"#,
+    )
+    .unwrap();
+
+    let mock_rex = Arc::new(MockRexClient::new());
+    let state = DaemonState::new(RoutingPolicy::default(), None, None)
+        .with_home_dir(home.clone())
+        .with_plugins(PluginRegistry::default())
+        .with_rex_client(mock_rex.clone());
+    let (addr, handle) = spawn_test_server(state).await;
+
+    // 1. GET /v1/routing reports config_path, rule_count, bucket_count, and no plugins.
+    let (status, body) = http_request(addr, "GET", "/v1/routing", None).await;
+    assert_eq!(status, 200);
+    let routing_status: RoutingStatus = serde_json::from_str(&body).expect("parse routing status");
+    assert_eq!(
+        routing_status.config_path.as_deref(),
+        Some(routing_toml.to_string_lossy().as_ref())
+    );
+    assert_eq!(routing_status.rule_count, 1);
+    assert_eq!(routing_status.bucket_count, 1);
+    assert_eq!(routing_status.route_dispatch_plugin, None);
+    assert_eq!(routing_status.select_account_plugin, None);
+
+    // 2. POST /v1/dispatch matches the rule and overrides window, pane, and provider.
+    let req = DispatchRequest {
+        prompt: "@vapor apply database migration".to_string(),
+        project: None,
+        cwd: None,
+        provider: Some(ProviderKind::Claude),
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/dispatch",
+        Some(&serde_json::to_string(&req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let resp: DispatchResponse = serde_json::from_str(&body).expect("parse dispatch");
+    assert_eq!(resp.task.project, "vapor");
+    assert_eq!(resp.task.title, "run-migration");
+    assert_eq!(resp.task.provider, ProviderKind::Codex);
+    assert_eq!(resp.task.headline, "Launching in vapor/db-ops");
+
+    let sessions = mock_rex.list_sessions().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].label, "vapor");
+    assert_eq!(sessions[0].windows[0].label.as_deref(), Some("db-ops"));
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn route_dispatch_hook_plugin_overrides_routing_and_is_reported_by_routing_endpoint() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = unique_temp_dir("routing-plugin-ok");
+    let home = dir.join("home");
+    let vapor_repo = home.join("src").join("vapor");
+    let alt_repo = home.join("src").join("ops");
+    std::fs::create_dir_all(vapor_repo.join(".git")).unwrap();
+    std::fs::create_dir_all(&alt_repo).unwrap();
+
+    let plugins_dir = dir.join("plugins");
+    let plugin_dir = plugins_dir.join("smart-router");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let script_path = plugin_dir.join("route.sh");
+    std::fs::write(
+        &script_path,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\necho '{{\"session_label\":\"ops\",\"window_label\":\"canary\",\"pane_label\":\"plugin-pane\",\"provider\":\"codex\",\"cwd\":\"{}\"}}'\n",
+            alt_repo.display()
+        ),
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).unwrap();
+
+    std::fs::write(
+        plugin_dir.join("plugin.toml"),
+        format!(
+            r#"
+name = "smart-router"
+mode = "hook"
+capabilities = ["route_dispatch"]
+command = ["{}"]
+timeout_secs = 5
+"#,
+            script_path.display()
+        ),
+    )
+    .unwrap();
+
+    let registry = PluginRegistry::load_from_dir(&plugins_dir);
+    let mock_rex = Arc::new(MockRexClient::new());
+    let state = DaemonState::new(RoutingPolicy::default(), None, None)
+        .with_home_dir(home.clone())
+        .with_plugins(registry)
+        .with_rex_client(mock_rex.clone());
+    let (addr, handle) = spawn_test_server(state).await;
+
+    // Verify GET /v1/routing reports active route_dispatch plugin.
+    let (status, body) = http_request(addr, "GET", "/v1/routing", None).await;
+    assert_eq!(status, 200);
+    let routing_status: RoutingStatus = serde_json::from_str(&body).expect("parse routing status");
+    assert_eq!(
+        routing_status.route_dispatch_plugin.as_deref(),
+        Some("smart-router")
+    );
+
+    // POST /v1/dispatch applies the plugin's overrides.
+    let req = DispatchRequest {
+        prompt: "@vapor fix ci lint errors".to_string(),
+        project: None,
+        cwd: None,
+        provider: Some(ProviderKind::Claude),
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/dispatch",
+        Some(&serde_json::to_string(&req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let resp: DispatchResponse = serde_json::from_str(&body).expect("parse dispatch");
+    assert_eq!(resp.task.title, "plugin-pane");
+    assert_eq!(resp.task.provider, ProviderKind::Codex);
+    assert_eq!(resp.task.cwd, alt_repo.to_string_lossy());
+    assert_eq!(resp.task.headline, "Launching in ops/canary");
+
+    let sessions = mock_rex.list_sessions().unwrap();
+    assert_eq!(sessions.len(), 1);
+    assert_eq!(sessions[0].label, "ops");
+    assert_eq!(sessions[0].windows[0].label.as_deref(), Some("canary"));
+
+    handle.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn failing_route_dispatch_plugin_fails_open_to_default_plan() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Failing (non-zero exit) plugin fails open to deterministic default_plan.
+    let dir = unique_temp_dir("routing-plugin-failopen");
+    let home = dir.join("home");
+    let vapor_repo = home.join("src").join("vapor");
+    std::fs::create_dir_all(vapor_repo.join(".git")).unwrap();
+
+    let plugins_dir = dir.join("plugins");
+    let plugin_dir = plugins_dir.join("broken-router");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+    let script_path = plugin_dir.join("fail.sh");
+    std::fs::write(&script_path, "#!/bin/sh\necho 'boom' >&2\nexit 1\n").unwrap();
+    let mut perms = std::fs::metadata(&script_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&script_path, perms).unwrap();
+
+    std::fs::write(
+        plugin_dir.join("plugin.toml"),
+        format!(
+            r#"
+name = "broken-router"
+mode = "hook"
+capabilities = ["route_dispatch"]
+command = ["{}"]
+timeout_secs = 5
+"#,
+            script_path.display()
+        ),
+    )
+    .unwrap();
+
+    let mock_rex = Arc::new(MockRexClient::new());
+    let state = DaemonState::new(RoutingPolicy::default(), None, None)
+        .with_home_dir(home.clone())
+        .with_plugins(PluginRegistry::load_from_dir(&plugins_dir))
+        .with_rex_client(mock_rex.clone());
+    let (addr, handle) = spawn_test_server(state).await;
+
+    let req = DispatchRequest {
+        prompt: "@vapor fix ci lint errors".to_string(),
+        project: None,
+        cwd: None,
+        provider: Some(ProviderKind::Claude),
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/dispatch",
+        Some(&serde_json::to_string(&req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let resp: DispatchResponse = serde_json::from_str(&body).expect("parse dispatch");
+    assert_eq!(resp.task.project, "vapor");
+    assert_eq!(resp.task.title, "fix-ci-lint");
+    assert_eq!(resp.task.provider, ProviderKind::Claude);
+    assert_eq!(resp.task.headline, "Launching in vapor/ci");
+    handle.abort();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+fn routing_hook(dir: &std::path::Path, capability: &str, output: &str) -> PluginRegistry {
+    use std::os::unix::fs::PermissionsExt;
+    let plugin = dir.join("router");
+    std::fs::create_dir_all(&plugin).unwrap();
+    let script = plugin.join("route.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\ncat >/dev/null\nprintf '%s\\n' '{output}'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let manifest = serde_json::json!({
+        "name":"router", "mode":"hook", "command":[script],
+        "capabilities":[capability], "timeout_secs":2,
+    });
+    std::fs::write(plugin.join("plugin.json"), manifest.to_string()).unwrap();
+    PluginRegistry::load_from_dir(dir)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn select_account_hook_prefers_ready_accounts_and_fails_open_for_ineligible_suggestions() {
+    let dir = unique_temp_dir("select-account");
+    let registry = routing_hook(&dir, "select_account", r#"{"account_id":"preferred"}"#);
+    let state = DaemonState::new(RoutingPolicy::default(), None, None).with_plugins(registry);
+    state
+        .upsert_account(make_account("fallback", ProviderKind::Claude))
+        .await
+        .unwrap();
+    state
+        .upsert_account(make_account("preferred", ProviderKind::Claude))
+        .await
+        .unwrap();
+    let (addr, handle) = spawn_test_server(state.clone()).await;
+    let mut req = AcquireLeaseRequest {
+        session_id: SessionId("one".into()),
+        host_id: HostId("local".into()),
+        provider: ProviderKind::Claude,
+        tier: ModelTier::Standard,
+        exclude_accounts: vec![],
+        allow_model_fallback: false,
+        allow_cross_provider: false,
+        has_queued_images: false,
+        ttl_secs: 60,
+    };
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/leases/acquire",
+        Some(&serde_json::to_string(&req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let selected: Option<Lease> = serde_json::from_str(&body).unwrap();
+    assert_eq!(selected.unwrap().account_id.0, "preferred");
+    req.session_id = SessionId("two".into());
+    req.exclude_accounts = vec![AccountId("preferred".into())];
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/leases/acquire",
+        Some(&serde_json::to_string(&req).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let selected: Option<Lease> = serde_json::from_str(&body).unwrap();
+    assert_eq!(selected.unwrap().account_id.0, "fallback");
+    assert_eq!(state.snapshot().await.leases.len(), 2);
+    let (_, body) = http_request(addr, "GET", "/v1/routing", None).await;
+    let status: RoutingStatus = serde_json::from_str(&body).unwrap();
+    assert_eq!(status.select_account_plugin.as_deref(), Some("router"));
+    handle.abort();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn invalid_routing_paths_and_plugin_json_fail_open_without_losing_the_rule_cap() {
+    let dir = unique_temp_dir("invalid-routing");
+    let home = dir.join("home");
+    let config = home.join(".config/vapor");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("routing.json"), r#"{"rules":[{"set_cwd":"/this/path/must/not/exist","set_window":"ci","max_panes_per_window":1}]}"#).unwrap();
+    let registry = routing_hook(
+        &dir.join("plugins"),
+        "route_dispatch",
+        r#"{"window_label":"ci","cwd":"/this/path/must/not/exist"}"#,
+    );
+    let mock = Arc::new(MockRexClient::new());
+    let state = DaemonState::new(RoutingPolicy::default(), None, None)
+        .with_home_dir(home.clone())
+        .with_plugins(registry)
+        .with_rex_client(mock.clone());
+    let req = DispatchRequest {
+        prompt: "build".into(),
+        project: None,
+        cwd: None,
+        provider: None,
+    };
+    let first = state.dispatch_task(req.clone()).await.unwrap();
+    let second = state.dispatch_task(req.clone()).await.unwrap();
+    assert_eq!(first.task.cwd, home.to_string_lossy());
+    assert_eq!(second.task.cwd, home.to_string_lossy());
+    assert!(
+        mock.list_sessions().unwrap()[0]
+            .windows
+            .iter()
+            .all(|w| w.block_ids.len() == 1)
+    );
+    let malformed = routing_hook(&dir.join("malformed"), "route_dispatch", "this is not JSON");
+    let state = state.with_plugins(malformed);
+    let third = state.dispatch_task(req).await.unwrap();
+    assert_eq!(third.task.provider, ProviderKind::Claude);
+    assert_eq!(third.task.cwd, home.to_string_lossy());
+    std::fs::write(config.join("routing.toml"), "invalid TOML").unwrap();
+    let (_, parsed) = vapord::state::load_routing_config(&home);
+    assert_eq!(parsed, vapor_core::RoutingConfig::default());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn route_plugin_composition_preserves_bucket_intent_after_source_spill() {
+    for (index, output, bucket, cap_override) in [
+        (0, r#"{"session_label":"ops"}"#, "ci", false),
+        (1, r#"{"project":"ops"}"#, "ci", false),
+        (2, r#"{"max_panes_per_window":3}"#, "ci", true),
+        (3, r#"{"session_label":"ops"}"#, "ci-2", false),
+    ] {
+        let dir = unique_temp_dir(&format!("routing-compose-{index}"));
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        if bucket == "ci-2" {
+            let config = home.join(".config/vapor");
+            std::fs::create_dir_all(&config).unwrap();
+            std::fs::write(config.join("routing.toml"), "[buckets]\nci-2 = ['build']\n").unwrap();
+        }
+        let mock = Arc::new(MockRexClient::new());
+        mock.inner.lock().unwrap().sessions = vec![
+            RexSessionInfo {
+                id: "source".into(),
+                label: "vapor".into(),
+                cwd: None,
+                windows: vec![RexWindowInfo {
+                    id: "source-window".into(),
+                    label: Some(bucket.into()),
+                    block_ids: vec!["a".into(), "b".into()],
+                }],
+            },
+            RexSessionInfo {
+                id: "target".into(),
+                label: "ops".into(),
+                cwd: None,
+                windows: vec![RexWindowInfo {
+                    id: "target-window".into(),
+                    label: Some(bucket.into()),
+                    block_ids: vec!["c".into()],
+                }],
+            },
+        ];
+        let state = DaemonState::new(RoutingPolicy::default(), None, None)
+            .with_home_dir(home)
+            .with_rex_client(mock.clone())
+            .with_plugins(routing_hook(&dir.join("plugins"), "route_dispatch", output));
+        let response = state
+            .dispatch_task(DispatchRequest {
+                prompt: "build".into(),
+                project: Some("vapor".into()),
+                cwd: None,
+                provider: None,
+            })
+            .await
+            .unwrap();
+        let expected = if cap_override {
+            "source-window"
+        } else {
+            "target-window"
+        };
+        assert_eq!(
+            response.task.rex_window.as_deref(),
+            Some(expected),
+            "hook case {index}"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

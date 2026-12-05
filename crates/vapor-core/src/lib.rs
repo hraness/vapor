@@ -4,11 +4,14 @@ pub mod dispatch;
 pub mod lease;
 pub mod ranking;
 pub mod rotation;
+pub mod routing_config;
 
 pub use contracts::*;
 pub use dispatch::{
-    DEFAULT_MAX_PANES_PER_WINDOW, RexBlockInfo, RexSessionInfo, RexWindowInfo, RoutePlacement,
-    RoutePlan, classify_window_bucket, extract_at_project, make_pane_slug, route_dispatch,
+    DEFAULT_MAX_PANES_PER_WINDOW, ResolvedDispatch, RexBlockInfo, RexSessionInfo, RexWindowInfo,
+    RouteIntent, RoutePlacement, RoutePlan, apply_route_override, classify_window_bucket,
+    classify_window_bucket_with_config, extract_at_project, make_pane_slug,
+    resolve_dispatch_with_config, route_dispatch, route_dispatch_with_config,
 };
 pub use lease::{PoolLedger, RemoveAccountError};
 pub use ranking::{
@@ -16,3 +19,4 @@ pub use ranking::{
     rank_key,
 };
 pub use rotation::InPlaceRotation;
+pub use routing_config::{RouteOverride, RoutingConfig, RoutingRule};

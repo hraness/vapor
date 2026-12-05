@@ -21,6 +21,7 @@ use vapor_proto::{
     PoolEvent, PoolSnapshot, ProjectInfo, RemoveAccountConflict, RemoveAccountResponse, TaskRecord,
 };
 
+pub use crate::state::RoutingStatus;
 use crate::state::{DaemonState, DispatchError, RemoveAccountStateError};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -84,6 +85,7 @@ pub fn router(state: DaemonState) -> Router {
         .route("/v1/probe", post(probe_usage))
         .route("/v1/plugins", get(list_plugins))
         .route("/v1/plugins/{name}/test", post(test_plugin))
+        .route("/v1/routing", get(routing_status))
         .route("/v1/dispatch", post(dispatch_task))
         .route("/v1/tasks", get(list_tasks))
         .route("/v1/tasks/{id}", get(get_task).delete(dismiss_task))
@@ -301,6 +303,10 @@ async fn claim_reset(
 
 async fn list_plugins(State(state): State<DaemonState>) -> Json<Vec<PluginInfo>> {
     Json(state.list_plugins())
+}
+
+async fn routing_status(State(state): State<DaemonState>) -> Json<RoutingStatus> {
+    Json(state.routing_status())
 }
 
 async fn test_plugin(

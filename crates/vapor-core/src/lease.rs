@@ -176,6 +176,18 @@ impl PoolLedger {
         now_secs: u64,
         policy: &RoutingPolicy,
     ) -> Option<Lease> {
+        self.acquire_with_preferred(req, now_secs, policy, None)
+    }
+
+    /// Prioritizes a plugin suggestion within the existing provider/tier passes.
+    /// Eligibility, host pins, exclusions, image support and frontier limits still apply.
+    pub fn acquire_with_preferred(
+        &mut self,
+        req: &AcquireLeaseRequest,
+        now_secs: u64,
+        policy: &RoutingPolicy,
+        preferred_account: Option<&AccountId>,
+    ) -> Option<Lease> {
         let effective_policy = RoutingPolicy {
             allow_model_fallback: policy.allow_model_fallback && req.allow_model_fallback,
             allow_cross_provider: policy.allow_cross_provider && req.allow_cross_provider,
@@ -184,7 +196,12 @@ impl PoolLedger {
         };
 
         let all_accounts: Vec<AccountRecord> = self.accounts.values().cloned().collect();
-        let ranked = rank_accounts(&all_accounts, now_secs);
+        let mut ranked = rank_accounts(&all_accounts, now_secs);
+        // Stable preference among otherwise eligible candidates. Keep the existing
+        // provider/tier fallback ordering and the same admission checks below.
+        if let Some(preferred) = preferred_account {
+            ranked.sort_by_key(|account| account.id != *preferred);
+        }
 
         // 1) Same provider, requested tier.
         let selected = ranked
@@ -727,6 +744,72 @@ mod tests {
         assert!(ledger.get_account(&AccountId("claude:a".into())).is_none());
         assert!(ledger.leases().next().is_none());
         ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn preferred_account_does_not_override_provider_tier_or_frontier_capacity() {
+        let mut ledger = PoolLedger::new();
+        ledger.upsert_account(make_account("a", ProviderKind::Claude));
+        ledger.upsert_account(make_account("b", ProviderKind::Claude));
+        ledger.upsert_account(make_account("other", ProviderKind::Codex));
+        let policy = RoutingPolicy {
+            frontier_sessions_per_account: 1,
+            ..RoutingPolicy::default()
+        };
+        let first = ledger
+            .acquire_with_preferred(
+                &make_req("one", ProviderKind::Claude, ModelTier::Frontier),
+                100,
+                &policy,
+                Some(&AccountId("b".into())),
+            )
+            .unwrap();
+        assert_eq!(first.account_id.0, "b");
+        let second = ledger
+            .acquire_with_preferred(
+                &make_req("two", ProviderKind::Claude, ModelTier::Frontier),
+                100,
+                &policy,
+                Some(&AccountId("b".into())),
+            )
+            .unwrap();
+        assert_eq!(second.account_id.0, "a");
+        assert_eq!(second.tier, ModelTier::Frontier);
+        let third = ledger
+            .acquire_with_preferred(
+                &make_req("three", ProviderKind::Claude, ModelTier::Standard),
+                100,
+                &policy,
+                Some(&AccountId("other".into())),
+            )
+            .unwrap();
+        assert_eq!(third.provider, ProviderKind::Claude);
+        ledger.verify_invariants().unwrap();
+    }
+
+    proptest! {
+        #[test]
+        fn preferred_account_cannot_bypass_eligibility(
+            held in any::<bool>(), pinned_elsewhere in any::<bool>(),
+            excluded in any::<bool>(), lacks_images in any::<bool>(),
+        ) {
+            let mut ledger = PoolLedger::new();
+            ledger.upsert_account(make_account("fallback", ProviderKind::Claude));
+            let mut preferred = make_account("preferred", ProviderKind::Claude);
+            if held { preferred.readiness = AccountReadiness::Held { reason: "test".into() }; }
+            if pinned_elsewhere { preferred.pinned_host = Some(HostId("another-host".into())); }
+            preferred.supports_images = !lacks_images;
+            ledger.upsert_account(preferred);
+            let mut req = make_req("session", ProviderKind::Claude, ModelTier::Standard);
+            req.has_queued_images = true;
+            if excluded { req.exclude_accounts.push(AccountId("preferred".into())); }
+            let lease = ledger.acquire_with_preferred(
+                &req, 100, &RoutingPolicy::default(), Some(&AccountId("preferred".into())),
+            ).unwrap();
+            let expected = if held || pinned_elsewhere || excluded || lacks_images { "fallback" } else { "preferred" };
+            prop_assert_eq!(lease.account_id.0, expected);
+            prop_assert!(ledger.verify_invariants().is_ok());
+        }
     }
 
     #[derive(Debug, Clone)]
