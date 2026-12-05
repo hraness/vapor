@@ -13,5 +13,8 @@ tokio = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.28", features = ["signal", "process"] }
+
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
