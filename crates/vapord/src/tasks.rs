@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use vapor_proto::{AttachTaskRequest, PoolEvent, TaskRecord, TaskState};
+use vapor_proto::{AttachTaskRequest, ModelTier, PoolEvent, TaskRecord, TaskState};
 
 /// Maximum number of recent tasks retained in memory and persisted to `tasks.json`.
 pub const MAX_RETAINED_TASKS: usize = 100;
@@ -74,12 +74,16 @@ impl TaskStore {
         &mut self,
         id: &str,
         req: &AttachTaskRequest,
+        tier: Option<ModelTier>,
         now_secs: u64,
     ) -> Option<TaskRecord> {
         let task = self.tasks.get_mut(id)?;
         task.pid = Some(req.pid);
         task.session_id = Some(req.session_id.clone());
         task.account_id = Some(req.account_id.clone());
+        if let Some(tier) = tier {
+            task.tier = Some(tier);
+        }
         if let Some(block) = req
             .rex_block
             .as_deref()
@@ -99,10 +103,21 @@ impl TaskStore {
         self.tasks.remove(id).is_some()
     }
 
-    /// Applies a `PoolEvent` (`SessionStarted`, `LimitHit`, `HandoffCommitted`, `SessionEnded`)
+    /// Applies a `PoolEvent` (`LeaseAcquired`, `SessionStarted`, `LimitHit`, `HandoffCommitted`, `SessionEnded`)
     /// to any matching task (by `session_id`), returning the updated `TaskRecord` if changed.
     pub fn apply_pool_event(&mut self, event: &PoolEvent, now_secs: u64) -> Option<TaskRecord> {
         match event {
+            PoolEvent::LeaseAcquired(lease) => {
+                let task = self
+                    .tasks
+                    .values_mut()
+                    .find(|t| t.session_id.as_ref() == Some(&lease.session_id))?;
+                task.account_id = Some(lease.account_id.clone());
+                task.provider = lease.provider;
+                task.tier = Some(lease.tier);
+                task.updated_at_secs = lease.acquired_at_secs.max(now_secs);
+                Some(task.clone())
+            }
             PoolEvent::SessionStarted {
                 session_id,
                 account_id,
@@ -273,6 +288,8 @@ mod tests {
             created_at_secs: updated_at,
             updated_at_secs: updated_at,
             host_id: None,
+            tier: None,
+            model: None,
         }
     }
 
@@ -290,9 +307,11 @@ mod tests {
                     account_id: AccountId("claude:a".into()),
                     rex_block: Some("blk-9".into()),
                 },
+                Some(ModelTier::Frontier),
                 105,
             )
             .expect("attached");
+        assert_eq!(attached.tier, Some(ModelTier::Frontier));
         assert_eq!(attached.state, TaskState::Working);
         assert_eq!(attached.pid, Some(1234));
         assert_eq!(attached.rex_block.as_deref(), Some("blk-9"));

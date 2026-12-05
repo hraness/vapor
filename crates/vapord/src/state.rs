@@ -216,6 +216,7 @@ struct DaemonStateInner {
     persist_lock: Arc<Mutex<()>>,
     tasks_persist_lock: Arc<Mutex<()>>,
     dispatch_lock: Arc<Mutex<()>>,
+    probe_lock: Arc<Mutex<()>>,
 }
 
 fn derive_tasks_path(state_path: Option<&Path>) -> Option<PathBuf> {
@@ -247,6 +248,7 @@ impl DaemonState {
                 persist_lock: Arc::new(Mutex::new(())),
                 tasks_persist_lock: Arc::new(Mutex::new(())),
                 dispatch_lock: Arc::new(Mutex::new(())),
+                probe_lock: Arc::new(Mutex::new(())),
             }),
         }
     }
@@ -303,6 +305,7 @@ impl DaemonState {
                 persist_lock: Arc::new(Mutex::new(())),
                 tasks_persist_lock: Arc::new(Mutex::new(())),
                 dispatch_lock: Arc::new(Mutex::new(())),
+                probe_lock: Arc::new(Mutex::new(())),
             }),
         })
     }
@@ -325,6 +328,7 @@ impl DaemonState {
                 persist_lock: Arc::clone(&self.inner.persist_lock),
                 tasks_persist_lock: Arc::clone(&self.inner.tasks_persist_lock),
                 dispatch_lock: Arc::clone(&self.inner.dispatch_lock),
+                probe_lock: Arc::clone(&self.inner.probe_lock),
             }),
         }
     }
@@ -347,6 +351,7 @@ impl DaemonState {
                 persist_lock: Arc::clone(&self.inner.persist_lock),
                 tasks_persist_lock: Arc::clone(&self.inner.tasks_persist_lock),
                 dispatch_lock: Arc::clone(&self.inner.dispatch_lock),
+                probe_lock: Arc::clone(&self.inner.probe_lock),
             }),
         }
     }
@@ -369,6 +374,7 @@ impl DaemonState {
                 persist_lock: Arc::clone(&self.inner.persist_lock),
                 tasks_persist_lock: Arc::clone(&self.inner.tasks_persist_lock),
                 dispatch_lock: Arc::clone(&self.inner.dispatch_lock),
+                probe_lock: Arc::clone(&self.inner.probe_lock),
             }),
         }
     }
@@ -391,6 +397,7 @@ impl DaemonState {
                 persist_lock: Arc::clone(&self.inner.persist_lock),
                 tasks_persist_lock: Arc::clone(&self.inner.tasks_persist_lock),
                 dispatch_lock: Arc::clone(&self.inner.dispatch_lock),
+                probe_lock: Arc::clone(&self.inner.probe_lock),
             }),
         }
     }
@@ -437,7 +444,8 @@ impl DaemonState {
     pub fn emit_event(&self, event: PoolEvent) {
         let updated_task = if matches!(
             event,
-            PoolEvent::SessionStarted { .. }
+            PoolEvent::LeaseAcquired(_)
+                | PoolEvent::SessionStarted { .. }
                 | PoolEvent::LimitHit { .. }
                 | PoolEvent::HandoffCommitted(_)
                 | PoolEvent::SessionEnded { .. }
@@ -647,6 +655,8 @@ impl DaemonState {
             created_at_secs: now,
             updated_at_secs: now,
             host_id: Some(host_id),
+            tier: None,
+            model: None,
         };
 
         {
@@ -758,13 +768,23 @@ impl DaemonState {
         id: &str,
         req: AttachTaskRequest,
     ) -> io::Result<Option<TaskRecord>> {
+        let now = Self::now_secs();
+        let active_tier = {
+            let ledger = self.inner.ledger.read().await;
+            ledger
+                .snapshot(now)
+                .leases
+                .into_iter()
+                .find(|l| l.session_id == req.session_id)
+                .map(|l| l.tier)
+        };
         let updated = {
             let mut store = self
                 .inner
                 .tasks
                 .write()
                 .map_err(|_| io::Error::other("task store lock poisoned"))?;
-            store.attach(id, &req, Self::now_secs())
+            store.attach(id, &req, active_tier, now)
         };
 
         if let Some(ref task) = updated {
@@ -1040,6 +1060,7 @@ impl DaemonState {
         claude_bin: &str,
         codex_bin: &str,
     ) -> io::Result<PoolSnapshot> {
+        let _probe_guard = self.inner.probe_lock.lock().await;
         let now = Self::now_secs();
         let accounts = {
             let ledger = self.inner.ledger.read().await;
