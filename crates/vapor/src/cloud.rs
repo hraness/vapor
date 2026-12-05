@@ -525,6 +525,29 @@ async fn login_cloud_with_host(
     open_browser: bool,
     local_host: Option<String>,
 ) -> Result<(CloudConfig, Option<bool>), String> {
+    login_cloud_with_wait(
+        base_url,
+        host_name,
+        home,
+        open_browser,
+        local_host,
+        tokio::time::sleep,
+    )
+    .await
+}
+
+async fn login_cloud_with_wait<W, F>(
+    base_url: &str,
+    host_name: &str,
+    home: &Path,
+    open_browser: bool,
+    local_host: Option<String>,
+    mut wait: W,
+) -> Result<(CloudConfig, Option<bool>), String>
+where
+    W: FnMut(Duration) -> F,
+    F: std::future::Future<Output = ()>,
+{
     let endpoint = parse_cloud_origin(base_url)?;
     let host_id = load_or_create_host_id(home)
         .map_err(|_| "failed to load persistent installation identity".to_string())?
@@ -613,7 +636,7 @@ async fn login_cloud_with_host(
         .await?;
 
         if poll_resp.status == 202 || poll_resp.status == 428 {
-            tokio::time::sleep(poll_interval).await;
+            wait(poll_interval).await;
             continue;
         }
 
@@ -674,13 +697,13 @@ async fn login_cloud_with_host(
 
             match status_or_err.as_str() {
                 "pending" | "authorization_pending" => {
-                    tokio::time::sleep(poll_interval).await;
+                    wait(poll_interval).await;
                     continue;
                 }
                 "slow_down" => {
                     poll_interval =
                         (poll_interval + Duration::from_secs(2)).min(Duration::from_secs(15));
-                    tokio::time::sleep(poll_interval).await;
+                    wait(poll_interval).await;
                     continue;
                 }
                 "expired" | "expired_token" => {
@@ -702,7 +725,7 @@ async fn login_cloud_with_host(
             ));
         }
 
-        tokio::time::sleep(poll_interval).await;
+        wait(poll_interval).await;
     }
 }
 
@@ -1256,7 +1279,7 @@ mod tests {
         let poll_counter = Arc::clone(&poll_count);
         let revoke_counter = Arc::clone(&revoked_count);
         let server = tokio::spawn(async move {
-            for _ in 0..6 {
+            for _ in 0..7 {
                 let Ok((mut sock, _)) = listener.accept().await else {
                     break;
                 };
@@ -1275,6 +1298,8 @@ mod tests {
                     let count = poll_counter.fetch_add(1, Ordering::SeqCst);
                     if count == 0 {
                         ("200 OK", r#"{"status":"pending"}"#.to_string())
+                    } else if count == 1 {
+                        ("200 OK", r#"{"error":"slow_down"}"#.to_string())
                     } else {
                         (
                             "200 OK",
@@ -1310,9 +1335,16 @@ mod tests {
         let home = temp_home("flow");
         seed_install_identity(&home, "mac-test");
         let base_url = format!("http://{addr}");
-        let (cfg, sub_active) = login_cloud_with_options(&base_url, "mac-test", &home, false)
+        let mut waits = Vec::new();
+        let (cfg, sub_active) =
+            login_cloud_with_wait(&base_url, "mac-test", &home, false, None, |interval| {
+                waits.push(interval);
+                std::future::ready(())
+            })
             .await
             .unwrap();
+        assert_eq!(waits, [Duration::from_secs(1), Duration::from_secs(3)]);
+        assert_eq!(poll_count.load(Ordering::SeqCst), 3);
         assert_eq!(cfg.token, "cloud-tok-99");
         assert_eq!(cfg.device_id, "dev-42");
         assert_eq!(cfg.email.as_deref(), Some("alice@vapor.town"));

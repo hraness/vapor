@@ -65,12 +65,24 @@ out = pathlib.Path(args[args.index("-o") + 1])
 payload = pathlib.Path(os.environ["TEST_INSTALL_PAYLOAD"])
 name = url.rsplit("/", 1)[1]
 if name.endswith(".tar.gz"):
-    directory = name.removesuffix(".tar.gz")
-    with tarfile.open(out, "w:gz", compresslevel=1) as package:
-        for binary in ("vapor", "vapord"):
-            package.add(payload / binary, arcname=f"{directory}/{binary}")
-    checksum = hashlib.sha256(out.read_bytes()).hexdigest()
-    (payload / "SHA256SUMS").write_text(f"{checksum}  {name}\n")
+    # Immutable downloads reuse exact bytes; do not repeatedly compress a
+    # large debug daemon for the identical-install and blocked-path cases.
+    # Content hashes invalidate the cache when the failed-staging fixture
+    # changes its CLI, retaining every installer and preservation assertion.
+    inputs = "".join(hashlib.sha256((payload / binary).read_bytes()).hexdigest()
+                     for binary in ("vapor", "vapord"))
+    archive, identity = payload / name, payload / f"{name}.inputs"
+    if not archive.exists() or not identity.exists() or identity.read_text() != inputs:
+        directory = name.removesuffix(".tar.gz")
+        # Stored gzip still exercises real extraction and checksums; release
+        # compression ratio is not part of this inode/state regression.
+        with tarfile.open(archive, "w:gz", compresslevel=0) as package:
+            for binary in ("vapor", "vapord"):
+                package.add(payload / binary, arcname=f"{directory}/{binary}")
+        checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
+        (payload / "SHA256SUMS").write_text(f"{checksum}  {name}\n")
+        identity.write_text(inputs)
+    shutil.copyfile(archive, out)
 else:
     assert name == "SHA256SUMS", name
     shutil.copyfile(payload / name, out)

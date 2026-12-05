@@ -49,7 +49,15 @@ rand_chacha = "0.9"
 debug = "line-tables-only"
 
 [profile.release]
-# Whole-program optimization removes unused TLS/HTTP code from the I/O shells.
+# Keep the TLS/HTTP I/O shells small; retain speed optimization for the
+# budgeted routing and terminal parsing hot paths below.
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+
+[profile.release.package.vapor-core]
+opt-level = 3
+
+[profile.release.package.vapor-vt]
+opt-level = 3
