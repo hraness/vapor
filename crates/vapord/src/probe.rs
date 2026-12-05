@@ -986,14 +986,17 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             r#"#!/bin/sh
 while IFS= read -r line; do
   case "$line" in
-    *'"id":1'*)
-      printf '{"id":1,"result":{"account":{"type":"chatgpt","accountId":"acct-1","email":"u@example.com"}}}\n'
+    *'"method":"initialize"'*)
+      printf '{"id":1,"result":{"userAgent":"mock-codex"}}\n'
       ;;
     *'"id":2'*)
-      printf '{"id":2,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":15.5,"resetsAt":1700010000,"windowDurationMins":300},"secondary":{"usedPercent":30.0,"resetsAt":1700500000,"windowDurationMins":10080}}}}\n'
+      printf '{"id":2,"result":{"account":{"type":"chatgpt","accountId":"acct-1","email":"u@example.com"}}}\n'
       ;;
     *'"id":3'*)
-      printf '{"id":3,"result":{"account":{"type":"chatgpt","accountId":"acct-1","email":"u@example.com"}}}\n'
+      printf '{"id":3,"result":{"ordinaryUsageAllowed":true,"rateLimits":{"primary":{"usedPercent":15.5,"resetsAt":1700010000,"windowDurationMins":300},"secondary":{"usedPercent":30.0,"resetsAt":1700500000,"windowDurationMins":10080}}}}\n'
+      ;;
+    *'"id":4'*)
+      printf '{"id":4,"result":{"account":{"type":"chatgpt","accountId":"acct-1","email":"u@example.com"}}}\n'
       ;;
   esac
 done

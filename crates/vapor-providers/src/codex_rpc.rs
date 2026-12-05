@@ -229,7 +229,7 @@ pub fn probe_codex_usage_sync(
     timeout: Duration,
 ) -> Result<CodexRateLimitsReading, String> {
     let deadline = Instant::now() + timeout;
-    let mut client = AppServerClient::spawn(codex_bin, config_dir)?;
+    let mut client = AppServerClient::spawn(codex_bin, config_dir, deadline)?;
 
     let before_val = client.call("account/read", json!({ "refreshToken": false }), deadline)?;
     let before = parse_account_identity(&before_val);
@@ -267,7 +267,7 @@ pub fn claim_codex_reset_sync(
     let _lock = JournalLockGuard::acquire(journal_path, deadline)?;
     let mut journal = ResetJournal::load(journal_path)?;
 
-    let mut client = AppServerClient::spawn(codex_bin, config_dir)?;
+    let mut client = AppServerClient::spawn(codex_bin, config_dir, deadline)?;
 
     let account_val = client.call("account/read", json!({ "refreshToken": false }), deadline)?;
     let identity = parse_account_identity(&account_val);
@@ -460,7 +460,11 @@ struct AppServerClient {
 }
 
 impl AppServerClient {
-    fn spawn(codex_bin: &str, config_dir: Option<&Path>) -> Result<Self, String> {
+    fn spawn(
+        codex_bin: &str,
+        config_dir: Option<&Path>,
+        deadline: Instant,
+    ) -> Result<Self, String> {
         let mut cmd = Command::new(codex_bin);
         cmd.args(CODEX_PROFILE_PINS)
             .args(["app-server", "--listen", "stdio://"])
@@ -508,12 +512,29 @@ impl AppServerClient {
             }
         });
 
-        Ok(Self {
+        let mut client = Self {
             child,
             stdin: Some(stdin),
             lines_rx: rx,
             next_id: 1,
-        })
+        };
+        // App-server rejects account methods until each connection completes
+        // the handshake. Share the caller's deadline with the usage/reset work.
+        client.call(
+            "initialize",
+            json!({
+                "clientInfo": {
+                    "name": "vapor",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            }),
+            deadline,
+        )?;
+        client.send_message(
+            "initialized",
+            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
+        )?;
+        Ok(client)
     }
 
     fn call(&mut self, method: &str, params: Value, deadline: Instant) -> Result<Value, String> {
@@ -526,16 +547,7 @@ impl AppServerClient {
             "method": method,
             "params": params,
         });
-        let encoded = serde_json::to_string(&request)
-            .map_err(|err| format!("failed to encode JSON-RPC request `{method}`: {err}"))?;
-
-        let stdin = self
-            .stdin
-            .as_mut()
-            .ok_or_else(|| "codex app-server stdin closed".to_string())?;
-        writeln!(stdin, "{encoded}")
-            .and_then(|()| stdin.flush())
-            .map_err(|err| format!("failed to write JSON-RPC request `{method}`: {err}"))?;
+        self.send_message(method, request)?;
 
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -604,6 +616,18 @@ impl AppServerClient {
 
             return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
         }
+    }
+
+    fn send_message(&mut self, method: &str, message: Value) -> Result<(), String> {
+        let encoded = serde_json::to_string(&message)
+            .map_err(|err| format!("failed to encode JSON-RPC message `{method}`: {err}"))?;
+        let stdin = self
+            .stdin
+            .as_mut()
+            .ok_or_else(|| "codex app-server stdin closed".to_string())?;
+        writeln!(stdin, "{encoded}")
+            .and_then(|()| stdin.flush())
+            .map_err(|err| format!("failed to write JSON-RPC message `{method}`: {err}"))
     }
 }
 
@@ -1045,6 +1069,67 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn rejected_initialization_prevents_usage_and_reset_mutation() {
+        let dir = unique_temp_dir("initialize-rejected");
+        let journal_path = dir.join("resets.json");
+        let bin = write_mock_codex(
+            &dir,
+            "mock-codex",
+            r#"#!/usr/bin/env python3
+import json, sys
+req = json.loads(sys.stdin.readline())
+assert req["method"] == "initialize"
+print(json.dumps({"id": req["id"], "error": {"code": -32600, "message": "initialization rejected"}}), flush=True)
+# Any account request after a rejected handshake is a protocol violation.
+assert not sys.stdin.readline()
+"#,
+        );
+        let probe_error = probe_codex_usage_sync(
+            bin.to_str().unwrap(),
+            None,
+            1_764_870_000,
+            Duration::from_secs(2),
+        )
+        .expect_err("rejected initialization must stop probing");
+        assert!(probe_error.contains("`initialize` failed"));
+
+        let claim_error = claim_codex_reset_sync(
+            bin.to_str().unwrap(),
+            None,
+            "codex:test",
+            &journal_path,
+            1_764_870_000,
+            Duration::from_secs(2),
+        )
+        .expect_err("rejected initialization must stop reset claiming");
+        assert!(claim_error.contains("`initialize` failed"));
+        assert!(!journal_path.exists());
+        assert!(!lock_path_for(&journal_path).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn initialization_uses_the_probe_deadline() {
+        let dir = unique_temp_dir("initialize-timeout");
+        let bin = write_mock_codex(
+            &dir,
+            "mock-codex",
+            "#!/bin/sh\nwhile IFS= read -r line; do :; done\n",
+        );
+        let error = probe_codex_usage_sync(
+            bin.to_str().unwrap(),
+            None,
+            1_764_870_000,
+            Duration::from_millis(50),
+        )
+        .expect_err("a silent initialization must time out");
+        assert!(error.contains("timed out waiting for JSON-RPC `initialize`"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn subprocess_probe_codex_usage_happy_path() {
         let dir = unique_temp_dir("probe-happy");
         let codex_home = dir.join("codex-home");
@@ -1061,6 +1146,8 @@ assert os.environ.get("CODEX_HOME") == {codex_home:?}
 # Emit a notification before responding to verify notifications are skipped.
 print(json.dumps({{"jsonrpc": "2.0", "method": "codex/ready", "params": {{}}}}), flush=True)
 
+initialized = False
+acknowledged = False
 for line in sys.stdin:
     line = line.strip()
     if not line:
@@ -1068,6 +1155,19 @@ for line in sys.stdin:
     req = json.loads(line)
     method = req.get("method")
     rid = req.get("id")
+    if method == "initialize":
+        assert not initialized
+        assert req["params"]["clientInfo"]["name"] == "vapor"
+        initialized = True
+        print(json.dumps({{"id": rid, "result": {{"userAgent": "mock-codex"}}}}), flush=True)
+        continue
+    if method == "initialized":
+        assert initialized and not acknowledged and "id" not in req
+        acknowledged = True
+        continue
+    if not acknowledged:
+        print(json.dumps({{"id": rid, "error": {{"code": -32600, "message": "Not initialized"}}}}), flush=True)
+        continue
     if method == "account/read":
         resp = {{
             "jsonrpc": "2.0",
@@ -1171,7 +1271,11 @@ for line in sys.stdin:
     method = req.get("method")
     rid = req.get("id")
     params = req.get("params", {{}})
-    if method == "account/read":
+    if method == "initialize":
+        resp = {{"id": rid, "result": {{"userAgent": "mock-codex"}}}}
+    elif method == "initialized":
+        continue
+    elif method == "account/read":
         resp = {{
             "jsonrpc": "2.0",
             "id": rid,
@@ -1286,7 +1390,11 @@ for line in sys.stdin:
     req = json.loads(line)
     method = req.get("method")
     rid = req.get("id")
-    if method == "account/read":
+    if method == "initialize":
+        resp = {"id": rid, "result": {"userAgent": "mock-codex"}}
+    elif method == "initialized":
+        continue
+    elif method == "account/read":
         resp = {"jsonrpc": "2.0", "id": rid, "result": {"account": {"type": "chatgpt"}}}
     elif method == "account/rateLimits/read":
         resp = {
@@ -1357,7 +1465,11 @@ for line in sys.stdin:
     method = req.get("method")
     rid = req.get("id")
     params = req.get("params", {{}})
-    if method == "account/read":
+    if method == "initialize":
+        resp = {{"id": rid, "result": {{"userAgent": "mock-codex"}}}}
+    elif method == "initialized":
+        continue
+    elif method == "account/read":
         resp = {{"jsonrpc": "2.0", "id": rid, "result": {{"account": {{"type": "chatgpt"}}}}}}
     elif method == "account/rateLimits/read":
         resp = {{
