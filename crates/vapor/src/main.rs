@@ -14,8 +14,8 @@ use vapor::doctor::{collect_doctor_report, format_doctor_report};
 use vapor::rex::{RexEnv, open_url_via_rex, rex_status_summary};
 use vapor::swap::{PtySessionRunner, RunnerConfig};
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, AttachTaskRequest, ClaimResetStatus,
-    DispatchRequest, HostId, PluginInfo, ProviderKind, TaskState,
+    AccountId, AccountReadiness, AccountRecord, AdoptSessionRequest, AttachTaskRequest,
+    ClaimResetStatus, DispatchRequest, HostId, PluginInfo, ProviderKind, TaskState,
 };
 use vapor_tui::{TuiAction, TuiConfig, run_tui};
 
@@ -565,6 +565,51 @@ fn extract_task_flag(args: &mut Vec<String>) -> Result<Option<String>, String> {
     Ok(task_id)
 }
 
+/// What `vapor <provider>` does without being asked, each of which can be switched off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Autopilot {
+    /// Answer the client's launch question about working in the session's own folder.
+    approve_folder: bool,
+    /// Retype a turn that ended in a transient API failure.
+    continue_turns: bool,
+}
+
+/// Strips `--no-auto-approve` / `--no-auto-continue` from provider args (anything after a
+/// bare `--` belongs to the provider) and applies `VAPOR_AUTO_APPROVE` /
+/// `VAPOR_AUTO_CONTINUE`, where `0`, `false`, `off` or `no` switch a behaviour off.
+fn extract_autopilot_flags(
+    args: &mut Vec<String>,
+    env_value: impl Fn(&str) -> Option<String>,
+) -> Autopilot {
+    let on = |name: &str| {
+        !env_value(name).is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off" | "no"
+            )
+        })
+    };
+    let mut autopilot = Autopilot {
+        approve_folder: on("VAPOR_AUTO_APPROVE"),
+        continue_turns: on("VAPOR_AUTO_CONTINUE"),
+    };
+    let mut kept = Vec::with_capacity(args.len());
+    let mut passthrough = false;
+    for arg in std::mem::take(args) {
+        match arg.as_str() {
+            "--" if !passthrough => {
+                passthrough = true;
+                kept.push(arg);
+            }
+            "--no-auto-approve" if !passthrough => autopilot.approve_folder = false,
+            "--no-auto-continue" if !passthrough => autopilot.continue_turns = false,
+            _ => kept.push(arg),
+        }
+    }
+    *args = kept;
+    autopilot
+}
+
 fn next_flag_value<I>(iter: &mut I, flag: &str) -> Result<String, String>
 where
     I: Iterator<Item = String>,
@@ -593,9 +638,13 @@ vapor {VERSION} — Subscription router and in-place PTY swap wrapper
 USAGE:
   vapor                                   Launch interactive pool TUI
   vapor tui [--no-graphics | --graphics]  Launch interactive TUI with graphics override
-  vapor claude [--task <id>] [args...]
-  vapor codex [--task <id>] [args...]
-  vapor agy [--task <id>] [args...]
+  vapor claude [--task <id>] [--no-auto-approve] [--no-auto-continue] [args...]
+  vapor codex [--task <id>] [--no-auto-approve] [--no-auto-continue] [args...]
+  vapor agy [--task <id>] [--no-auto-approve] [--no-auto-continue] [args...]
+      By default a wrapped session answers the client's launch question about working in
+      the folder it was started in, and retries a turn that died of a transient API error.
+      Neither happens once you have typed. Switch them off with the flags above or
+      VAPOR_AUTO_APPROVE=0 / VAPOR_AUTO_CONTINUE=0.
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor tasks
   vapor pool ls
@@ -1023,6 +1072,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             let client = VaporClient::from_env()?;
             let handle = tokio::runtime::Handle::current();
             let task_id = extract_task_flag(&mut extra_args)?;
+            let autopilot = extract_autopilot_flags(&mut extra_args, |name| env::var(name).ok());
 
             let mut initial_prompt: Option<String> = None;
             if let Some(ref tid) = task_id {
@@ -1033,12 +1083,26 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             let cwd = env::current_dir()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| ".".to_string());
-            let mut config = RunnerConfig::new(provider, cwd);
+            let rex_env = RexEnv::detect();
+            let mut config = RunnerConfig::new(provider, cwd.clone());
             config.extra_args = extra_args;
             config.initial_prompt = initial_prompt;
+            // Rex answers the provider's status-protocol query itself; elsewhere vapor does,
+            // so the provider still reports working / blocked / idle.
+            config.answer_status_query = !rex_env.is_inside_rex();
+            config.auto_approve_folder = autopilot.approve_folder;
+            config.auto_continue = autopilot.continue_turns;
 
+            // Events go to the daemon from their own task, in order, so a slow or absent
+            // daemon never holds up terminal output.
             let event_client = client.clone();
-            let event_handle = handle.clone();
+            let (event_tx, mut event_rx) =
+                tokio::sync::mpsc::unbounded_channel::<vapor_proto::PoolEvent>();
+            let event_sender = tokio::spawn(async move {
+                while let Some(event) = event_rx.recv().await {
+                    let _ = event_client.emit_event(&event).await;
+                }
+            });
             let reset_client = client.clone();
             let reset_handle = handle.clone();
             let attach_client = client.clone();
@@ -1048,7 +1112,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             let outcome = tokio::task::spawn_blocking(move || {
                 let mut runner = PtySessionRunner::new(config, client)
                     .with_event_callback(move |event| {
-                        let _ = event_handle.block_on(event_client.emit_event(&event));
+                        let _ = event_tx.send(event);
                     })
                     .with_claim_reset_callback(move |account| {
                         reset_handle
@@ -1069,11 +1133,30 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                             eprintln!("vapor: warning: failed to attach task `{tid}`: {err}");
                         }
                     });
+                } else {
+                    // Started by hand: register the session so the menu bar can show when
+                    // it needs the person. Best effort; the session runs either way.
+                    runner = runner.with_spawn_callback(move |pid, session_id, account_id| {
+                        let req = AdoptSessionRequest {
+                            pid,
+                            session_id: session_id.clone(),
+                            account_id: account_id.clone(),
+                            provider,
+                            cwd: cwd.clone(),
+                            rex_session: rex_env.session.clone(),
+                            rex_block: rex_env.block.clone(),
+                        };
+                        let _ = attach_handle.block_on(attach_client.adopt_session(&req));
+                    });
                 }
                 runner.run_interactive()
             })
             .await
             .map_err(|e| format!("session runner task panicked: {e}"))??;
+
+            // The runner is gone, so the channel is closed: let the last events (the
+            // session's end among them) reach the daemon before exiting.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(3), event_sender).await;
 
             Ok(outcome.exit_code)
         }
@@ -1660,6 +1743,55 @@ mod tests {
 
         let mut bad_args = vec_s(&["--task"]);
         assert!(extract_task_flag(&mut bad_args).is_err());
+    }
+
+    #[test]
+    fn autopilot_is_on_by_default_and_switched_off_by_flag_or_environment() {
+        let none = |_: &str| None;
+        let mut args = vec_s(&["--model", "opus"]);
+        assert_eq!(
+            extract_autopilot_flags(&mut args, none),
+            Autopilot {
+                approve_folder: true,
+                continue_turns: true
+            }
+        );
+        assert_eq!(args, vec_s(&["--model", "opus"]));
+
+        let mut args = vec_s(&["--no-auto-approve", "--resume", "--no-auto-continue"]);
+        assert_eq!(
+            extract_autopilot_flags(&mut args, none),
+            Autopilot {
+                approve_folder: false,
+                continue_turns: false
+            }
+        );
+        assert_eq!(args, vec_s(&["--resume"]));
+
+        // After `--` everything is the provider's, including a look-alike flag.
+        let mut args = vec_s(&["--", "--no-auto-approve"]);
+        assert_eq!(
+            extract_autopilot_flags(&mut args, none),
+            Autopilot {
+                approve_folder: true,
+                continue_turns: true
+            }
+        );
+        assert_eq!(args, vec_s(&["--", "--no-auto-approve"]));
+
+        let env = |name: &str| match name {
+            "VAPOR_AUTO_APPROVE" => Some(" Off ".to_string()),
+            "VAPOR_AUTO_CONTINUE" => Some("1".to_string()),
+            _ => None,
+        };
+        let mut args = Vec::new();
+        assert_eq!(
+            extract_autopilot_flags(&mut args, env),
+            Autopilot {
+                approve_folder: false,
+                continue_turns: true
+            }
+        );
     }
 
     #[test]

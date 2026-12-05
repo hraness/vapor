@@ -5,7 +5,10 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use vapor_proto::{AttachTaskRequest, ModelTier, PoolEvent, TaskRecord, TaskState};
+use vapor_proto::{
+    AdoptSessionRequest, AttachTaskRequest, HostId, ModelTier, PoolEvent, SessionActivity,
+    SessionId, TaskOrigin, TaskRecord, TaskState,
+};
 
 /// Maximum number of recent tasks retained in memory and persisted to `tasks.json`.
 pub const MAX_RETAINED_TASKS: usize = 100;
@@ -93,9 +96,100 @@ impl TaskStore {
             task.rex_block = Some(block.to_string());
         }
         task.state = TaskState::Working;
+        task.attention = None;
         task.headline = format!("Running on {}", req.account_id.0);
         task.updated_at_secs = now_secs;
         Some(task.clone())
+    }
+
+    /// Registers (or refreshes) the task for a session a person started in their own
+    /// terminal. Idempotent per session: an account switch re-adopts the same task.
+    pub fn adopt(
+        &mut self,
+        req: &AdoptSessionRequest,
+        host_id: Option<HostId>,
+        tier: Option<ModelTier>,
+        now_secs: u64,
+    ) -> TaskRecord {
+        let clean = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        if let Some(task) = self
+            .tasks
+            .values_mut()
+            .find(|t| t.session_id.as_ref() == Some(&req.session_id))
+        {
+            task.pid = Some(req.pid);
+            task.account_id = Some(req.account_id.clone());
+            task.provider = req.provider;
+            if tier.is_some() {
+                task.tier = tier;
+            }
+            if let Some(block) = clean(&req.rex_block) {
+                task.rex_block = Some(block);
+            }
+            task.updated_at_secs = now_secs;
+            return task.clone();
+        }
+
+        let folder = Path::new(req.cwd.trim_end_matches('/'))
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| req.cwd.clone());
+        let task = TaskRecord {
+            id: format!("session-{}", req.session_id.0),
+            prompt: String::new(),
+            title: folder.clone(),
+            provider: req.provider,
+            cwd: req.cwd.clone(),
+            project: folder,
+            rex_session: clean(&req.rex_session).unwrap_or_default(),
+            rex_window: None,
+            rex_block: clean(&req.rex_block),
+            account_id: Some(req.account_id.clone()),
+            session_id: Some(req.session_id.clone()),
+            pid: Some(req.pid),
+            state: TaskState::Working,
+            headline: format!("Running on {}", req.account_id.0),
+            created_at_secs: now_secs,
+            updated_at_secs: now_secs,
+            host_id,
+            tier,
+            model: None,
+            attention: None,
+            origin: TaskOrigin::Terminal,
+        };
+        self.upsert(task.clone());
+        task
+    }
+
+    /// Settles the task of a session whose wrapper vanished without reporting an exit
+    /// (its lease expired). A terminal session is forgotten; a dispatched task is marked
+    /// failed so it does not show as working forever. Returns the affected task.
+    pub fn session_lost(&mut self, session_id: &SessionId, now_secs: u64) -> Option<TaskRecord> {
+        let id = self
+            .tasks
+            .values()
+            .find(|t| {
+                t.session_id.as_ref() == Some(session_id)
+                    && !matches!(t.state, TaskState::Exited | TaskState::Failed)
+            })
+            .map(|t| t.id.clone())?;
+        let task = self.tasks.get_mut(&id)?;
+        task.state = TaskState::Failed;
+        task.attention = None;
+        task.headline = "Session ended unexpectedly".to_string();
+        task.updated_at_secs = now_secs;
+        let task = task.clone();
+        if task.origin == TaskOrigin::Terminal {
+            self.tasks.remove(&id);
+        }
+        Some(task)
     }
 
     /// Removes a task by ID, returning `true` if it existed.
@@ -103,8 +197,9 @@ impl TaskStore {
         self.tasks.remove(id).is_some()
     }
 
-    /// Applies a `PoolEvent` (`LeaseAcquired`, `SessionStarted`, `LimitHit`, `HandoffCommitted`, `SessionEnded`)
-    /// to any matching task (by `session_id`), returning the updated `TaskRecord` if changed.
+    /// Applies a `PoolEvent` (`LeaseAcquired`, `SessionStarted`, `LimitHit`, `HandoffCommitted`,
+    /// `SessionStatus`, `SessionEnded`) to any matching task (by `session_id`), returning the
+    /// updated `TaskRecord` if changed.
     pub fn apply_pool_event(&mut self, event: &PoolEvent, now_secs: u64) -> Option<TaskRecord> {
         match event {
             PoolEvent::LeaseAcquired(lease) => {
@@ -132,6 +227,7 @@ impl TaskStore {
                 task.account_id = Some(account_id.clone());
                 task.provider = *provider;
                 task.state = TaskState::Working;
+                task.attention = None;
                 task.headline = format!("Running on {}", account_id.0);
                 task.updated_at_secs = (*started_at_secs).max(now_secs);
                 Some(task.clone())
@@ -139,12 +235,53 @@ impl TaskStore {
             PoolEvent::LimitHit {
                 session_id, reason, ..
             } => {
+                // A limit starts an automatic account switch; the task only needs a person
+                // if that switch fails, which the wrapper reports as `SessionStatus`.
                 let task = self
                     .tasks
                     .values_mut()
                     .find(|t| t.session_id.as_ref() == Some(session_id))?;
-                task.state = TaskState::Waiting;
-                task.headline = format!("Limit hit: {reason}");
+                task.headline = format!("Switching accounts: {reason}");
+                task.updated_at_secs = now_secs;
+                Some(task.clone())
+            }
+            PoolEvent::SessionStatus {
+                session_id,
+                activity,
+                attention,
+                detail,
+            } => {
+                let task = self
+                    .tasks
+                    .values_mut()
+                    .find(|t| t.session_id.as_ref() == Some(session_id))?;
+                if matches!(task.state, TaskState::Exited | TaskState::Failed) {
+                    return None;
+                }
+                let (state, attention) = match (activity, attention) {
+                    (SessionActivity::NeedsYou, Some(attention)) => {
+                        (TaskState::Waiting, Some(attention.clone()))
+                    }
+                    // "Needs you" without a reason is not actionable; show it as idle.
+                    (SessionActivity::NeedsYou | SessionActivity::Idle, _) => {
+                        (TaskState::Idle, None)
+                    }
+                    (SessionActivity::Working, _) => (TaskState::Working, None),
+                };
+                let headline = match (&attention, detail) {
+                    (Some(attention), _) => attention.message.clone(),
+                    (None, Some(detail)) => detail.clone(),
+                    (None, None) => match state {
+                        TaskState::Idle => "Ready".to_string(),
+                        _ => task.headline.clone(),
+                    },
+                };
+                if task.state == state && task.attention == attention && task.headline == headline {
+                    return None;
+                }
+                task.state = state;
+                task.attention = attention;
+                task.headline = headline;
                 task.updated_at_secs = now_secs;
                 Some(task.clone())
             }
@@ -156,6 +293,11 @@ impl TaskStore {
                 task.account_id = Some(receipt.to_account.clone());
                 task.provider = receipt.to_provider;
                 task.state = TaskState::Working;
+                task.attention = None;
+                // Wrappers before 0.4 reported the provider child's pid, which an account
+                // switch replaces; forget it so the liveness check cannot misfire. Current
+                // wrappers report their own pid again right after the switch.
+                task.pid = None;
                 task.headline = format!("Continued on {}", receipt.to_account.0);
                 task.updated_at_secs = receipt.committed_at_secs.max(now_secs);
                 Some(task.clone())
@@ -174,6 +316,7 @@ impl TaskStore {
                 } else {
                     TaskState::Failed
                 };
+                task.attention = None;
                 task.headline = format!("Exited with status {exit_code}");
                 task.updated_at_secs = now_secs;
                 Some(task.clone())
@@ -267,7 +410,9 @@ pub fn save_tasks_atomic(path: &Path, tasks: &[TaskRecord]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use vapor_proto::{AccountId, HandoffReceipt, ProviderKind, SessionId, SwapEpoch};
+    use vapor_proto::{
+        AccountId, AttentionKind, HandoffReceipt, ProviderKind, SessionId, SwapEpoch, TaskAttention,
+    };
 
     fn sample_task(id: &str, updated_at: u64, state: TaskState) -> TaskRecord {
         TaskRecord {
@@ -290,6 +435,8 @@ mod tests {
             host_id: None,
             tier: None,
             model: None,
+            attention: None,
+            origin: TaskOrigin::Dispatch,
         }
     }
 
@@ -327,8 +474,13 @@ mod tests {
                 110,
             )
             .expect("limit hit");
-        assert_eq!(limited.state, TaskState::Waiting);
+        assert_eq!(
+            limited.state,
+            TaskState::Working,
+            "a limit starts an automatic switch; it is not a request for the person"
+        );
         assert!(limited.headline.contains("5h limit"));
+        assert_eq!(limited.attention, None);
 
         let swapped = store
             .apply_pool_event(
@@ -362,6 +514,220 @@ mod tests {
             )
             .expect("ended");
         assert_eq!(ended.state, TaskState::Exited);
+    }
+
+    fn adopt_request(session: &str, account: &str) -> AdoptSessionRequest {
+        AdoptSessionRequest {
+            pid: 4321,
+            session_id: SessionId(session.into()),
+            account_id: AccountId(account.into()),
+            provider: ProviderKind::Claude,
+            cwd: "/work/acme-api/".into(),
+            rex_session: Some("  ".into()),
+            rex_block: Some("blk-7".into()),
+        }
+    }
+
+    #[test]
+    fn adopting_a_terminal_session_creates_one_task_and_tracks_needs_you() {
+        let mut store = TaskStore::new();
+        let task = store.adopt(&adopt_request("sess-1", "claude:a"), None, None, 100);
+        assert_eq!(task.id, "session-sess-1");
+        assert_eq!(task.title, "acme-api");
+        assert_eq!(task.project, "acme-api");
+        assert_eq!(task.rex_session, "", "blank Rex ids are dropped");
+        assert_eq!(task.rex_block.as_deref(), Some("blk-7"));
+        assert_eq!(task.origin, TaskOrigin::Terminal);
+        assert_eq!(task.state, TaskState::Working);
+
+        // An account switch re-adopts the same session: still one task, new account.
+        let again = store.adopt(
+            &adopt_request("sess-1", "claude:b"),
+            None,
+            Some(ModelTier::Frontier),
+            110,
+        );
+        assert_eq!(again.id, task.id);
+        assert_eq!(again.account_id, Some(AccountId("claude:b".into())));
+        assert_eq!(store.list().len(), 1);
+
+        let asked = store
+            .apply_pool_event(
+                &status(
+                    SessionActivity::NeedsYou,
+                    Some((AttentionKind::Permission, "trust this folder")),
+                    None,
+                ),
+                120,
+            )
+            .expect("needs you");
+        assert_eq!(asked.state, TaskState::Waiting);
+        assert_eq!(asked.origin, TaskOrigin::Terminal);
+    }
+
+    #[test]
+    fn a_lost_session_forgets_terminal_tasks_and_fails_dispatched_ones() {
+        let mut store = TaskStore::new();
+        store.adopt(&adopt_request("sess-1", "claude:a"), None, None, 100);
+        let lost = store
+            .session_lost(&SessionId("sess-1".into()), 200)
+            .expect("lost");
+        assert_eq!(lost.origin, TaskOrigin::Terminal);
+        assert!(
+            store.list().is_empty(),
+            "terminal sessions leave no history"
+        );
+        assert!(
+            store
+                .session_lost(&SessionId("sess-1".into()), 201)
+                .is_none()
+        );
+
+        let mut store = attached_store();
+        let lost = store
+            .session_lost(&SessionId("sess-1".into()), 200)
+            .expect("lost");
+        assert_eq!(lost.state, TaskState::Failed);
+        assert_eq!(lost.headline, "Session ended unexpectedly");
+        assert_eq!(store.get("task-1").unwrap().state, TaskState::Failed);
+        assert!(
+            store
+                .session_lost(&SessionId("sess-1".into()), 201)
+                .is_none(),
+            "a finished task is not reported lost twice"
+        );
+    }
+
+    fn attached_store() -> TaskStore {
+        let mut store = TaskStore::new();
+        store.upsert(sample_task("task-1", 100, TaskState::Launching));
+        store
+            .attach(
+                "task-1",
+                &AttachTaskRequest {
+                    pid: 1234,
+                    session_id: SessionId("sess-1".into()),
+                    account_id: AccountId("claude:a".into()),
+                    rex_block: None,
+                },
+                None,
+                105,
+            )
+            .expect("attached");
+        store
+    }
+
+    fn status(
+        activity: SessionActivity,
+        attention: Option<(AttentionKind, &str)>,
+        detail: Option<&str>,
+    ) -> PoolEvent {
+        PoolEvent::SessionStatus {
+            session_id: SessionId("sess-1".into()),
+            activity,
+            attention: attention.map(|(kind, message)| TaskAttention {
+                kind,
+                message: message.to_string(),
+                since_secs: 200,
+            }),
+            detail: detail.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn session_status_sets_and_clears_needs_you() {
+        let mut store = attached_store();
+
+        let asked = store
+            .apply_pool_event(
+                &status(
+                    SessionActivity::NeedsYou,
+                    Some((AttentionKind::Permission, "Allow Bash: cargo test")),
+                    None,
+                ),
+                200,
+            )
+            .expect("needs you");
+        assert_eq!(asked.state, TaskState::Waiting);
+        assert_eq!(
+            asked.attention.as_ref().map(|a| a.kind),
+            Some(AttentionKind::Permission)
+        );
+        assert_eq!(asked.headline, "Allow Bash: cargo test");
+
+        // The same report again changes nothing, so no duplicate update is broadcast.
+        assert!(
+            store
+                .apply_pool_event(
+                    &status(
+                        SessionActivity::NeedsYou,
+                        Some((AttentionKind::Permission, "Allow Bash: cargo test")),
+                        None,
+                    ),
+                    201,
+                )
+                .is_none()
+        );
+
+        let working = store
+            .apply_pool_event(&status(SessionActivity::Working, None, None), 210)
+            .expect("working");
+        assert_eq!(working.state, TaskState::Working);
+        assert_eq!(working.attention, None, "answering clears needs you");
+
+        let idle = store
+            .apply_pool_event(&status(SessionActivity::Idle, None, None), 220)
+            .expect("idle");
+        assert_eq!(idle.state, TaskState::Idle);
+        assert_eq!(idle.headline, "Ready");
+        assert_eq!(idle.attention, None);
+
+        // "Needs you" with no reason never raises the badge.
+        let mut store = attached_store();
+        let vague = store
+            .apply_pool_event(&status(SessionActivity::NeedsYou, None, None), 230)
+            .expect("idle");
+        assert_eq!(vague.state, TaskState::Idle);
+        assert_eq!(vague.attention, None);
+    }
+
+    #[test]
+    fn session_status_never_revives_a_finished_task_and_end_clears_attention() {
+        let mut store = attached_store();
+        store
+            .apply_pool_event(
+                &status(
+                    SessionActivity::NeedsYou,
+                    Some((AttentionKind::Question, "Which database?")),
+                    None,
+                ),
+                200,
+            )
+            .expect("needs you");
+        let ended = store
+            .apply_pool_event(
+                &PoolEvent::SessionEnded {
+                    session_id: SessionId("sess-1".into()),
+                    account_id: AccountId("claude:a".into()),
+                    provider: ProviderKind::Claude,
+                    cwd: "/tmp/vapor".into(),
+                    exit_code: 0,
+                    transcript_path: None,
+                    duration_secs: 20,
+                },
+                240,
+            )
+            .expect("ended");
+        assert_eq!(ended.state, TaskState::Exited);
+        assert_eq!(ended.attention, None);
+
+        assert!(
+            store
+                .apply_pool_event(&status(SessionActivity::Working, None, None), 250)
+                .is_none(),
+            "a late status report must not revive a finished task"
+        );
+        assert_eq!(store.get("task-1").unwrap().state, TaskState::Exited);
     }
 
     #[test]

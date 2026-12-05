@@ -15,15 +15,37 @@ use vapor_core::{
     extract_at_project, resolve_dispatch_with_config,
 };
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AttachTaskRequest,
-    ClaimResetResponse, ClaimResetStatus, DispatchRequest, DispatchResponse, FocusTaskResponse,
-    HandoffReceipt, HostId, ImportAccountsResponse, Lease, LeaseToken, PluginActionRequest,
-    PluginInfo, PoolEvent, PoolSnapshot, ProjectInfo, ProviderKind, TaskRecord, TaskState,
+    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
+    AttachTaskRequest, ClaimResetResponse, ClaimResetStatus, DispatchRequest, DispatchResponse,
+    FocusTaskResponse, HandoffReceipt, HostId, ImportAccountsResponse, Lease, LeaseToken,
+    PluginActionRequest, PluginInfo, PoolEvent, PoolSnapshot, ProjectInfo, ProviderKind,
+    TaskOrigin, TaskRecord, TaskState,
 };
 
 use crate::plugins::{PluginRegistry, default_plugins_dir};
 use crate::rex_client::{CliRexClient, RexClient};
 use crate::tasks::{TaskStore, save_tasks_atomic};
+
+/// Whether a process with this pid still exists. A pid we may not signal still exists.
+#[cfg(unix)]
+fn process_is_alive(pid: u32) -> bool {
+    use nix::errno::Errno;
+    use nix::sys::signal::kill;
+    use nix::unistd::Pid;
+    let Ok(raw) = i32::try_from(pid) else {
+        return false;
+    };
+    if raw <= 0 {
+        return false;
+    }
+    !matches!(kill(Pid::from_raw(raw), None), Err(Errno::ESRCH))
+}
+
+/// Without a way to ask, assume the process is alive: never settle a task on a guess.
+#[cfg(not(unix))]
+fn process_is_alive(_pid: u32) -> bool {
+    true
+}
 
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const CODEX_CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
@@ -449,6 +471,7 @@ impl DaemonState {
                 | PoolEvent::LimitHit { .. }
                 | PoolEvent::HandoffCommitted(_)
                 | PoolEvent::SessionEnded { .. }
+                | PoolEvent::SessionStatus { .. }
         ) {
             self.inner
                 .tasks
@@ -459,11 +482,23 @@ impl DaemonState {
             None
         };
 
-        self.inner.plugins.dispatch_event(&event);
-        let _ = self.inner.events.send(event);
+        if !event.is_host_local() {
+            self.inner.plugins.dispatch_event(&event);
+            let _ = self.inner.events.send(event);
+        }
 
         if let Some(task) = updated_task {
-            let task_event = PoolEvent::TaskUpdated(task);
+            // A session someone started in their own terminal leaves no history: once it
+            // ends its row is gone, instead of piling up under "Done".
+            let ended = matches!(task.state, TaskState::Exited | TaskState::Failed);
+            let task_event = if ended && task.origin == TaskOrigin::Terminal {
+                if let Ok(mut store) = self.inner.tasks.write() {
+                    store.remove(&task.id);
+                }
+                PoolEvent::TaskRemoved { task_id: task.id }
+            } else {
+                PoolEvent::TaskUpdated(task)
+            };
             self.inner.plugins.dispatch_event(&task_event);
             let _ = self.inner.events.send(task_event);
             if self.inner.tasks_path.is_some()
@@ -657,6 +692,8 @@ impl DaemonState {
             host_id: Some(host_id),
             tier: None,
             model: None,
+            attention: None,
+            origin: TaskOrigin::Dispatch,
         };
 
         {
@@ -793,6 +830,31 @@ impl DaemonState {
         }
 
         Ok(updated)
+    }
+
+    /// Registers a session a person started in their own terminal as a tracked task.
+    pub async fn adopt_session(&self, req: AdoptSessionRequest) -> io::Result<TaskRecord> {
+        let now = Self::now_secs();
+        let active_tier = {
+            let ledger = self.inner.ledger.read().await;
+            ledger
+                .snapshot(now)
+                .leases
+                .into_iter()
+                .find(|l| l.session_id == req.session_id)
+                .map(|l| l.tier)
+        };
+        let task = {
+            let mut store = self
+                .inner
+                .tasks
+                .write()
+                .map_err(|_| io::Error::other("task store lock poisoned"))?;
+            store.adopt(&req, Some(self.inner.host_id.clone()), active_tier, now)
+        };
+        self.persist_tasks().await?;
+        self.emit_event(PoolEvent::TaskUpdated(task.clone()));
+        Ok(task)
     }
 
     /// Focuses the Rex session/window/block associated with `id`.
@@ -1392,6 +1454,44 @@ impl DaemonState {
         Ok(expired)
     }
 
+    /// Settles tasks whose wrapper process is gone without having reported an exit (killed,
+    /// crashed, terminal closed), so they never show as working or waiting forever.
+    pub async fn reap_dead_tasks(&self) -> io::Result<usize> {
+        let now = Self::now_secs();
+        let lost: Vec<TaskRecord> = {
+            let mut store = self
+                .inner
+                .tasks
+                .write()
+                .map_err(|_| io::Error::other("task store lock poisoned"))?;
+            let dead: Vec<vapor_proto::SessionId> = store
+                .list()
+                .into_iter()
+                .filter(|t| !matches!(t.state, TaskState::Exited | TaskState::Failed))
+                .filter(|t| t.pid.is_some_and(|pid| !process_is_alive(pid)))
+                .filter_map(|t| t.session_id)
+                .collect();
+            dead.iter()
+                .filter_map(|session_id| store.session_lost(session_id, now))
+                .collect()
+        };
+        if lost.is_empty() {
+            return Ok(0);
+        }
+        let count = lost.len();
+        for task in lost {
+            let event = if task.origin == TaskOrigin::Terminal {
+                PoolEvent::TaskRemoved { task_id: task.id }
+            } else {
+                PoolEvent::TaskUpdated(task)
+            };
+            self.inner.plugins.dispatch_event(&event);
+            let _ = self.inner.events.send(event);
+        }
+        self.persist_tasks().await?;
+        Ok(count)
+    }
+
     /// Spawns the background lease reaper task that periodically expires stale leases.
     pub fn spawn_reaper(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
         let state = self.clone();
@@ -1404,6 +1504,9 @@ impl DaemonState {
                 ticker.tick().await;
                 if let Err(err) = state.reap_expired().await {
                     eprintln!("vapord: failed to persist after reaping expired leases: {err}");
+                }
+                if let Err(err) = state.reap_dead_tasks().await {
+                    eprintln!("vapord: failed to settle tasks of dead sessions: {err}");
                 }
             }
         })
@@ -1559,6 +1662,20 @@ fn repo_latest_mtime(repo_dir: &Path) -> SystemTime {
         .unwrap_or(UNIX_EPOCH)
 }
 
+/// For a linked git worktree (`.git` is a file pointing into `<repo>/.git/worktrees/<name>`),
+/// returns the directory name of the repository it belongs to.
+fn worktree_parent_name(dir: &Path) -> Option<String> {
+    let dot_git = dir.join(".git");
+    if !dot_git.is_file() {
+        return None;
+    }
+    let text = std::fs::read_to_string(&dot_git).ok()?;
+    let gitdir = text.lines().next()?.strip_prefix("gitdir:")?.trim();
+    let (repo, _) = gitdir.split_once("/.git/worktrees/")?;
+    let name = Path::new(repo).file_name()?.to_str()?;
+    (!name.is_empty()).then(|| name.to_string())
+}
+
 /// Scans immediate git repositories under `<home>/src`, bounded to `MAX_SCANNED_PROJECTS`.
 fn scan_src_git_repos(home: &Path, host_id: &HostId) -> Vec<ScannedProject> {
     let src_dir = home.join("src");
@@ -1588,6 +1705,7 @@ fn scan_src_git_repos(home: &Path, host_id: &HostId) -> Vec<ScannedProject> {
                 path: path.to_string_lossy().into_owned(),
                 active_rex_session: false,
                 host_id: Some(host_id.clone()),
+                worktree_of: worktree_parent_name(&path),
             },
             mtime,
         });
@@ -1599,7 +1717,8 @@ fn scan_src_git_repos(home: &Path, host_id: &HostId) -> Vec<ScannedProject> {
 }
 
 /// Merges scanned `~/src` repositories with open Rex sessions, deduplicating by lowercased name,
-/// and sorts by `(active_rex_session desc, mtime desc, name asc)`.
+/// and sorts by `(active_rex_session desc, repositories before worktrees, mtime desc, name asc)`
+/// so short-lived worktrees never crowd real repositories out of the capped list.
 fn merge_projects_with_rex(
     scanned: Vec<ScannedProject>,
     sessions: &[RexSessionInfo],
@@ -1639,6 +1758,7 @@ fn merge_projects_with_rex(
                         path: cwd.to_string(),
                         active_rex_session: true,
                         host_id: Some(host_id.clone()),
+                        worktree_of: worktree_parent_name(Path::new(cwd)),
                     },
                     mtime,
                 },
@@ -1651,6 +1771,12 @@ fn merge_projects_with_rex(
         b.info
             .active_rex_session
             .cmp(&a.info.active_rex_session)
+            .then_with(|| {
+                a.info
+                    .worktree_of
+                    .is_some()
+                    .cmp(&b.info.worktree_of.is_some())
+            })
             .then_with(|| b.mtime.cmp(&a.mtime))
             .then_with(|| {
                 a.info
@@ -1741,6 +1867,57 @@ mod tests {
         );
         assert!(sorted[0].active_rex_session);
         assert!(!sorted[1].active_rex_session);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// Regression: the project picker listed dozens of short-lived worktrees as if they
+    /// were projects, with nothing to tell them apart and real repositories cut off.
+    #[test]
+    fn worktrees_name_their_repository_and_sort_after_real_repositories() {
+        let home = unique_test_dir("projects-worktrees");
+        let src_dir = home.join("src");
+        let base = SystemTime::now() + Duration::from_secs(60);
+
+        let repo = create_git_repo_with_mtime(&src_dir, "acme-api", "HEAD", base);
+        create_git_repo_with_mtime(
+            &src_dir,
+            "older-repo",
+            "HEAD",
+            base - Duration::from_secs(30),
+        );
+        // A linked worktree: `.git` is a file pointing into the repository, and it is the
+        // most recently touched directory of all.
+        let worktree = src_dir.join("acme-api-fix-login-1203");
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::write(
+            worktree.join(".git"),
+            format!(
+                "gitdir: {}/.git/worktrees/acme-api-fix-login-1203\n",
+                repo.display()
+            ),
+        )
+        .unwrap();
+
+        let host = HostId("test-host".to_string());
+        let listed = merge_projects_with_rex(scan_src_git_repos(&home, &host), &[], &host);
+        let names: Vec<&str> = listed.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["acme-api", "older-repo", "acme-api-fix-login-1203"]
+        );
+        assert_eq!(listed[0].worktree_of, None);
+        assert_eq!(listed[2].worktree_of.as_deref(), Some("acme-api"));
+
+        // A plain `.git` file that is not a worktree link (for example a submodule) is not one.
+        let submodule = src_dir.join("vendored");
+        std::fs::create_dir_all(&submodule).unwrap();
+        std::fs::write(
+            submodule.join(".git"),
+            "gitdir: ../acme-api/.git/modules/vendored\n",
+        )
+        .unwrap();
+        assert_eq!(worktree_parent_name(&submodule), None);
 
         let _ = std::fs::remove_dir_all(&home);
     }

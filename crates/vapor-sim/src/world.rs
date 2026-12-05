@@ -833,12 +833,9 @@ const fn to_vt_provider(provider: ProviderKind) -> VtProviderKind {
 
 const fn vt_limit_payload(provider: ProviderKind) -> &'static [u8] {
     match provider {
-        ProviderKind::Claude => {
-            b"\x1b[2J\x1b[H\x1b[31mYou've reached your usage limit for today.\x1b[0m\r\n5-hour limit reached."
-        }
-        ProviderKind::Codex => {
-            "\x1b[2J\x1b[H■ You’ve hit your usage limit. Try again later.\r\n".as_bytes()
-        }
+        ProviderKind::Claude => vapor_vt::samples::CLAUDE_LIMIT_MENU.as_bytes(),
+        ProviderKind::Codex => vapor_vt::samples::CODEX_USAGE_LIMIT.as_bytes(),
+        // Antigravity has no limit screen the classifier recognises.
         ProviderKind::Antigravity => {
             b"\x1b[2J\x1b[HQuota exhausted for current Antigravity group.\r\n"
         }
@@ -847,18 +844,16 @@ const fn vt_limit_payload(provider: ProviderKind) -> &'static [u8] {
 
 const fn vt_ready_payload(provider: ProviderKind) -> &'static [u8] {
     match provider {
-        ProviderKind::Claude => {
-            "\x1b[2J\x1b[H╭────────────╮\r\n│ ❯          │\r\n╰────────────╯".as_bytes()
-        }
-        ProviderKind::Codex => "\x1b[2J\x1b[H› Ask Codex\r\n".as_bytes(),
-        ProviderKind::Antigravity => "\x1b[2J\x1b[H│ > │\r\n".as_bytes(),
+        ProviderKind::Claude => vapor_vt::samples::CLAUDE_IDLE.as_bytes(),
+        ProviderKind::Codex => vapor_vt::samples::CODEX_IDLE.as_bytes(),
+        ProviderKind::Antigravity => vapor_vt::samples::ANTIGRAVITY_IDLE.as_bytes(),
     }
 }
 
 const fn vt_working_payload(provider: ProviderKind) -> &'static [u8] {
     match provider {
-        ProviderKind::Claude => "\x1b[2J\x1b[H✽ Thinking… (esc to interrupt)\r\n".as_bytes(),
-        ProviderKind::Codex => "\x1b[2J\x1b[H⠋ Working... (esc to interrupt)\r\n".as_bytes(),
-        ProviderKind::Antigravity => "\x1b[2J\x1b[H⠹ Generating… (Esc to cancel)\r\n".as_bytes(),
+        ProviderKind::Claude => vapor_vt::samples::CLAUDE_WORKING.as_bytes(),
+        ProviderKind::Codex => vapor_vt::samples::CODEX_WORKING.as_bytes(),
+        ProviderKind::Antigravity => vapor_vt::samples::ANTIGRAVITY_WORKING.as_bytes(),
     }
 }

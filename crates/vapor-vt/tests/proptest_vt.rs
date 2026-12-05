@@ -1,5 +1,8 @@
 use proptest::prelude::*;
-use vapor_vt::{ProgramStatus, VtScreen, encode_osc_7501};
+use vapor_vt::{
+    AntigravityState, ClaudeCodeState, ProgramStatus, ProviderKind, ScreenClassification, VtScreen,
+    classify, encode_osc_7501, read_folder_question, read_folder_question_lines,
+};
 
 fn vt_token_strategy() -> impl Strategy<Value = Vec<u8>> {
     prop_oneof![
@@ -17,6 +20,22 @@ fn vt_token_strategy() -> impl Strategy<Value = Vec<u8>> {
             "⠋ Working…".as_bytes().to_vec(),
             "日本語テスト".as_bytes().to_vec(),
             "🚀✨🔥".as_bytes().to_vec(),
+            // Rows of the dialogs and composers the screen readers look for.
+            "────────────────────".as_bytes().to_vec(),
+            " Accessing workspace:".as_bytes().to_vec(),
+            " ❯ No, exit".as_bytes().to_vec(),
+            "   Yes, I trust this folder".as_bytes().to_vec(),
+            " Enter to confirm · Esc to cancel".as_bytes().to_vec(),
+            "  Folder access".as_bytes().to_vec(),
+            "› 1. Trust and continue".as_bytes().to_vec(),
+            "  enter continue · esc back".as_bytes().to_vec(),
+            "> Yes, I trust this folder".as_bytes().to_vec(),
+            "  ↑/↓ Navigate · enter Confirm".as_bytes().to_vec(),
+            "  GPT-6.2-Astra high · ~".as_bytes().to_vec(),
+            "? for shortcuts".as_bytes().to_vec(),
+            "  ⚠ Usage limit reached · limit resets 10pm"
+                .as_bytes()
+                .to_vec(),
         ]),
         // Control bytes
         prop::sample::select(vec![
@@ -27,6 +46,9 @@ fn vt_token_strategy() -> impl Strategy<Value = Vec<u8>> {
             b"\t".to_vec(),
             b"\x1b".to_vec(),
             b"\x1b(B".to_vec(),
+            // Synchronized output: a frame's start and end.
+            b"\x1b[?2026h".to_vec(),
+            b"\x1b[?2026l".to_vec(),
         ]),
         // CSI cursor moves, erases, SGR, private modes
         (
@@ -53,7 +75,7 @@ fn vt_token_strategy() -> impl Strategy<Value = Vec<u8>> {
             }),
         // OSC sequences (BEL-terminated and ST-terminated)
         ("[ -~]{0,20}", any::<bool>()).prop_map(|(payload, use_st)| {
-            let mut out = b"\x1b]7501;working;".to_vec();
+            let mut out = b"\x1b]7501;state=working:app=fuzz:msg=".to_vec();
             out.extend_from_slice(payload.as_bytes());
             if use_st {
                 out.extend_from_slice(b"\x1b\\");
@@ -148,6 +170,52 @@ proptest! {
         prop_assert_eq!(chunked.grid(), whole.grid());
         prop_assert_eq!(chunked.visible_lines(), whole.visible_lines());
         prop_assert_eq!(chunked, whole);
+    }
+
+    #[test]
+    fn screen_readers_never_panic_and_agree_on_arbitrary_screens(
+        rows in 1usize..=12,
+        cols in 1usize..=40,
+        stream in vt_stream_strategy(),
+        resized in prop::option::of((1usize..=12, 1usize..=40)),
+        tail in vt_stream_strategy(),
+    ) {
+        let mut screen = VtScreen::new(rows, cols, 4);
+        screen.feed(&stream);
+        if let Some((rows, cols)) = resized {
+            screen.resize(rows, cols);
+        }
+        screen.feed(&tail);
+        let lines = screen.visible_lines();
+        for provider in [
+            ProviderKind::ClaudeCode,
+            ProviderKind::Codex,
+            ProviderKind::Antigravity,
+        ] {
+            let state = classify(provider, &screen);
+            let question = read_folder_question(provider, &screen);
+            let by_lines = read_folder_question_lines(provider, &lines, screen.cols());
+            // The screen adds two conditions to what its rows read as, and nothing else.
+            let settled = screen.frame_complete() && screen.drawn_since_resize();
+            prop_assert_eq!(&question, &if settled { by_lines } else { None });
+            if let Some(question) = &question {
+                prop_assert!(question.selected < question.choice_count);
+                prop_assert!(question.accept < question.choice_count);
+                prop_assert_eq!(question.provider, provider);
+            }
+            // A dialog state and a read question are the same thing.
+            match state {
+                ScreenClassification::ClaudeCode(state) => prop_assert_eq!(
+                    state == ClaudeCodeState::FolderTrustDialog,
+                    question.is_some()
+                ),
+                ScreenClassification::Antigravity(state) => prop_assert_eq!(
+                    state == AntigravityState::WorkspaceTrustDialog,
+                    question.is_some()
+                ),
+                ScreenClassification::Codex(_) => {}
+            }
+        }
     }
 
     #[test]

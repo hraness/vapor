@@ -738,6 +738,7 @@ mod tests {
             path: path.to_string(),
             active_rex_session: active,
             host_id: None,
+            worktree_of: None,
         }
     }
 

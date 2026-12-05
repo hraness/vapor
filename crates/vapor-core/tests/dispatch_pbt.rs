@@ -61,6 +61,7 @@ proptest! {
                 path: format!("/Users/dev/src/proj-{i}"),
                 active_rex_session: i < sessions.len(),
                 host_id: None,
+                worktree_of: None,
             })
             .collect();
 
