@@ -21,6 +21,7 @@ jobs:
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -32,11 +33,28 @@ jobs:
             os: ubuntu-24.04-arm
             musl: true
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-latest
             musl: false
 
     steps:
+      - name: Resolve release tag
+        id: tag
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          TAG="${REQUESTED_TAG:-$REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a stable version tag such as v0.1.0" >&2
+            exit 1
+          fi
+          echo "value=$TAG" >> "$GITHUB_OUTPUT"
+
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.value }}
+          persist-credentials: false
 
       - name: Install musl toolchain
         if: matrix.musl
@@ -52,35 +70,99 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: Resolve release tag
-        id: tag
-        shell: bash
-        run: |
-          if [ -n "${{ inputs.tag }}" ]; then
-            echo "value=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "value=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Build vapor and vapord
         shell: bash
         run: |
           cargo build --release --locked --target "${{ matrix.target }}" -p vapor -p vapord
 
       - name: Package release archive
+        env:
+          TAG: ${{ steps.tag.outputs.value }}
+          TARGET: ${{ matrix.target }}
         shell: bash
         run: |
-          TAG="${{ steps.tag.outputs.value }}"
-          TARGET="${{ matrix.target }}"
           ARCHIVE="vapor-${TAG}-${TARGET}.tar.gz"
           STAGE="dist/vapor-${TAG}-${TARGET}"
           mkdir -p "$STAGE"
           cp "target/${TARGET}/release/vapor" "$STAGE/vapor"
           cp "target/${TARGET}/release/vapord" "$STAGE/vapord"
           cp LICENSE README.md "$STAGE/"
+          git rev-parse HEAD > "$STAGE/SOURCE_COMMIT"
           chmod +x "$STAGE/vapor" "$STAGE/vapord"
           tar -C dist -czf "dist/${ARCHIVE}" "vapor-${TAG}-${TARGET}"
           rm -rf "$STAGE"
+
+      - name: Smoke-test the packaged native binaries
+        env:
+          TAG: ${{ steps.tag.outputs.value }}
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          python3 - <<'PY_SMOKE'
+          import json
+          import os
+          from pathlib import Path
+          import queue
+          import socket
+          import subprocess
+          import tarfile
+          import tempfile
+          import threading
+
+          tag = os.environ["TAG"]
+          target = os.environ["TARGET"]
+          archive = Path("dist") / f"vapor-{tag}-{target}.tar.gz"
+          source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True, timeout=10).strip()
+          with tempfile.TemporaryDirectory(prefix="vapor-release-") as temporary:
+              root = Path(temporary)
+              extracted = root / f"vapor-{tag}-{target}"
+              with tarfile.open(archive) as package:
+                  members = package.getmembers()
+                  expected = {extracted.name} | {
+                      f"{extracted.name}/{name}" for name in
+                      ("vapor", "vapord", "LICENSE", "README.md", "SOURCE_COMMIT")
+                  }
+                  assert {item.name.rstrip("/") for item in members} == expected
+                  assert len(members) == len(expected)
+                  assert all(item.isdir() if item.name.rstrip("/") == extracted.name
+                             else item.isfile() for item in members)
+                  # An exact allowlist excludes links and paths outside the temp root.
+                  package.extractall(root)
+              assert (extracted / "SOURCE_COMMIT").read_text().strip() == source
+              for name in ("vapor", "vapord"):
+                  version = subprocess.check_output([str(extracted / name), "--version"], text=True, timeout=10).strip()
+                  assert version == f"{name} {tag[1:]}", version
+              plugins = root / "plugins"
+              plugins.mkdir()
+              sock = root / "smoke.sock"
+              daemon = subprocess.Popen([
+                  str(extracted / "vapord"), "--socket", str(sock),
+                  "--state", str(root / "pool.json"), "--plugins-dir", str(plugins),
+                  "--probe-interval-secs", "0",
+              ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+              try:
+                  ready = queue.Queue()
+                  threading.Thread(target=lambda: ready.put(daemon.stderr.readline()), daemon=True).start()
+                  line = ready.get(timeout=10)
+                  assert "listening on unix://" in line, line
+                  with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                      client.settimeout(5)
+                      client.connect(str(sock))
+                      client.sendall(b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                      response = b""
+                      while chunk := client.recv(65536):
+                          response += chunk
+                  headers, body = response.split(b"\r\n\r\n", 1)
+                  assert headers.startswith(b"HTTP/1.1 200"), headers
+                  assert json.loads(body)["version"] == tag[1:]
+                  print(f"Verified {target}: archive provenance, both versions, isolated daemon health")
+              finally:
+                  if daemon.poll() is None:
+                      daemon.terminate()
+                  daemon.wait(timeout=10)
+                  daemon.stderr.close()
+              assert daemon.returncode == 0, daemon.returncode
+          PY_SMOKE
 
       - name: Upload release archive artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -93,18 +175,23 @@ jobs:
     name: Publish GitHub Release
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: write
     steps:
       - name: Resolve release tag
         id: tag
+        env:
+          REQUESTED_TAG: ${{ inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
         shell: bash
         run: |
-          if [ -n "${{ inputs.tag }}" ]; then
-            echo "value=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "value=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          TAG="${REQUESTED_TAG:-$REF_NAME}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a stable version tag such as v0.1.0" >&2
+            exit 1
           fi
+          echo "value=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Download all release archives
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -116,7 +203,7 @@ jobs:
         shell: bash
         run: |
           cd dist
-          sha256sum *.tar.gz > SHA256SUMS
+          sha256sum -- *.tar.gz > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create GitHub Release
