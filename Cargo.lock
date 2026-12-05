@@ -1664,7 +1664,6 @@ name = "vapor"
 version = "0.1.1"
 dependencies = [
  "portable-pty",
- "rand 0.9.5",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -1702,6 +1701,7 @@ name = "vapor-providers"
 version = "0.1.1"
 dependencies = [
  "proptest",
+ "rand 0.9.5",
  "serde",
  "serde_json",
  "sha2",
@@ -1754,7 +1754,6 @@ dependencies = [
  "axum",
  "futures-util",
  "http-body-util",
- "rand 0.9.5",
  "rustls",
  "serde",
  "serde_json",

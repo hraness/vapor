@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use vapor_providers::host_identity::load_or_create_host_id;
 
 use crate::client::{
     AUTH_TOKEN_ENV, DAEMON_URL_ENV, DEFAULT_DAEMON_URL, DaemonEndpoint, VaporClient,
@@ -451,6 +452,11 @@ pub async fn link_cloud_with_options(
     if !local_daemon_host_ids(daemon).await?.contains(&host_id) {
         return Err("cloud device host identity does not match the local daemon".to_string());
     }
+    let install_host = load_or_create_host_id(home)
+        .map_err(|_| "failed to load persistent installation identity".to_string())?;
+    if host_id != install_host.0 {
+        return Err("cloud device host identity does not match this installation".to_string());
+    }
     let config = CloudConfig {
         relay_url: relay_url.to_string(),
         token: input.token,
@@ -520,14 +526,15 @@ async fn login_cloud_with_host(
     local_host: Option<String>,
 ) -> Result<(CloudConfig, Option<bool>), String> {
     let endpoint = parse_cloud_origin(base_url)?;
-    let host_id = local_host
-        .or_else(|| {
-            load_cloud_config(home)
-                .filter(|cfg| cfg.relay_url.trim_end_matches('/') == base_url.trim_end_matches('/'))
-                .map(|cfg| cfg.host_id)
-        })
-        .filter(|id| !id.is_empty())
-        .unwrap_or_else(|| format!("host_{:032x}", rand::random::<u128>()));
+    let host_id = load_or_create_host_id(home)
+        .map_err(|_| "failed to load persistent installation identity".to_string())?
+        .0;
+    if local_host
+        .as_ref()
+        .is_some_and(|daemon_host| daemon_host != &host_id)
+    {
+        return Err("local daemon identity does not match this installation; restart or update vapord before login".to_string());
+    }
     let start_body = serde_json::to_vec(&serde_json::json!({
         "deviceName": host_name,
         "kind": if cfg!(target_os = "macos") { "mac" } else { "host" },
@@ -631,6 +638,11 @@ async fn login_cloud_with_host(
                     .ok_or_else(|| {
                         "approved device response did not include a host ID".to_string()
                     })?;
+                if approved_host_id != host_id {
+                    return Err(
+                        "approved device identity does not match this installation".to_string()
+                    );
+                }
                 let cfg = CloudConfig {
                     relay_url: base_url.trim_end_matches('/').to_string(),
                     token,
@@ -908,6 +920,12 @@ mod tests {
         dir
     }
 
+    fn seed_install_identity(home: &Path, id: &str) {
+        let path = vapor_providers::host_identity::host_id_path(home);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, format!("{id}\n")).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn saves_cloud_config_with_0600_permissions() {
@@ -1013,10 +1031,11 @@ mod tests {
 
     #[tokio::test]
     async fn native_link_verifies_cloud_device_and_local_host_before_saving() {
-        for (kind, device_host, expect_ok) in [
-            ("mac", "local-host", true),
-            ("ios", "local-host", false),
-            ("mac", "other-host", false),
+        for (kind, device_host, install_host, expect_ok) in [
+            ("mac", "local-host", "local-host", true),
+            ("ios", "local-host", "local-host", false),
+            ("mac", "other-host", "local-host", false),
+            ("mac", "local-host", "other-install", false),
         ] {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
@@ -1043,6 +1062,7 @@ mod tests {
                 }
             });
             let home = temp_home("native-link");
+            seed_install_identity(&home, install_host);
             let url = format!("http://{addr}");
             let client = VaporClient::new(&url, None)
                 .unwrap()
@@ -1092,6 +1112,138 @@ mod tests {
             assert!(!cloud_config_path(&home).exists());
         }
         let _ = fs::remove_dir_all(home);
+    }
+
+    #[tokio::test]
+    async fn offline_daemon_login_and_relogin_keep_the_persisted_install_identity() {
+        let home = temp_home("offline-login-identity");
+        let identity_path = home.join(".config/vapor/host-id");
+        fs::create_dir_all(identity_path.parent().unwrap()).unwrap();
+        fs::write(&identity_path, "host-existing-install\n").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut observed_hosts = Vec::new();
+            let mut pending_host = String::new();
+            for _ in 0..5 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let header_end = loop {
+                    let mut chunk = [0u8; 1024];
+                    let count = socket.read(&mut chunk).await.unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&chunk[..count]);
+                    if let Some(offset) = request.windows(4).position(|part| part == b"\r\n\r\n") {
+                        break offset + 4;
+                    }
+                    assert!(request.len() < 16 * 1024);
+                };
+                let header = String::from_utf8(request[..header_end].to_vec()).unwrap();
+                let body_len: usize = header
+                    .lines()
+                    .filter_map(|line| line.split_once(':'))
+                    .find(|(name, _)| name.eq_ignore_ascii_case("Content-Length"))
+                    .map(|(_, value)| value.trim().parse().unwrap())
+                    .unwrap_or(0);
+                while request.len() < header_end + body_len {
+                    let mut chunk = [0u8; 1024];
+                    let count = socket.read(&mut chunk).await.unwrap();
+                    assert!(count > 0);
+                    request.extend_from_slice(&chunk[..count]);
+                }
+                let response_body = if header.starts_with("POST /api/device/start ") {
+                    let body: Value = serde_json::from_slice(&request[header_end..header_end + body_len]).unwrap();
+                    pending_host = body["hostId"].as_str().unwrap().to_string();
+                    observed_hosts.push(pending_host.clone());
+                    serde_json::json!({"deviceCode":"fixture-code","userCode":"TEST-CODE","verificationUrl":format!("http://{addr}/device"),"intervalSecs":1})
+                } else if header.starts_with("POST /api/device/poll ") {
+                    serde_json::json!({"status":"approved","token":"fixture-device-token","device":{"id":"fixture-device","hostId":pending_host},"user":{"email":"owner@example.com"},"subscription":{"active":true}})
+                } else {
+                    assert!(header.starts_with("DELETE /api/devices/fixture-device "));
+                    serde_json::json!({"revoked":true})
+                }.to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                    response_body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+            observed_hosts
+        });
+        let origin = format!("http://{addr}");
+        let (first, _) = login_cloud_with_options(&origin, "Same Laptop Name", &home, false)
+            .await
+            .unwrap();
+        logout_cloud_in_home(&home).await.unwrap();
+        assert!(!cloud_config_path(&home).exists());
+        let (second, _) = login_cloud_with_options(&origin, "Renamed Laptop", &home, false)
+            .await
+            .unwrap();
+        let observed = server.await.unwrap();
+        assert_eq!(observed, ["host-existing-install", "host-existing-install"]);
+        assert_eq!(first.host_id, "host-existing-install");
+        assert_eq!(second.host_id, first.host_id);
+        assert_eq!(
+            fs::read_to_string(identity_path).unwrap(),
+            "host-existing-install\n"
+        );
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn online_daemon_identity_must_match_the_persisted_installation() {
+        let home = temp_home("online-host-mismatch");
+        seed_install_identity(&home, "host-installation");
+        let result = login_cloud_with_host(
+            "http://127.0.0.1:1",
+            "Laptop",
+            &home,
+            false,
+            Some("different-daemon".to_string()),
+        )
+        .await;
+        assert!(result.unwrap_err().contains("local daemon identity"));
+        assert!(!cloud_config_path(&home).exists());
+        assert_eq!(
+            load_or_create_host_id(&home).unwrap().0,
+            "host-installation"
+        );
+        fs::remove_dir_all(home).unwrap();
+    }
+
+    #[tokio::test]
+    async fn login_rejects_cloud_approval_for_a_different_installation() {
+        let home = temp_home("cloud-host-mismatch");
+        seed_install_identity(&home, "host-installation");
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let bodies = [
+                serde_json::json!({"deviceCode":"fixture-code","userCode":"TEST-CODE","verificationUrl":format!("http://{addr}/device")}),
+                serde_json::json!({"status":"approved","token":"fixture-token","device":{"id":"fixture-device","hostId":"different-installation"}}),
+            ];
+            for body in bodies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut raw = [0u8; 4096];
+                let _ = socket.read(&mut raw).await.unwrap();
+                let body = body.to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+        let result =
+            login_cloud_with_options(&format!("http://{addr}"), "Laptop", &home, false).await;
+        assert!(result.unwrap_err().contains("approved device identity"));
+        assert!(!cloud_config_path(&home).exists());
+        assert_eq!(
+            load_or_create_host_id(&home).unwrap().0,
+            "host-installation"
+        );
+        server.await.unwrap();
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[tokio::test]
@@ -1156,6 +1308,7 @@ mod tests {
         });
 
         let home = temp_home("flow");
+        seed_install_identity(&home, "mac-test");
         let base_url = format!("http://{addr}");
         let (cfg, sub_active) = login_cloud_with_options(&base_url, "mac-test", &home, false)
             .await
