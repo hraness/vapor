@@ -1257,15 +1257,18 @@ mod tests {
             &script_a,
             "#!/bin/sh\n\
              printf \"You've hit your usage limit for Codex\\r\\n\"\n\
-             sleep 5\n",
+             while IFS= read -r line; do :; done\n",
         );
 
+        // Admission precedes retiring A; B must stay alive until it receives
+        // the handoff instead of racing the runner with a fixed exit timer.
         let script_b = dir.join("mock_b.sh");
         write_script(
             &script_b,
             "#!/bin/sh\n\
              printf \"\\r\\n› \\r\\n\"\n\
-             sleep 0.1\n\
+             IFS= read -r line || exit 1\n\
+             printf \"RECEIVED_HANDOFF: %s\\r\\n\" \"$line\"\n\
              exit 0\n",
         );
 
@@ -1308,12 +1311,16 @@ mod tests {
             .with_event_callback(move |ev| {
                 events_cb.lock().unwrap().push(ev);
             })
-            .run_with_writer(out, None)
+            .run_with_writer(out.clone(), None)
             .expect("runner should complete handoff");
 
         assert_eq!(outcome.exit_code, 0);
         assert_eq!(outcome.swap_epoch, SwapEpoch(1));
         assert_eq!(outcome.active_account_id, AccountId("codex:b".into()));
+        assert!(
+            out.text().contains("RECEIVED_HANDOFF: "),
+            "replacement must acknowledge the handoff before exiting"
+        );
 
         let argvs = observed_argvs.lock().unwrap();
         assert_eq!(argvs.len(), 2, "expected initial + replacement spawn");

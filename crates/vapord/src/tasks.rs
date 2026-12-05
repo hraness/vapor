@@ -272,6 +272,7 @@ mod tests {
             headline: "Launching".to_string(),
             created_at_secs: updated_at,
             updated_at_secs: updated_at,
+            host_id: None,
         }
     }
 

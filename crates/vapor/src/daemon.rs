@@ -27,6 +27,7 @@ pub struct LaunchAgentConfig {
     pub state_path: PathBuf,
     pub log_path: PathBuf,
     pub path_env: String,
+    pub relay: bool,
 }
 
 /// Options for `vapor daemon install`.
@@ -178,6 +179,12 @@ pub fn render_launch_agent_plist(cfg: &LaunchAgentConfig) -> String {
     let log = xml_escape(&cfg.log_path.to_string_lossy());
     let path_env = xml_escape(&cfg.path_env);
 
+    let relay_arg = if cfg.relay {
+        "\n    <string>--relay</string>"
+    } else {
+        ""
+    };
+
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -191,7 +198,7 @@ pub fn render_launch_agent_plist(cfg: &LaunchAgentConfig) -> String {
     <string>--listen</string>
     <string>{listen}</string>
     <string>--state</string>
-    <string>{state}</string>
+    <string>{state}</string>{relay_arg}
   </array>
   <key>EnvironmentVariables</key>
   <dict>
@@ -315,6 +322,7 @@ pub fn install_daemon(opts: &InstallOptions) -> Result<(), String> {
     let log_path = default_log_path(&home);
     let plist_path = default_plist_path(&home);
 
+    let relay = crate::cloud::cloud_config_path(&home).is_file();
     let cfg = LaunchAgentConfig {
         label: LAUNCH_AGENT_LABEL.to_string(),
         vapord_bin: vapord_bin.clone(),
@@ -322,6 +330,7 @@ pub fn install_daemon(opts: &InstallOptions) -> Result<(), String> {
         state_path: state_path.clone(),
         log_path: log_path.clone(),
         path_env: default_launch_agent_path(&home),
+        relay,
     };
     let plist_xml = render_launch_agent_plist(&cfg);
 
@@ -383,6 +392,9 @@ pub fn install_daemon(opts: &InstallOptions) -> Result<(), String> {
         println!("  Listen:  {}", opts.listen);
         println!("  State:   {}", state_path.display());
         println!("  Log:     {}", log_path.display());
+        if relay {
+            println!("  Relay:   enabled (--relay)");
+        }
         Ok(())
     }
 }
@@ -431,6 +443,11 @@ pub fn start_daemon() -> Result<(), String> {
         println!("Started `{LAUNCH_AGENT_LABEL}`.");
         Ok(())
     }
+}
+
+/// Restarts the `town.vapor.vapord` LaunchAgent.
+pub fn restart_daemon() -> Result<(), String> {
+    start_daemon()
 }
 
 /// Stops the `town.vapor.vapord` LaunchAgent.
@@ -577,6 +594,7 @@ mod tests {
             state_path: default_state_path(home),
             log_path: default_log_path(home),
             path_env: default_launch_agent_path(home),
+            relay: false,
         };
         let xml = render_launch_agent_plist(&cfg);
 
@@ -586,6 +604,11 @@ mod tests {
         assert!(xml.contains(
             "<string>--state</string>\n    <string>/Users/alice/.config/vapor/pool.json</string>"
         ));
+        assert!(!xml.contains("<string>--relay</string>"));
+
+        let relay_cfg = LaunchAgentConfig { relay: true, ..cfg };
+        let relay_xml = render_launch_agent_plist(&relay_cfg);
+        assert!(relay_xml.contains("<string>--relay</string>"));
         assert!(xml.contains("<key>RunAtLoad</key>\n  <true/>"));
         assert!(xml.contains(
             "<key>KeepAlive</key>\n  <dict>\n    <key>SuccessfulExit</key>\n    <false/>\n  </dict>"
@@ -608,6 +631,7 @@ mod tests {
             state_path: default_state_path(home),
             log_path: default_log_path(home),
             path_env: default_launch_agent_path(home),
+            relay: false,
         };
         let xml = render_launch_agent_plist(&cfg);
 
@@ -626,6 +650,7 @@ mod tests {
             state_path: PathBuf::from("/Users/a&b/<pool>.json"),
             log_path: PathBuf::from("/Users/a&b/vapord.log"),
             path_env: default_launch_agent_path(home),
+            relay: false,
         };
         let xml = render_launch_agent_plist(&cfg);
         assert!(xml.contains("/Users/a&amp;b/bin/vapord"));

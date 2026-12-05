@@ -40,7 +40,7 @@ Vapor pools your local **Claude Code**, **Codex**, and **Antigravity** accounts 
 
 Paired with [Rex](https://www.superlogical.com/rex), `vapor dispatch` routes prompts into the right repository, window bucket (`ci`, `ui`, `auth`, `main`), and calm 2-pane splits while publishing live `OSC 7501` status. Subscription routing stays completely loosely coupled so `vapor claude`, `vapor codex`, `vapor agy`, the Pool TUI (`vapor`), and [`Vapor.app`](https://github.com/hraness/vapor-mac) work in Ghostty, Kitty, iTerm2, or any POSIX terminal.
 
-Your credentials never leave their native local directories (`~/.claude`, `~/.codex`, `~/.gemini/antigravity-cli`, or `~/.config/vapor/profiles/*`). Vapor is free, MIT-licensed, requires no account, and collects zero telemetry.
+Your provider credentials stay in their native local directories (`~/.claude`, `~/.codex`, `~/.gemini/antigravity-cli`, or `~/.config/vapor/profiles/*`). Local Vapor is free, MIT-licensed, requires no account, and collects zero telemetry. Optional Vapor Pro adds authenticated Cloud Relay access for $10/month.
 
 ## Why Vapor
 
@@ -118,7 +118,7 @@ Pass any provider CLI arguments directly after the subcommand (e.g. `vapor claud
 vapord
 ```
 
-Clients connect to `http://127.0.0.1:7845` by default. Point remote machines to a shared coordinator via `VAPOR_DAEMON_URL` (supports `http://...` or `unix:///path/to/vapord.sock`).
+Clients connect to `http://127.0.0.1:7845` by default. `VAPOR_DAEMON_URL` supports HTTP, HTTPS, and Unix sockets. Set `VAPOR_AUTH_TOKEN` to match the daemon's bearer token when using an authenticated coordinator.
 
 ### 5. Claim earned resets & manage lifecycle plugins
 
@@ -136,6 +136,35 @@ mode = "hook"
 events = ["session_ended", "handoff_committed"]
 command = ["tokscale", "sync"]
 ```
+
+### 6. Link a Mac or Linux host to Cloud Relay (Vapor Pro)
+
+```bash
+vapor login
+vapor cloud status
+```
+
+Approve the displayed code at `vapor.town/device`. Login saves a host-bound device credential with owner-only permissions at `~/.config/vapor/cloud.json`; provider OAuth credentials and configuration directory bindings stay on the host. Activate Vapor Pro at [vapor.town/pricing](https://vapor.town/pricing).
+
+On macOS, enable relay in the LaunchAgent and restart it:
+
+```bash
+vapor daemon install
+vapor daemon restart
+```
+
+On Linux, run `vapord --relay --state ~/.config/vapor/pool.json` under your service manager. Each host connects outbound over WSS; no inbound port or Tailscale setup is needed. The daemon restores live leases and durable fencing tokens on restart. `vapor logout` revokes the linked device and removes the local cloud credential. Restart or stop the daemon after logout.
+
+Sign in to the Apple companion to view hosts, tasks, projects, and pool state, and dispatch to a selected host. The CLI can also use the relay:
+
+```bash
+VAPOR_DAEMON_URL=https://vapor.town/api/relay vapor tasks
+VAPOR_DAEMON_URL=https://vapor.town/api/relay vapor dispatch --host HOST_ID --project PROJECT "run tests"
+```
+
+Saved credentials are automatically attached only to their configured HTTPS origin. Relay sends task/project and quota metadata through the per-user service; terminal output remains in Rex. Host RPCs allow dispatch, pool actions, and task controls while excluding local credential enrollment and plugin execution.
+
+Cloud Relay aggregates host state and routes commands to the host that owns the selected project or task. **Lease admission and provider quotas remain local to each host.** It does not coordinate a shared provider account's concurrency across Macs; global account arbitration requires a separate identity and lease protocol. Ambiguous targets must specify a host rather than silently picking a Mac. Configure accounts and their local sign-ins on each host independently.
 
 ## Ecosystem
 

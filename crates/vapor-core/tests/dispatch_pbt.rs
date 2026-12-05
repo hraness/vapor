@@ -60,6 +60,7 @@ proptest! {
                 name: format!("proj-{i}"),
                 path: format!("/Users/dev/src/proj-{i}"),
                 active_rex_session: i < sessions.len(),
+                host_id: None,
             })
             .collect();
 

@@ -3,6 +3,7 @@
 pub mod http;
 pub mod plugins;
 pub mod probe;
+pub mod relay;
 pub mod rex_client;
 pub mod state;
 pub mod tasks;

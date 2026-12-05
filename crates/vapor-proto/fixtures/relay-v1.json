@@ -1,0 +1,461 @@
+{
+  "host_hello": {
+    "type": "host_hello",
+    "hostId": "mac-studio",
+    "hostName": "Mac Studio",
+    "accounts": [
+      {
+        "id": "claude:work",
+        "label": "work@example.com",
+        "provider": "claude",
+        "pinned_host": null,
+        "readiness": "ready",
+        "usage": {
+          "observed_at_secs": 1765000100,
+          "five_hour": {
+            "used": 3250,
+            "resets_at_secs": 1765014400,
+            "window_secs": 18000
+          },
+          "weekly": {
+            "used": 5400,
+            "resets_at_secs": 1765500000,
+            "window_secs": 604800
+          },
+          "groups": [
+            {
+              "name": "claude-opus",
+              "models": [
+                "claude-opus-4-6",
+                "claude-sonnet-4-6"
+              ],
+              "five_hour": {
+                "used": 2500,
+                "resets_at_secs": 1765014400,
+                "window_secs": 18000
+              },
+              "weekly": {
+                "used": 4000,
+                "resets_at_secs": 1765500000,
+                "window_secs": 604800
+              }
+            }
+          ],
+          "earned_reset_available": true
+        },
+        "active_sessions": 1,
+        "active_frontier_sessions": 1,
+        "supports_images": true
+      },
+      {
+        "id": "codex:team",
+        "label": "team@example.com",
+        "provider": "codex",
+        "pinned_host": null,
+        "readiness": {
+          "limited": {
+            "resets_at_secs": 1765010000,
+            "reason": "5h rate limit reached"
+          }
+        },
+        "usage": {
+          "observed_at_secs": 1765000050,
+          "five_hour": {
+            "used": 10000,
+            "resets_at_secs": 1765010000,
+            "window_secs": 18000
+          },
+          "weekly": null,
+          "groups": [],
+          "earned_reset_available": false
+        },
+        "active_sessions": 0,
+        "active_frontier_sessions": 0,
+        "supports_images": true
+      },
+      {
+        "id": "claude:personal",
+        "label": "personal@example.com",
+        "provider": "claude",
+        "pinned_host": null,
+        "readiness": {
+          "held": {
+            "reason": "held by operator"
+          }
+        },
+        "usage": null,
+        "active_sessions": 0,
+        "active_frontier_sessions": 0,
+        "supports_images": true
+      },
+      {
+        "id": "antigravity:local",
+        "label": "Antigravity (local)",
+        "provider": "antigravity",
+        "pinned_host": "macbook-pro",
+        "readiness": "signed_out",
+        "usage": null,
+        "active_sessions": 0,
+        "active_frontier_sessions": 0,
+        "supports_images": false
+      }
+    ],
+    "leases": [
+      {
+        "token": 7,
+        "session_id": "sess-01",
+        "host_id": "macbook-pro",
+        "account_id": "claude:work",
+        "provider": "claude",
+        "tier": "frontier",
+        "acquired_at_secs": 1765000000,
+        "expires_at_secs": 1765000300
+      }
+    ],
+    "tasks": [
+      {
+        "id": "task-01",
+        "prompt": "@vapor fix ci lint failure in http router",
+        "title": "fix-ci-lint",
+        "provider": "claude",
+        "cwd": "/Users/dev/src/vapor",
+        "project": "vapor",
+        "rex_session": "vapor",
+        "rex_window": "ci",
+        "rex_block": "blk-42",
+        "account_id": "claude:work",
+        "session_id": "sess-01",
+        "pid": 4242,
+        "state": "working",
+        "headline": "Running on claude:work",
+        "created_at_secs": 1765000000,
+        "updated_at_secs": 1765000120,
+        "host_id": "mac-studio"
+      }
+    ],
+    "projects": [
+      {
+        "name": "vapor",
+        "path": "/Users/dev/src/vapor",
+        "active_rex_session": true,
+        "host_id": "mac-studio"
+      }
+    ],
+    "version": "0.1.0"
+  },
+  "pool_events": {
+    "account_updated": {
+      "type": "pool_event",
+      "hostId": "mac-studio",
+      "event": {
+        "type": "account_updated",
+        "id": "claude:personal",
+        "label": "personal@example.com",
+        "provider": "claude",
+        "pinned_host": null,
+        "readiness": {
+          "held": {
+            "reason": "held by operator"
+          }
+        },
+        "usage": null,
+        "active_sessions": 0,
+        "active_frontier_sessions": 0,
+        "supports_images": true
+      }
+    },
+    "handoff_committed": {
+      "type": "pool_event",
+      "hostId": "mac-studio",
+      "event": {
+        "type": "handoff_committed",
+        "session_id": "sess-01",
+        "swap_epoch": 1,
+        "from_account": "codex:team",
+        "to_account": "claude:work",
+        "to_provider": "claude",
+        "committed_at_secs": 1765000115
+      }
+    },
+    "lease_acquired": {
+      "type": "pool_event",
+      "hostId": "mac-studio",
+      "event": {
+        "type": "lease_acquired",
+        "token": 7,
+        "session_id": "sess-01",
+        "host_id": "macbook-pro",
+        "account_id": "claude:work",
+        "provider": "claude",
+        "tier": "frontier",
+        "acquired_at_secs": 1765000000,
+        "expires_at_secs": 1765000300
+      }
+    },
+    "lease_released": {
+      "type": "pool_event",
+      "hostId": "mac-studio",
+      "event": {
+        "type": "lease_released",
+        "token": 7,
+        "session_id": "sess-01"
+      }
+    },
+    "limit_hit": {
+      "type": "pool_event",
+      "hostId": "mac-studio",
+      "event": {
+        "type": "limit_hit",
+        "session_id": "sess-01",
+        "account_id": "codex:team",
+        "provider": "codex",
+        "reason": "5h rate limit reached"
+      }
+    },
+    "reset_eligible": {
+      "type": "pool_event",
+      "hostId": "mac-studio",
+      "event": {
+        "type": "reset_eligible",
+        "account_id": "claude:work",
+        "provider": "claude",
+        "claim_url": "https://claude.ai/settings/usage"
+      }
+    },
+    "session_ended": {
+      "type": "pool_event",
+      "hostId": "mac-studio",
+      "event": {
+        "type": "session_ended",
+        "session_id": "sess-01",
+        "account_id": "claude:work",
+        "provider": "claude",
+        "cwd": "/Users/dev/src/vapor",
+        "exit_code": 0,
+        "duration_secs": 120
+      }
+    },
+    "session_started": {
+      "type": "pool_event",
+      "hostId": "mac-studio",
+      "event": {
+        "type": "session_started",
+        "session_id": "sess-01",
+        "account_id": "claude:work",
+        "provider": "claude",
+        "cwd": "/Users/dev/src/vapor",
+        "started_at_secs": 1765000000
+      }
+    },
+    "snapshot": {
+      "type": "pool_event",
+      "hostId": "mac-studio",
+      "event": {
+        "type": "snapshot",
+        "generated_at_secs": 1765000120,
+        "accounts": [
+          {
+            "id": "claude:work",
+            "label": "work@example.com",
+            "provider": "claude",
+            "pinned_host": null,
+            "readiness": "ready",
+            "usage": {
+              "observed_at_secs": 1765000100,
+              "five_hour": {
+                "used": 3250,
+                "resets_at_secs": 1765014400,
+                "window_secs": 18000
+              },
+              "weekly": {
+                "used": 5400,
+                "resets_at_secs": 1765500000,
+                "window_secs": 604800
+              },
+              "groups": [
+                {
+                  "name": "claude-opus",
+                  "models": [
+                    "claude-opus-4-6",
+                    "claude-sonnet-4-6"
+                  ],
+                  "five_hour": {
+                    "used": 2500,
+                    "resets_at_secs": 1765014400,
+                    "window_secs": 18000
+                  },
+                  "weekly": {
+                    "used": 4000,
+                    "resets_at_secs": 1765500000,
+                    "window_secs": 604800
+                  }
+                }
+              ],
+              "earned_reset_available": true
+            },
+            "active_sessions": 1,
+            "active_frontier_sessions": 1,
+            "supports_images": true
+          },
+          {
+            "id": "codex:team",
+            "label": "team@example.com",
+            "provider": "codex",
+            "pinned_host": null,
+            "readiness": {
+              "limited": {
+                "resets_at_secs": 1765010000,
+                "reason": "5h rate limit reached"
+              }
+            },
+            "usage": {
+              "observed_at_secs": 1765000050,
+              "five_hour": {
+                "used": 10000,
+                "resets_at_secs": 1765010000,
+                "window_secs": 18000
+              },
+              "weekly": null,
+              "groups": [],
+              "earned_reset_available": false
+            },
+            "active_sessions": 0,
+            "active_frontier_sessions": 0,
+            "supports_images": true
+          },
+          {
+            "id": "claude:personal",
+            "label": "personal@example.com",
+            "provider": "claude",
+            "pinned_host": null,
+            "readiness": {
+              "held": {
+                "reason": "held by operator"
+              }
+            },
+            "usage": null,
+            "active_sessions": 0,
+            "active_frontier_sessions": 0,
+            "supports_images": true
+          },
+          {
+            "id": "antigravity:local",
+            "label": "Antigravity (local)",
+            "provider": "antigravity",
+            "pinned_host": "macbook-pro",
+            "readiness": "signed_out",
+            "usage": null,
+            "active_sessions": 0,
+            "active_frontier_sessions": 0,
+            "supports_images": false
+          }
+        ],
+        "leases": [
+          {
+            "token": 7,
+            "session_id": "sess-01",
+            "host_id": "macbook-pro",
+            "account_id": "claude:work",
+            "provider": "claude",
+            "tier": "frontier",
+            "acquired_at_secs": 1765000000,
+            "expires_at_secs": 1765000300
+          }
+        ],
+        "metadata": {
+          "daemon": "vapord"
+        }
+      }
+    },
+    "task_removed": {
+      "type": "pool_event",
+      "hostId": "mac-studio",
+      "event": {
+        "type": "task_removed",
+        "task_id": "task-01"
+      }
+    },
+    "task_updated": {
+      "type": "pool_event",
+      "hostId": "mac-studio",
+      "event": {
+        "type": "task_updated",
+        "id": "task-01",
+        "prompt": "@vapor fix ci lint failure in http router",
+        "title": "fix-ci-lint",
+        "provider": "claude",
+        "cwd": "/Users/dev/src/vapor",
+        "project": "vapor",
+        "rex_session": "vapor",
+        "rex_window": "ci",
+        "rex_block": "blk-42",
+        "account_id": "claude:work",
+        "session_id": "sess-01",
+        "pid": 4242,
+        "state": "working",
+        "headline": "Running on claude:work",
+        "created_at_secs": 1765000000,
+        "updated_at_secs": 1765000120
+      }
+    },
+    "usage_observed": {
+      "type": "pool_event",
+      "hostId": "mac-studio",
+      "event": {
+        "type": "usage_observed",
+        "account_id": "claude:work",
+        "provider": "claude",
+        "usage": {
+          "observed_at_secs": 1765000100,
+          "five_hour": {
+            "used": 3250,
+            "resets_at_secs": 1765014400,
+            "window_secs": 18000
+          },
+          "weekly": {
+            "used": 5400,
+            "resets_at_secs": 1765500000,
+            "window_secs": 604800
+          },
+          "groups": [
+            {
+              "name": "claude-opus",
+              "models": [
+                "claude-opus-4-6",
+                "claude-sonnet-4-6"
+              ],
+              "five_hour": {
+                "used": 2500,
+                "resets_at_secs": 1765014400,
+                "window_secs": 18000
+              },
+              "weekly": {
+                "used": 4000,
+                "resets_at_secs": 1765500000,
+                "window_secs": 604800
+              }
+            }
+          ],
+          "earned_reset_available": true
+        }
+      }
+    }
+  },
+  "rpc_request": {
+    "type": "rpc_request",
+    "request_id": "rpc-fixture-1",
+    "method": "POST",
+    "path": "/v1/accounts/claude:work/hold",
+    "body": {
+      "reason": "operator hold"
+    }
+  },
+  "rpc_response": {
+    "type": "rpc_response",
+    "request_id": "rpc-fixture-1",
+    "status": 200,
+    "body": {
+      "ok": true
+    }
+  }
+}

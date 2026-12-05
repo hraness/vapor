@@ -13,6 +13,7 @@ fn measure_hot_path_budgets() {
             name: format!("project-{i}"),
             path: format!("/Users/dev/src/project-{i}"),
             active_rex_session: i % 2 == 0,
+            host_id: None,
         })
         .collect();
     let sessions: Vec<RexSessionInfo> = (0..100)

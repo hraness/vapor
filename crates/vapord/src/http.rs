@@ -2,11 +2,14 @@
 
 use std::future::Future;
 use std::io;
+use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, RawQuery, State};
+use axum::extract::{Path, RawQuery, Request, State};
 use axum::http::StatusCode;
+use axum::http::header::AUTHORIZATION;
+use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
@@ -17,8 +20,9 @@ pub use vapor_proto::HealthResponse;
 use vapor_proto::{
     AccountId, AccountRecord, AcquireLeaseRequest, AttachTaskRequest, ClaimResetResponse,
     DismissTaskResponse, DispatchRequest, DispatchResponse, EmitEventRequest, FocusTaskResponse,
-    HandoffReceipt, HoldAccountRequest, ImportAccountsResponse, Lease, LeaseToken, PluginInfo,
-    PoolEvent, PoolSnapshot, ProjectInfo, RemoveAccountConflict, RemoveAccountResponse, TaskRecord,
+    HandoffReceipt, HoldAccountRequest, HostSummary, ImportAccountsResponse, Lease, LeaseToken,
+    PluginInfo, PoolEvent, PoolSnapshot, ProjectInfo, RemoveAccountConflict, RemoveAccountResponse,
+    TaskRecord, TaskState,
 };
 
 pub use crate::state::RoutingStatus;
@@ -65,11 +69,21 @@ fn parse_force_query(raw: Option<&str>) -> bool {
     })
 }
 
-/// Builds the `axum::Router` exposing all `vapord` v1 HTTP and WebSocket endpoints.
+/// Builds the `axum::Router` exposing all `vapord` v1 HTTP and WebSocket endpoints
+/// without Bearer authentication.
 pub fn router(state: DaemonState) -> Router {
-    Router::new()
+    router_with_auth(state, None)
+}
+
+/// Builds the `axum::Router` exposing all `vapord` v1 HTTP and WebSocket endpoints,
+/// optionally requiring `Authorization: Bearer <token>` on all `/v1/*` routes except
+/// `/v1/health` and `/healthz`.
+pub fn router_with_auth(state: DaemonState, auth_token: Option<String>) -> Router {
+    let public = Router::new()
         .route("/v1/health", get(health))
-        .route("/healthz", get(health))
+        .route("/healthz", get(health));
+
+    let mut protected = Router::new()
         .route("/v1/snapshot", get(snapshot))
         .route("/v1/pool/snapshot", get(snapshot))
         .route("/v1/accounts", post(upsert_account))
@@ -92,9 +106,70 @@ pub fn router(state: DaemonState) -> Router {
         .route("/v1/tasks/{id}/attach", post(attach_task))
         .route("/v1/tasks/{id}/focus", post(focus_task))
         .route("/v1/projects", get(list_projects))
+        .route("/v1/hosts", get(list_hosts))
         .route("/v1/events/emit", post(emit_event))
         .route("/v1/events", get(events_ws))
-        .with_state(state)
+        .with_state(state);
+
+    if let Some(token) = auth_token.filter(|t| !t.trim().is_empty()) {
+        let expected = Arc::new(token);
+        protected = protected.layer(middleware::from_fn_with_state(
+            expected,
+            require_bearer_auth,
+        ));
+    }
+
+    public.merge(protected)
+}
+
+async fn list_hosts(State(state): State<DaemonState>) -> Json<Vec<HostSummary>> {
+    let active_tasks = state
+        .list_tasks()
+        .iter()
+        .filter(|task| !matches!(task.state, TaskState::Exited | TaskState::Idle))
+        .count();
+    Json(vec![HostSummary {
+        host_id: state.host_id().clone(),
+        name: crate::state::local_hostname(),
+        online: true,
+        last_seen_secs: DaemonState::now_secs(),
+        project_count: state.list_projects().await.len() as u32,
+        active_tasks: active_tasks as u32,
+    }])
+}
+
+async fn require_bearer_auth(
+    State(expected): State<Arc<String>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let authorized = req
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .is_some_and(|presented| constant_time_eq(presented.as_bytes(), expected.as_bytes()));
+
+    if authorized {
+        next.run(req).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({ "error": "unauthorized" })),
+        )
+            .into_response()
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// Serves `vapord` over a bound TCP listener.
@@ -111,7 +186,20 @@ pub async fn serve_tcp_with_shutdown<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    axum::serve(listener, router(state))
+    serve_tcp_with_auth_and_shutdown(listener, state, None, shutdown).await
+}
+
+/// Serves `vapord` over a bound TCP listener with optional Bearer auth and graceful shutdown.
+pub async fn serve_tcp_with_auth_and_shutdown<F>(
+    listener: tokio::net::TcpListener,
+    state: DaemonState,
+    auth_token: Option<String>,
+    shutdown: F,
+) -> io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    axum::serve(listener, router_with_auth(state, auth_token))
         .with_graceful_shutdown(shutdown)
         .await
 }
@@ -132,7 +220,21 @@ pub async fn serve_unix_with_shutdown<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    axum::serve(listener, router(state))
+    serve_unix_with_auth_and_shutdown(listener, state, None, shutdown).await
+}
+
+/// Serves `vapord` over a bound Unix domain socket listener with optional Bearer auth and graceful shutdown.
+#[cfg(unix)]
+pub async fn serve_unix_with_auth_and_shutdown<F>(
+    listener: tokio::net::UnixListener,
+    state: DaemonState,
+    auth_token: Option<String>,
+    shutdown: F,
+) -> io::Result<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    axum::serve(listener, router_with_auth(state, auth_token))
         .with_graceful_shutdown(shutdown)
         .await
 }

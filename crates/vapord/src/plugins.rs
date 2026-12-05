@@ -28,14 +28,23 @@ struct OwnedHookGroup {
 
 #[cfg(unix)]
 impl OwnedHookGroup {
-    fn for_child(child: &Child) -> Result<Self, String> {
+    /// The caller spawned this child with `Command::process_group(0)` and has
+    /// not reaped it. Successful spawn establishes group ownership even if the
+    /// leader has already exited: macOS's getpgid then returns ESRCH while its
+    /// descendants can still hold the inherited pipes and group alive.
+    fn for_spawned_group_leader(child: &Child) -> Result<Self, String> {
         let id = child
             .id()
             .and_then(|id| i32::try_from(id).ok())
             .map(nix::unistd::Pid::from_raw)
             .ok_or_else(|| "hook child has no live process identity".to_string())?;
-        if nix::unistd::getpgid(Some(id)).map_err(|err| err.to_string())? != id {
-            return Err("hook child does not own its process group".to_string());
+        match nix::unistd::getpgid(Some(id)) {
+            Ok(group) if group == id => {}
+            // The known spawn contract and unreaped child retain ownership
+            // when macOS can no longer look up the exited group leader.
+            Err(nix::errno::Errno::ESRCH) => {}
+            Ok(_) => return Err("hook child does not own its process group".to_string()),
+            Err(err) => return Err(err.to_string()),
         }
         Ok(Self { id, armed: true })
     }
@@ -1019,7 +1028,7 @@ async fn collect_hook_output(
     name: &str,
 ) -> Result<ProcessOutput, String> {
     #[cfg(unix)]
-    let mut group = OwnedHookGroup::for_child(child)?;
+    let mut group = OwnedHookGroup::for_spawned_group_leader(child)?;
     let timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
     // Reserve cleanup inside the caller's budget, including short routing caps.
     let grace = HOOK_TERMINATE_GRACE.min(timeout / 4);
@@ -1808,6 +1817,29 @@ with socket.socket(socket.AF_UNIX) as connection:
             .expect("owned descendant connects")
             .unwrap();
         assert_eq!(connection.read_u8().await.unwrap(), b'R');
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                // Observe the leader's exit without reaping it: its descendant
+                // still owns the pipes, and cleanup must retain the group ID.
+                let mut info = unsafe { std::mem::zeroed::<nix::libc::siginfo_t>() };
+                let result = unsafe {
+                    nix::libc::waitid(
+                        nix::libc::P_PID,
+                        child.id().unwrap() as nix::libc::id_t,
+                        &mut info,
+                        nix::libc::WEXITED | nix::libc::WNOWAIT | nix::libc::WNOHANG,
+                    )
+                };
+                assert_eq!(result, 0, "observe unreaped fixture leader");
+                if info.si_signo == nix::libc::SIGCHLD {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("fixture leader exits before hook collection");
         (child, connection, marker)
     }
 
@@ -1858,6 +1890,24 @@ with socket.socket(socket.AF_UNIX) as connection:
             );
             assert!(child.try_wait().unwrap().is_some());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hook_group_rejects_a_live_child_outside_its_owned_group() {
+        let mut child = Command::new("/bin/cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let result = OwnedHookGroup::for_spawned_group_leader(&child);
+        let rejected = result.is_err();
+        drop(result);
+        child.start_kill().unwrap();
+        child.wait().await.unwrap();
+        assert!(rejected, "a live foreign group must remain rejected");
     }
 
     #[cfg(unix)]

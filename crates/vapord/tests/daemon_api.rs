@@ -1155,6 +1155,7 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
 
     // 2. First dispatch creates a new Rex session in window "ci".
     let req1 = DispatchRequest {
+        host_id: None,
         prompt: "@vapor fix ci lint errors".to_string(),
         project: None,
         cwd: None,
@@ -1191,6 +1192,7 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
 
     // 3. Second dispatch in same bucket ("ci") splits rex-win-1 (pane cap = 2).
     let req2 = DispatchRequest {
+        host_id: None,
         prompt: "@vapor run test suite".to_string(),
         project: None,
         cwd: None,
@@ -1212,6 +1214,7 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
 
     // 4. Third dispatch in "ci" spills to a new window (rex-win-3).
     let req3 = DispatchRequest {
+        host_id: None,
         prompt: "@vapor check build release".to_string(),
         project: None,
         cwd: None,
@@ -1366,6 +1369,7 @@ async fn dispatch_validates_prompt_and_cwd_and_serializes_concurrent_spawns() {
 
     // 1. Empty prompt body after @project prefix -> 400 Bad Request.
     let empty_body_req = DispatchRequest {
+        host_id: None,
         prompt: "@vapor   ".to_string(),
         project: None,
         cwd: None,
@@ -1382,6 +1386,7 @@ async fn dispatch_validates_prompt_and_cwd_and_serializes_concurrent_spawns() {
 
     // 2. Non-existent cwd -> 400 Bad Request.
     let bad_cwd_req = DispatchRequest {
+        host_id: None,
         prompt: "fix lint".to_string(),
         project: None,
         cwd: Some(dir.join("does-not-exist").to_string_lossy().into_owned()),
@@ -1401,6 +1406,7 @@ async fn dispatch_validates_prompt_and_cwd_and_serializes_concurrent_spawns() {
     let mut futs = Vec::new();
     for idx in 0..3 {
         let req = DispatchRequest {
+            host_id: None,
             prompt: format!("@vapor fix ci flake {idx}"),
             project: None,
             cwd: None,
@@ -1480,6 +1486,7 @@ set_provider = "codex"
 
     // 2. POST /v1/dispatch matches the rule and overrides window, pane, and provider.
     let req = DispatchRequest {
+        host_id: None,
         prompt: "@vapor apply database migration".to_string(),
         project: None,
         cwd: None,
@@ -1570,6 +1577,7 @@ timeout_secs = 5
 
     // POST /v1/dispatch applies the plugin's overrides.
     let req = DispatchRequest {
+        host_id: None,
         prompt: "@vapor fix ci lint errors".to_string(),
         project: None,
         cwd: None,
@@ -1641,6 +1649,7 @@ timeout_secs = 5
     let (addr, handle) = spawn_test_server(state).await;
 
     let req = DispatchRequest {
+        host_id: None,
         prompt: "@vapor fix ci lint errors".to_string(),
         project: None,
         cwd: None,
@@ -1759,6 +1768,7 @@ async fn invalid_routing_paths_and_plugin_json_fail_open_without_losing_the_rule
         .with_plugins(registry)
         .with_rex_client(mock.clone());
     let req = DispatchRequest {
+        host_id: None,
         prompt: "build".into(),
         project: None,
         cwd: None,
@@ -1831,6 +1841,7 @@ async fn route_plugin_composition_preserves_bucket_intent_after_source_spill() {
             .with_plugins(routing_hook(&dir.join("plugins"), "route_dispatch", output));
         let response = state
             .dispatch_task(DispatchRequest {
+                host_id: None,
                 prompt: "build".into(),
                 project: Some("vapor".into()),
                 cwd: None,
@@ -1850,4 +1861,287 @@ async fn route_plugin_composition_preserves_bucket_intent_after_source_spill() {
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
+}
+
+#[tokio::test]
+async fn load_or_new_restores_unexpired_leases_and_recomputes_counts() {
+    let dir = unique_temp_dir("lease-restore");
+    let state_path = dir.join("pool.json");
+    let now = DaemonState::now_secs();
+
+    let snapshot = PoolSnapshot {
+        generated_at_secs: now,
+        accounts: vec![
+            make_account("claude:work", ProviderKind::Claude),
+            make_account("codex:work", ProviderKind::Codex),
+        ],
+        leases: vec![
+            Lease {
+                token: LeaseToken(5),
+                session_id: SessionId("sess-expired".into()),
+                host_id: HostId("mac-1".into()),
+                account_id: AccountId("claude:work".into()),
+                provider: ProviderKind::Claude,
+                tier: ModelTier::Frontier,
+                acquired_at_secs: now.saturating_sub(200),
+                expires_at_secs: now.saturating_sub(1),
+            },
+            Lease {
+                token: LeaseToken(9),
+                session_id: SessionId("sess-live".into()),
+                host_id: HostId("mac-1".into()),
+                account_id: AccountId("claude:work".into()),
+                provider: ProviderKind::Claude,
+                tier: ModelTier::Frontier,
+                acquired_at_secs: now,
+                expires_at_secs: now + 300,
+            },
+        ],
+        metadata: Default::default(),
+    };
+    vapord::state::save_snapshot_atomic(&state_path, &snapshot).expect("save pool.json");
+
+    let restored =
+        DaemonState::load_or_new(RoutingPolicy::default(), Some(state_path.clone()), None)
+            .expect("reload DaemonState");
+    let snap = restored.snapshot().await;
+    assert_eq!(snap.leases.len(), 1);
+    assert_eq!(snap.leases[0].token, LeaseToken(9));
+
+    let claude = snap
+        .accounts
+        .iter()
+        .find(|a| a.id == AccountId("claude:work".into()))
+        .unwrap();
+    assert_eq!(claude.active_sessions, 1);
+    assert_eq!(claude.active_frontier_sessions, 1);
+
+    // Acquiring a new lease must issue a strictly greater fencing token (> 9).
+    let next_lease = restored
+        .acquire_lease(AcquireLeaseRequest {
+            session_id: SessionId("sess-next".into()),
+            host_id: HostId("mac-1".into()),
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Frontier,
+            exclude_accounts: vec![],
+            allow_model_fallback: true,
+            allow_cross_provider: true,
+            has_queued_images: false,
+            ttl_secs: 60,
+        })
+        .await
+        .unwrap()
+        .expect("acquire next lease");
+    assert_eq!(next_lease.token, LeaseToken(10));
+
+    // Released tokens remain fenced after another persisted restart.
+    restored.release_lease(next_lease.token).await.unwrap();
+    let restarted =
+        DaemonState::load_or_new(RoutingPolicy::default(), Some(state_path), None).unwrap();
+    let after_release = restarted
+        .acquire_lease(AcquireLeaseRequest {
+            session_id: SessionId("after-release".into()),
+            host_id: HostId("mac-1".into()),
+            provider: ProviderKind::Codex,
+            tier: ModelTier::Standard,
+            exclude_accounts: vec![],
+            allow_model_fallback: true,
+            allow_cross_provider: true,
+            has_queued_images: false,
+            ttl_secs: 60,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_release.token, LeaseToken(11));
+    restarted.ledger().read().await.verify_invariants().unwrap();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn projects_and_dispatched_tasks_are_tagged_with_local_host_id() {
+    let dir = unique_temp_dir("host-tag");
+    let repo_dir = dir.join("src").join("alpha");
+    std::fs::create_dir_all(repo_dir.join(".git")).unwrap();
+
+    let mock_rex = Arc::new(MockRexClient::new());
+    let state = DaemonState::new(RoutingPolicy::default(), None, None)
+        .with_home_dir(dir.clone())
+        .with_host_id(HostId("studio-m4".to_string()))
+        .with_rex_client(mock_rex);
+
+    let projects = state.list_projects().await;
+    assert_eq!(projects.len(), 1);
+    assert_eq!(projects[0].name, "alpha");
+    assert_eq!(projects[0].host_id, Some(HostId("studio-m4".to_string())));
+    let (addr, server) = spawn_test_server(state.clone()).await;
+    let (status, body) = http_request(addr, "GET", "/v1/hosts", None).await;
+    assert_eq!(status, 200);
+    let hosts: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(hosts[0]["host_id"], "studio-m4");
+    assert_eq!(hosts[0]["project_count"], 1);
+    server.abort();
+
+    assert!(
+        state
+            .dispatch_task(DispatchRequest {
+                prompt: "run tests".to_string(),
+                project: None,
+                cwd: None,
+                provider: None,
+                host_id: Some(HostId("another-host".to_string())),
+            })
+            .await
+            .is_err()
+    );
+    assert!(state.list_tasks().is_empty());
+
+    let resp = state
+        .dispatch_task(DispatchRequest {
+            prompt: "@alpha run unit tests".to_string(),
+            project: None,
+            cwd: None,
+            provider: Some(ProviderKind::Claude),
+            host_id: None,
+        })
+        .await
+        .expect("dispatch");
+    assert_eq!(resp.task.host_id, Some(HostId("studio-m4".to_string())));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn relay_rpc_dispatches_through_real_daemon_routes_and_rejects_other_hosts() {
+    let home = unique_temp_dir("relay-dispatch");
+    std::fs::create_dir_all(home.join("src/relay-project/.git")).unwrap();
+    let rex = Arc::new(MockRexClient::new());
+    let state = DaemonState::new(RoutingPolicy::default(), None, None)
+        .with_home_dir(home.clone())
+        .with_host_id(HostId("linked-host".to_string()))
+        .with_rex_client(rex.clone());
+    let app = vapord::http::router(state.clone());
+    let (status, body) = vapord::relay::execute_rpc(
+        &app,
+        "POST",
+        "/v1/dispatch",
+        Some(serde_json::json!({
+            "prompt":"@relay-project run tests", "provider":"claude", "host_id":"linked-host"
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let response: DispatchResponse = serde_json::from_value(body).unwrap();
+    assert_eq!(
+        response.task.host_id,
+        Some(HostId("linked-host".to_string()))
+    );
+    assert_eq!(response.task.project, "relay-project");
+    assert_eq!(rex.list_sessions().unwrap().len(), 1);
+    let (status, _) = vapord::relay::execute_rpc(
+        &app,
+        "POST",
+        "/v1/dispatch",
+        Some(serde_json::json!({
+            "prompt":"run tests", "host_id":"different-host"
+        })),
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(state.list_tasks().len(), 1);
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test]
+async fn bearer_auth_middleware_protects_v1_http_and_ws_while_leaving_health_open() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = vapord::http::serve_tcp_with_auth_and_shutdown(
+            listener,
+            state,
+            Some("super-secret-token".to_string()),
+            std::future::pending(),
+        )
+        .await;
+    });
+
+    // Public health endpoints remain open without Authorization.
+    let (status, _) = http_request(addr, "GET", "/v1/health", None).await;
+    assert_eq!(status, 200);
+    let (status, _) = http_request(addr, "GET", "/healthz", None).await;
+    assert_eq!(status, 200);
+
+    // Protected HTTP endpoint without token -> 401.
+    let (status, _) = http_request(addr, "GET", "/v1/snapshot", None).await;
+    assert_eq!(status, 401);
+
+    // Protected HTTP endpoint with wrong token -> 401.
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /v1/snapshot HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer wrong\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 401 "));
+
+    // Protected HTTP endpoint with valid token -> 200.
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream
+        .write_all(
+            format!(
+                "GET /v1/snapshot HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer super-secret-token\r\nConnection: close\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    assert!(String::from_utf8_lossy(&raw).starts_with("HTTP/1.1 200 "));
+
+    // Protected WS endpoint without token -> 401.
+    let mut ws_unauth = TcpStream::connect(addr).await.unwrap();
+    ws_unauth
+        .write_all(
+            format!(
+                "GET /v1/events HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    // Rejected upgrades remain ordinary keep-alive HTTP connections. Read the
+    // response header instead of waiting forever for the server to close it.
+    let mut raw = [0u8; 512];
+    let n = tokio::time::timeout(Duration::from_secs(2), ws_unauth.read(&mut raw))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&raw[..n]).starts_with("HTTP/1.1 401 "));
+
+    // Protected WS endpoint with valid token -> 101 Switching Protocols.
+    let mut ws_auth = TcpStream::connect(addr).await.unwrap();
+    ws_auth
+        .write_all(
+            format!(
+                "GET /v1/events HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer super-secret-token\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut hdr_buf = [0u8; 256];
+    let n = ws_auth.read(&mut hdr_buf).await.unwrap();
+    assert!(String::from_utf8_lossy(&hdr_buf[..n]).starts_with("HTTP/1.1 101 "));
+
+    handle.abort();
 }

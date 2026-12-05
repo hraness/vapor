@@ -1,16 +1,19 @@
 //! Zero-dependency HTTP/1.1 client for `vapord` (TCP + Unix domain socket)
 //! with optional standalone `LocalPoolStore` fallback (`~/.config/vapor/pool.json`).
 
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::net::TcpStream as StdTcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
 use vapor_core::contracts::{PoolTransport, RoutingPolicy};
 use vapor_core::lease::{PoolLedger, RemoveAccountError};
 use vapor_proto::{
@@ -33,6 +36,12 @@ pub const DEFAULT_DAEMON_URL: &str = "http://127.0.0.1:7845";
 /// Environment variable overriding the `vapord` URL.
 pub const DAEMON_URL_ENV: &str = "VAPOR_DAEMON_URL";
 
+/// Environment variable supplying a Bearer token for local or remote `vapord`.
+pub const AUTH_TOKEN_ENV: &str = "VAPOR_AUTH_TOKEN";
+
+/// Environment variable supplying a Vapor Cloud Bearer token.
+pub const CLOUD_TOKEN_ENV: &str = "VAPOR_CLOUD_TOKEN";
+
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -43,17 +52,22 @@ pub enum DaemonEndpoint {
         host: String,
         port: u16,
         base_path: String,
+        tls: bool,
     },
     #[cfg(unix)]
     Unix { path: PathBuf, base_path: String },
 }
 
 impl DaemonEndpoint {
-    /// Parses `http://host:port[/prefix]` or `unix:///path/to/vapord.sock`.
+    /// Parses `http://host:port[/prefix]`, `https://host[:port][/prefix]`,
+    /// or `unix:///path/to/vapord.sock`.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err("empty daemon URL".to_string());
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err("daemon URL contains invalid control characters".to_string());
         }
 
         #[cfg(unix)]
@@ -70,9 +84,18 @@ impl DaemonEndpoint {
             });
         }
 
-        let after_scheme = trimmed
-            .strip_prefix("http://")
-            .ok_or_else(|| format!("unsupported daemon URL scheme in `{raw}`"))?;
+        if trimmed.chars().any(|ch| ch.is_ascii_whitespace()) || trimmed.contains(['\\', '#']) {
+            return Err("daemon URL contains invalid whitespace, escape, or fragment".to_string());
+        }
+
+        let (tls, default_port, after_scheme) = if let Some(rest) = trimmed.strip_prefix("https://")
+        {
+            (true, 443u16, rest)
+        } else if let Some(rest) = trimmed.strip_prefix("http://") {
+            (false, 80u16, rest)
+        } else {
+            return Err(format!("unsupported daemon URL scheme in `{raw}`"));
+        };
 
         let (authority, base_path) = match after_scheme.find('/') {
             Some(idx) => {
@@ -84,6 +107,11 @@ impl DaemonEndpoint {
 
         if authority.is_empty() {
             return Err(format!("missing host in `{raw}`"));
+        }
+        if authority.contains(['@', '?']) {
+            return Err(
+                "daemon URL must not contain user information or an authority query".to_string(),
+            );
         }
 
         let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
@@ -97,7 +125,7 @@ impl DaemonEndpoint {
                 p.parse::<u16>()
                     .map_err(|e| format!("invalid port in `{raw}`: {e}"))?
             } else if port_part.is_empty() {
-                80
+                default_port
             } else {
                 return Err(format!("invalid authority in `{raw}`"));
             };
@@ -108,27 +136,103 @@ impl DaemonEndpoint {
                 .map_err(|e| format!("invalid port in `{raw}`: {e}"))?;
             (h.to_string(), port)
         } else {
-            (authority.to_string(), 80)
+            (authority.to_string(), default_port)
         };
 
         if host.is_empty() {
             return Err(format!("empty host in `{raw}`"));
+        }
+        if authority.starts_with('[') {
+            host.parse::<std::net::Ipv6Addr>()
+                .map_err(|_| "invalid IPv6 daemon host".to_string())?;
+        } else if !host
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'.' | b'-'))
+        {
+            return Err("invalid daemon host".to_string());
         }
 
         Ok(Self::Tcp {
             host,
             port,
             base_path,
+            tls,
         })
+    }
+
+    /// Returns the WebSocket URL for `/v1/events` (`ws://` for HTTP, `wss://` for HTTPS).
+    /// Returns `None` for Unix domain sockets.
+    pub fn events_ws_url(&self) -> Option<String> {
+        match self {
+            Self::Tcp {
+                host,
+                port,
+                base_path,
+                tls,
+            } => {
+                let scheme = if *tls { "wss" } else { "ws" };
+                let default_port = if *tls { 443 } else { 80 };
+                let host_fmt = if host.contains(':') {
+                    format!("[{host}]")
+                } else {
+                    host.clone()
+                };
+                let authority = if *port == default_port {
+                    host_fmt
+                } else {
+                    format!("{host_fmt}:{port}")
+                };
+                Some(format!("{scheme}://{authority}{base_path}/v1/events"))
+            }
+            #[cfg(unix)]
+            Self::Unix { .. } => None,
+        }
+    }
+
+    /// Returns `true` if this endpoint uses HTTPS/TLS.
+    pub fn is_tls(&self) -> bool {
+        matches!(self, Self::Tcp { tls: true, .. })
+    }
+
+    /// Compares origins without paths; saved cloud credentials never cross origins.
+    pub fn same_origin(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::Tcp {
+                    host: a,
+                    port: ap,
+                    tls: at,
+                    ..
+                },
+                Self::Tcp {
+                    host: b,
+                    port: bp,
+                    tls: bt,
+                    ..
+                },
+            ) => a.eq_ignore_ascii_case(b) && ap == bp && at == bt,
+            #[cfg(unix)]
+            (Self::Unix { path: a, .. }, Self::Unix { path: b, .. }) => a == b,
+            #[cfg(unix)]
+            _ => false,
+        }
     }
 
     fn host_header(&self) -> String {
         match self {
-            Self::Tcp { host, port, .. } => {
-                if host.contains(':') {
-                    format!("[{host}]:{port}")
+            Self::Tcp {
+                host, port, tls, ..
+            } => {
+                let default_port = if *tls { 443 } else { 80 };
+                let host_fmt = if host.contains(':') {
+                    format!("[{host}]")
                 } else {
-                    format!("{host}:{port}")
+                    host.clone()
+                };
+                if *port == default_port {
+                    host_fmt
+                } else {
+                    format!("{host_fmt}:{port}")
                 }
             }
             #[cfg(unix)]
@@ -423,11 +527,25 @@ impl PoolTransport for LocalPoolStore {
     }
 }
 
-/// Client for `vapord` over HTTP/1.1 (TCP or Unix socket) with optional local fallback.
-#[derive(Debug, Clone)]
+/// Client for `vapord` over HTTP/1.1 (TCP, TLS/HTTPS, or Unix socket) with optional local fallback.
+#[derive(Clone)]
 pub struct VaporClient {
     endpoint: Option<DaemonEndpoint>,
     fallback: Option<Arc<LocalPoolStore>>,
+    bearer_token: Option<String>,
+}
+
+impl std::fmt::Debug for VaporClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaporClient")
+            .field("endpoint", &self.endpoint)
+            .field("fallback", &self.fallback)
+            .field(
+                "bearer_token",
+                &self.bearer_token.as_ref().map(|_| "[redacted]"),
+            )
+            .finish()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -448,14 +566,17 @@ struct ReleaseLeaseBody {
 
 impl VaporClient {
     /// Creates a client using `VAPOR_DAEMON_URL` (default `http://127.0.0.1:7845`)
-    /// with fallback to `~/.config/vapor/pool.json`.
+    /// with optional Bearer token (`VAPOR_AUTH_TOKEN`, `VAPOR_CLOUD_TOKEN`, or
+    /// `~/.config/vapor/cloud.json` for HTTPS endpoints) and fallback to `~/.config/vapor/pool.json`.
     pub fn from_env() -> Result<Self, String> {
         let url = std::env::var(DAEMON_URL_ENV).unwrap_or_else(|_| DEFAULT_DAEMON_URL.to_string());
         let endpoint = DaemonEndpoint::parse(&url)?;
+        let bearer_token = resolve_env_bearer_token(&endpoint);
         let fallback = LocalPoolStore::open(LocalPoolStore::default_path())?;
         Ok(Self {
             endpoint: Some(endpoint),
             fallback: Some(Arc::new(fallback)),
+            bearer_token,
         })
     }
 
@@ -465,6 +586,7 @@ impl VaporClient {
         Ok(Self {
             endpoint: Some(endpoint),
             fallback: fallback.map(Arc::new),
+            bearer_token: None,
         })
     }
 
@@ -473,12 +595,55 @@ impl VaporClient {
         Self {
             endpoint: None,
             fallback: Some(Arc::new(local)),
+            bearer_token: None,
         }
+    }
+
+    /// Attaches an optional Bearer token sent as `Authorization: Bearer <token>`.
+    pub fn with_bearer_token(mut self, token: Option<String>) -> Self {
+        self.bearer_token = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        self
+    }
+
+    /// Returns the configured Bearer token, if any.
+    pub fn bearer_token(&self) -> Option<&str> {
+        self.bearer_token.as_deref()
     }
 
     /// Returns the configured daemon endpoint, if any.
     pub fn endpoint(&self) -> Option<&DaemonEndpoint> {
         self.endpoint.as_ref()
+    }
+
+    async fn req_async(
+        &self,
+        ep: &DaemonEndpoint,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, String> {
+        http_request_async_with_auth(
+            ep,
+            method,
+            path,
+            body,
+            self.bearer_token.as_deref(),
+            CONNECT_TIMEOUT,
+            IO_TIMEOUT,
+        )
+        .await
+    }
+
+    fn req_sync(
+        &self,
+        ep: &DaemonEndpoint,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<HttpResponse, String> {
+        http_request_sync_with_auth(ep, method, path, body, self.bearer_token.as_deref())
     }
 
     /// Checks whether `vapord` is reachable and healthy (`GET /v1/health`).
@@ -491,7 +656,7 @@ impl VaporClient {
         let Some(ep) = &self.endpoint else {
             return Ok(None);
         };
-        match http_request_async(ep, "GET", "/v1/health", None).await {
+        match self.req_async(ep, "GET", "/v1/health", None).await {
             Ok(resp) if (200..300).contains(&resp.status) => {
                 if let Ok(parsed) = serde_json::from_slice::<HealthResponse>(&resp.body) {
                     Ok(Some(parsed))
@@ -509,7 +674,7 @@ impl VaporClient {
     /// Fetches the current `PoolSnapshot` (`GET /v1/snapshot`), falling back locally if configured.
     pub async fn snapshot(&self) -> Result<PoolSnapshot, String> {
         if let Some(ep) = &self.endpoint {
-            match http_request_async(ep, "GET", "/v1/snapshot", None).await {
+            match self.req_async(ep, "GET", "/v1/snapshot", None).await {
                 Ok(resp) if (200..300).contains(&resp.status) => {
                     return serde_json::from_slice(&resp.body)
                         .map_err(|e| format!("invalid snapshot JSON from vapord: {e}"));
@@ -535,7 +700,7 @@ impl VaporClient {
     /// `PoolSnapshot`, falling back to `self.snapshot().await` if the daemon is unreachable.
     pub async fn probe(&self) -> Result<PoolSnapshot, String> {
         if let Some(ep) = &self.endpoint {
-            match http_request_async(ep, "POST", "/v1/probe", None).await {
+            match self.req_async(ep, "POST", "/v1/probe", None).await {
                 Ok(resp) if (200..300).contains(&resp.status) => {
                     if resp.body.is_empty() {
                         return self.snapshot().await;
@@ -562,7 +727,10 @@ impl VaporClient {
         if let Some(ep) = &self.endpoint {
             let body = serde_json::to_vec(account)
                 .map_err(|e| format!("failed to serialize account: {e}"))?;
-            match http_request_async(ep, "POST", "/v1/accounts", Some(&body)).await {
+            match self
+                .req_async(ep, "POST", "/v1/accounts", Some(&body))
+                .await
+            {
                 Ok(resp) if (200..300).contains(&resp.status) => {
                     if resp.body.is_empty() {
                         return Ok(account.clone());
@@ -591,7 +759,10 @@ impl VaporClient {
     /// falling back locally if `vapord` is unreachable.
     pub async fn import_accounts(&self) -> Result<ImportAccountsResponse, String> {
         if let Some(ep) = &self.endpoint {
-            match http_request_async(ep, "POST", "/v1/accounts/import", None).await {
+            match self
+                .req_async(ep, "POST", "/v1/accounts/import", None)
+                .await
+            {
                 Ok(resp) if (200..300).contains(&resp.status) => {
                     return serde_json::from_slice(&resp.body)
                         .map_err(|e| format!("invalid import JSON from vapord: {e}"));
@@ -642,7 +813,7 @@ impl VaporClient {
                 reason: Some(resolved_reason.clone()),
             })
             .map_err(|e| format!("failed to serialize hold request: {e}"))?;
-            match http_request_async(ep, "POST", &path, Some(&body)).await {
+            match self.req_async(ep, "POST", &path, Some(&body)).await {
                 Ok(resp) if (200..300).contains(&resp.status) => {
                     return serde_json::from_slice(&resp.body)
                         .map_err(|e| format!("invalid account JSON from vapord: {e}"));
@@ -671,7 +842,7 @@ impl VaporClient {
     pub async fn unhold_account(&self, account_id: &AccountId) -> Result<AccountRecord, String> {
         if let Some(ep) = &self.endpoint {
             let path = format!("/v1/accounts/{}/unhold", encode_path_segment(&account_id.0));
-            match http_request_async(ep, "POST", &path, None).await {
+            match self.req_async(ep, "POST", &path, None).await {
                 Ok(resp) if (200..300).contains(&resp.status) => {
                     return serde_json::from_slice(&resp.body)
                         .map_err(|e| format!("invalid account JSON from vapord: {e}"));
@@ -709,7 +880,7 @@ impl VaporClient {
             } else {
                 base
             };
-            match http_request_async(ep, "DELETE", &path, None).await {
+            match self.req_async(ep, "DELETE", &path, None).await {
                 Ok(resp) if (200..300).contains(&resp.status) => {
                     return serde_json::from_slice(&resp.body)
                         .map_err(|e| format!("invalid remove response JSON from vapord: {e}"));
@@ -753,7 +924,10 @@ impl VaporClient {
         if let Some(ep) = &self.endpoint {
             let body = serde_json::to_vec(req)
                 .map_err(|e| format!("failed to serialize acquire request: {e}"))?;
-            match http_request_async(ep, "POST", "/v1/leases/acquire", Some(&body)).await {
+            match self
+                .req_async(ep, "POST", "/v1/leases/acquire", Some(&body))
+                .await
+            {
                 Ok(resp) if resp.status == 204 || resp.status == 404 => return Ok(None),
                 Ok(resp) if (200..300).contains(&resp.status) => {
                     if resp.body.is_empty() || resp.body.trim_ascii() == b"null" {
@@ -788,7 +962,10 @@ impl VaporClient {
         if let Some(ep) = &self.endpoint {
             let body = serde_json::to_vec(&RenewLeaseBody { token, ttl_secs })
                 .map_err(|e| format!("failed to serialize renew request: {e}"))?;
-            match http_request_async(ep, "POST", "/v1/leases/renew", Some(&body)).await {
+            match self
+                .req_async(ep, "POST", "/v1/leases/renew", Some(&body))
+                .await
+            {
                 Ok(resp) if (200..300).contains(&resp.status) => {
                     if resp.body.is_empty() {
                         return Ok(true);
@@ -824,7 +1001,10 @@ impl VaporClient {
         if let Some(ep) = &self.endpoint {
             let body = serde_json::to_vec(&ReleaseLeaseBody { token })
                 .map_err(|e| format!("failed to serialize release request: {e}"))?;
-            match http_request_async(ep, "POST", "/v1/leases/release", Some(&body)).await {
+            match self
+                .req_async(ep, "POST", "/v1/leases/release", Some(&body))
+                .await
+            {
                 Ok(resp) if (200..300).contains(&resp.status) || resp.status == 404 => Ok(()),
                 Ok(resp) => Err(format!(
                     "vapord /v1/leases/release returned HTTP {}",
@@ -850,7 +1030,10 @@ impl VaporClient {
         if let Some(ep) = &self.endpoint {
             let body = serde_json::to_vec(receipt)
                 .map_err(|e| format!("failed to serialize handoff receipt: {e}"))?;
-            match http_request_async(ep, "POST", "/v1/handoffs", Some(&body)).await {
+            match self
+                .req_async(ep, "POST", "/v1/handoffs", Some(&body))
+                .await
+            {
                 Ok(resp) if (200..300).contains(&resp.status) => Ok(()),
                 Ok(resp) => Err(format!("vapord /v1/handoffs returned HTTP {}", resp.status)),
                 Err(err) => {
@@ -880,7 +1063,7 @@ impl VaporClient {
             "/v1/accounts/{}/claim-reset",
             encode_path_segment(&account_id.0)
         );
-        match http_request_async(ep, "POST", &path, None).await {
+        match self.req_async(ep, "POST", &path, None).await {
             Ok(resp) if (200..300).contains(&resp.status) => serde_json::from_slice(&resp.body)
                 .map_err(|e| format!("invalid claim-reset JSON from vapord: {e}")),
             Ok(resp) => Err(format!("vapord {path} returned HTTP {}", resp.status)),
@@ -897,7 +1080,7 @@ impl VaporClient {
             "/v1/accounts/{}/claim-reset",
             encode_path_segment(&account_id.0)
         );
-        match http_request_sync(ep, "POST", &path, None) {
+        match self.req_sync(ep, "POST", &path, None) {
             Ok(resp) if (200..300).contains(&resp.status) => serde_json::from_slice(&resp.body)
                 .map_err(|e| format!("invalid claim-reset JSON from vapord: {e}")),
             Ok(resp) => Err(format!("vapord {path} returned HTTP {}", resp.status)),
@@ -912,7 +1095,7 @@ impl VaporClient {
         let Some(ep) = &self.endpoint else {
             return Ok(Vec::new());
         };
-        match http_request_async(ep, "GET", "/v1/plugins", None).await {
+        match self.req_async(ep, "GET", "/v1/plugins", None).await {
             Ok(resp) if (200..300).contains(&resp.status) => parse_plugin_list(&resp.body),
             Ok(resp) => Err(format!("vapord /v1/plugins returned HTTP {}", resp.status)),
             Err(_) => Ok(Vec::new()),
@@ -927,7 +1110,7 @@ impl VaporClient {
             .as_ref()
             .ok_or_else(|| "vapord daemon not reachable".to_string())?;
         let path = format!("/v1/plugins/{}/test", encode_path_segment(name));
-        let resp = http_request_async(ep, "POST", &path, None).await?;
+        let resp = self.req_async(ep, "POST", &path, None).await?;
         if !(200..300).contains(&resp.status) {
             let detail = String::from_utf8_lossy(&resp.body);
             let detail = detail.trim();
@@ -958,7 +1141,9 @@ impl VaporClient {
             .ok_or_else(|| "vapord daemon not configured".to_string())?;
         let body = serde_json::to_vec(req)
             .map_err(|e| format!("failed to serialize dispatch request: {e}"))?;
-        let resp = http_request_async(ep, "POST", "/v1/dispatch", Some(&body)).await?;
+        let resp = self
+            .req_async(ep, "POST", "/v1/dispatch", Some(&body))
+            .await?;
         if !(200..300).contains(&resp.status) {
             let detail = String::from_utf8_lossy(&resp.body);
             let detail = detail.trim();
@@ -981,7 +1166,7 @@ impl VaporClient {
             .endpoint
             .as_ref()
             .ok_or_else(|| "vapord daemon not configured".to_string())?;
-        let resp = http_request_async(ep, "GET", "/v1/tasks", None).await?;
+        let resp = self.req_async(ep, "GET", "/v1/tasks", None).await?;
         if !(200..300).contains(&resp.status) {
             return Err(format!("vapord /v1/tasks returned HTTP {}", resp.status));
         }
@@ -996,7 +1181,7 @@ impl VaporClient {
             .as_ref()
             .ok_or_else(|| "vapord daemon not configured".to_string())?;
         let path = format!("/v1/tasks/{}", encode_path_segment(id));
-        let resp = http_request_async(ep, "GET", &path, None).await?;
+        let resp = self.req_async(ep, "GET", &path, None).await?;
         if resp.status == 404 {
             return Err(format!("task `{id}` not found"));
         }
@@ -1020,7 +1205,7 @@ impl VaporClient {
         let path = format!("/v1/tasks/{}/attach", encode_path_segment(id));
         let body = serde_json::to_vec(req)
             .map_err(|e| format!("failed to serialize attach request: {e}"))?;
-        let resp = http_request_async(ep, "POST", &path, Some(&body)).await?;
+        let resp = self.req_async(ep, "POST", &path, Some(&body)).await?;
         if !(200..300).contains(&resp.status) {
             return Err(format!("vapord {path} returned HTTP {}", resp.status));
         }
@@ -1040,7 +1225,10 @@ impl VaporClient {
         };
         let body = serde_json::to_vec(&payload)
             .map_err(|e| format!("failed to serialize pool event: {e}"))?;
-        match http_request_async(ep, "POST", "/v1/events/emit", Some(&body)).await {
+        match self
+            .req_async(ep, "POST", "/v1/events/emit", Some(&body))
+            .await
+        {
             Ok(resp) if (200..300).contains(&resp.status) => Ok(()),
             Ok(resp) => Err(format!(
                 "vapord /v1/events/emit returned HTTP {}",
@@ -1060,7 +1248,7 @@ impl VaporClient {
         };
         let body = serde_json::to_vec(&payload)
             .map_err(|e| format!("failed to serialize pool event: {e}"))?;
-        match http_request_sync(ep, "POST", "/v1/events/emit", Some(&body)) {
+        match self.req_sync(ep, "POST", "/v1/events/emit", Some(&body)) {
             Ok(resp) if (200..300).contains(&resp.status) => Ok(()),
             Ok(resp) => Err(format!(
                 "vapord /v1/events/emit returned HTTP {}",
@@ -1138,7 +1326,7 @@ impl PoolTransport for VaporClient {
         if let Some(ep) = &self.endpoint {
             let body = serde_json::to_vec(&req)
                 .map_err(|e| format!("failed to serialize acquire request: {e}"))?;
-            match http_request_sync(ep, "POST", "/v1/leases/acquire", Some(&body)) {
+            match self.req_sync(ep, "POST", "/v1/leases/acquire", Some(&body)) {
                 Ok(resp) if resp.status == 204 || resp.status == 404 => return Ok(None),
                 Ok(resp) if (200..300).contains(&resp.status) => {
                     if resp.body.is_empty() || resp.body.trim_ascii() == b"null" {
@@ -1171,7 +1359,7 @@ impl PoolTransport for VaporClient {
         if let Some(ep) = &self.endpoint {
             let body = serde_json::to_vec(&RenewLeaseBody { token, ttl_secs })
                 .map_err(|e| format!("failed to serialize renew request: {e}"))?;
-            match http_request_sync(ep, "POST", "/v1/leases/renew", Some(&body)) {
+            match self.req_sync(ep, "POST", "/v1/leases/renew", Some(&body)) {
                 Ok(resp) if (200..300).contains(&resp.status) => {
                     if resp.body.is_empty() {
                         return Ok(true);
@@ -1207,7 +1395,7 @@ impl PoolTransport for VaporClient {
         if let Some(ep) = &self.endpoint {
             let body = serde_json::to_vec(&ReleaseLeaseBody { token })
                 .map_err(|e| format!("failed to serialize release request: {e}"))?;
-            match http_request_sync(ep, "POST", "/v1/leases/release", Some(&body)) {
+            match self.req_sync(ep, "POST", "/v1/leases/release", Some(&body)) {
                 Ok(resp) if (200..300).contains(&resp.status) || resp.status == 404 => {
                     return Ok(());
                 }
@@ -1233,7 +1421,7 @@ impl PoolTransport for VaporClient {
 
     fn list_accounts(&self) -> Result<Vec<AccountRecord>, String> {
         if let Some(ep) = &self.endpoint {
-            match http_request_sync(ep, "GET", "/v1/snapshot", None) {
+            match self.req_sync(ep, "GET", "/v1/snapshot", None) {
                 Ok(resp) if (200..300).contains(&resp.status) => {
                     let snap: PoolSnapshot = serde_json::from_slice(&resp.body)
                         .map_err(|e| format!("invalid snapshot JSON from vapord: {e}"))?;
@@ -1257,6 +1445,46 @@ impl PoolTransport for VaporClient {
     }
 }
 
+fn resolve_env_bearer_token(endpoint: &DaemonEndpoint) -> Option<String> {
+    for key in [AUTH_TOKEN_ENV, CLOUD_TOKEN_ENV] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    if endpoint.is_tls()
+        && let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && let Some(cfg) = crate::cloud::load_cloud_config(&home)
+        && let Ok(configured) = DaemonEndpoint::parse(&cfg.relay_url)
+        && endpoint.same_origin(&configured)
+        && !cfg.token.trim().is_empty()
+    {
+        return Some(cfg.token);
+    }
+    None
+}
+
+// ring retains vetted classical TLS algorithms; do not pull a C++ build toolchain
+// into the CLI merely to enable the alternative post-quantum default provider.
+#[allow(deprecated)]
+fn shared_tls_config() -> Arc<ClientConfig> {
+    static TLS_CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    Arc::clone(TLS_CFG.get_or_init(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let cfg =
+            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("default TLS protocol versions")
+                .with_root_certificates(root_store)
+                .with_no_client_auth();
+        Arc::new(cfg)
+    }))
+}
+
 #[derive(Debug)]
 pub(crate) struct HttpResponse {
     pub(crate) status: u16,
@@ -1268,6 +1496,7 @@ fn build_http_request(
     method: &str,
     path: &str,
     body: Option<&[u8]>,
+    bearer_token: Option<&str>,
 ) -> Vec<u8> {
     let full_path = endpoint.full_path(path);
     let host = endpoint.host_header();
@@ -1276,6 +1505,9 @@ fn build_http_request(
     let mut req = format!(
         "{method} {full_path} HTTP/1.1\r\nHost: {host}\r\nAccept: application/json\r\nConnection: close\r\n"
     );
+    if let Some(token) = bearer_token.map(str::trim).filter(|t| !t.is_empty()) {
+        req.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
     if !payload.is_empty() || matches!(method, "POST" | "PUT" | "PATCH") {
         req.push_str("Content-Type: application/json\r\n");
         req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
@@ -1287,13 +1519,23 @@ fn build_http_request(
     bytes
 }
 
+#[cfg(test)]
 async fn http_request_async(
     endpoint: &DaemonEndpoint,
     method: &str,
     path: &str,
     body: Option<&[u8]>,
 ) -> Result<HttpResponse, String> {
-    http_request_async_timeouts(endpoint, method, path, body, CONNECT_TIMEOUT, IO_TIMEOUT).await
+    http_request_async_with_auth(
+        endpoint,
+        method,
+        path,
+        body,
+        None,
+        CONNECT_TIMEOUT,
+        IO_TIMEOUT,
+    )
+    .await
 }
 
 pub(crate) async fn http_request_async_with_timeout(
@@ -1303,29 +1545,47 @@ pub(crate) async fn http_request_async_with_timeout(
     body: Option<&[u8]>,
     timeout: Duration,
 ) -> Result<HttpResponse, String> {
-    http_request_async_timeouts(endpoint, method, path, body, timeout, timeout).await
+    http_request_async_with_auth(endpoint, method, path, body, None, timeout, timeout).await
 }
 
-async fn http_request_async_timeouts(
+pub(crate) async fn http_request_async_with_auth(
     endpoint: &DaemonEndpoint,
     method: &str,
     path: &str,
     body: Option<&[u8]>,
+    bearer_token: Option<&str>,
     connect_timeout: Duration,
     io_timeout: Duration,
 ) -> Result<HttpResponse, String> {
-    let raw_req = build_http_request(endpoint, method, path, body);
+    validate_http_request(method, path, bearer_token)?;
+    let raw_req = build_http_request(endpoint, method, path, body, bearer_token);
 
     match endpoint {
-        DaemonEndpoint::Tcp { host, port, .. } => {
+        DaemonEndpoint::Tcp {
+            host, port, tls, ..
+        } => {
             let addr = format!("{host}:{port}");
             let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(&addr))
                 .await
                 .map_err(|_| format!("connect timeout to {addr}"))?
                 .map_err(|e| format!("failed to connect to {addr}: {e}"))?;
-            tokio::time::timeout(io_timeout, exchange_http_async(stream, &raw_req))
-                .await
-                .map_err(|_| format!("I/O timeout talking to {addr}"))?
+            if *tls {
+                let server_name = ServerName::try_from(host.clone())
+                    .map_err(|e| format!("invalid TLS server name `{host}`: {e}"))?;
+                let connector = TlsConnector::from(shared_tls_config());
+                let tls_stream =
+                    tokio::time::timeout(connect_timeout, connector.connect(server_name, stream))
+                        .await
+                        .map_err(|_| format!("TLS handshake timeout to {addr}"))?
+                        .map_err(|e| format!("TLS handshake failed for {addr}: {e}"))?;
+                tokio::time::timeout(io_timeout, exchange_http_async(tls_stream, &raw_req))
+                    .await
+                    .map_err(|_| format!("I/O timeout talking to {addr}"))?
+            } else {
+                tokio::time::timeout(io_timeout, exchange_http_async(stream, &raw_req))
+                    .await
+                    .map_err(|_| format!("I/O timeout talking to {addr}"))?
+            }
         }
         #[cfg(unix)]
         DaemonEndpoint::Unix {
@@ -1364,22 +1624,35 @@ where
     parse_http_response(&raw_resp)
 }
 
-fn http_request_sync(
+fn http_request_sync_with_auth(
     endpoint: &DaemonEndpoint,
     method: &str,
     path: &str,
     body: Option<&[u8]>,
+    bearer_token: Option<&str>,
 ) -> Result<HttpResponse, String> {
-    let raw_req = build_http_request(endpoint, method, path, body);
+    validate_http_request(method, path, bearer_token)?;
+    let raw_req = build_http_request(endpoint, method, path, body, bearer_token);
 
     match endpoint {
-        DaemonEndpoint::Tcp { host, port, .. } => {
+        DaemonEndpoint::Tcp {
+            host, port, tls, ..
+        } => {
             let addr = format!("{host}:{port}");
             let mut stream = StdTcpStream::connect(&addr)
                 .map_err(|e| format!("failed to connect to vapord at {addr}: {e}"))?;
             let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
             let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-            exchange_http_sync(&mut stream, &raw_req)
+            if *tls {
+                let server_name = ServerName::try_from(host.clone())
+                    .map_err(|e| format!("invalid TLS server name `{host}`: {e}"))?;
+                let conn = ClientConnection::new(shared_tls_config(), server_name)
+                    .map_err(|e| format!("TLS init failed for {addr}: {e}"))?;
+                let mut tls_stream = StreamOwned::new(conn, stream);
+                exchange_http_sync(&mut tls_stream, &raw_req)
+            } else {
+                exchange_http_sync(&mut stream, &raw_req)
+            }
         }
         #[cfg(unix)]
         DaemonEndpoint::Unix {
@@ -1396,6 +1669,20 @@ fn http_request_sync(
             exchange_http_sync(&mut stream, &raw_req)
         }
     }
+}
+
+fn validate_http_request(method: &str, path: &str, token: Option<&str>) -> Result<(), String> {
+    if method.is_empty()
+        || !method.bytes().all(|ch| ch.is_ascii_uppercase())
+        || !path.starts_with('/')
+        || path
+            .chars()
+            .any(|ch| ch.is_ascii_whitespace() || ch.is_control())
+        || token.is_some_and(|token| token.chars().any(|ch| ch.is_control()))
+    {
+        return Err("invalid HTTP request method, target, or credential header".to_string());
+    }
+    Ok(())
 }
 
 fn exchange_http_sync<S: io::Read + io::Write>(
@@ -1533,30 +1820,81 @@ mod tests {
 
     #[test]
     fn parses_tcp_and_unix_endpoints() {
+        let http_ep = DaemonEndpoint::parse("http://127.0.0.1:7845").unwrap();
         assert_eq!(
-            DaemonEndpoint::parse("http://127.0.0.1:7845").unwrap(),
+            http_ep,
             DaemonEndpoint::Tcp {
                 host: "127.0.0.1".to_string(),
                 port: 7845,
                 base_path: String::new(),
+                tls: false,
             }
         );
         assert_eq!(
-            DaemonEndpoint::parse("http://[::1]:8080/api/").unwrap(),
+            http_ep.events_ws_url().as_deref(),
+            Some("ws://127.0.0.1:7845/v1/events")
+        );
+
+        let ipv6_ep = DaemonEndpoint::parse("http://[::1]:8080/api/").unwrap();
+        assert_eq!(
+            ipv6_ep,
             DaemonEndpoint::Tcp {
                 host: "::1".to_string(),
                 port: 8080,
                 base_path: "/api".to_string(),
+                tls: false,
             }
         );
-        #[cfg(unix)]
+
+        let https_ep = DaemonEndpoint::parse("https://vapor.town/relay/").unwrap();
         assert_eq!(
-            DaemonEndpoint::parse("unix:///tmp/vapord.sock").unwrap(),
-            DaemonEndpoint::Unix {
-                path: PathBuf::from("/tmp/vapord.sock"),
-                base_path: String::new(),
+            https_ep,
+            DaemonEndpoint::Tcp {
+                host: "vapor.town".to_string(),
+                port: 443,
+                base_path: "/relay".to_string(),
+                tls: true,
             }
         );
+        assert_eq!(
+            https_ep.events_ws_url().as_deref(),
+            Some("wss://vapor.town/relay/v1/events")
+        );
+        assert_eq!(https_ep.host_header(), "vapor.town");
+
+        let req_bytes = build_http_request(&https_ep, "GET", "/v1/snapshot", None, Some("tok-abc"));
+        let req_str = String::from_utf8(req_bytes).unwrap();
+        assert!(req_str.contains("Authorization: Bearer tok-abc\r\n"));
+
+        #[cfg(unix)]
+        for path in ["/tmp/vapord.sock", "/tmp/Vapor Support/vapord.sock"] {
+            assert_eq!(
+                DaemonEndpoint::parse(&format!("unix://{path}")).unwrap(),
+                DaemonEndpoint::Unix {
+                    path: PathBuf::from(path),
+                    base_path: String::new(),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn endpoint_credentials_are_origin_bound_and_headers_reject_injection() {
+        let relay = DaemonEndpoint::parse("https://vapor.town").unwrap();
+        assert!(relay.same_origin(&DaemonEndpoint::parse("https://vapor.town/api/relay").unwrap()));
+        assert!(!relay.same_origin(&DaemonEndpoint::parse("https://another.example").unwrap()));
+        assert!(!relay.same_origin(&DaemonEndpoint::parse("http://vapor.town").unwrap()));
+        assert!(!relay.same_origin(&DaemonEndpoint::parse("https://vapor.town:444").unwrap()));
+        for url in [
+            "https://user:secret@vapor.town",
+            "https://vapor.town\r\nInjected:yes",
+            "https://vapor.town#fragment",
+            "https://vapor.town?query",
+        ] {
+            assert!(DaemonEndpoint::parse(url).is_err());
+        }
+        assert!(validate_http_request("GET", "/v1/tasks", Some("token\r\nInjected:yes")).is_err());
+        assert!(validate_http_request("GET", "/v1/tasks\r\nInjected:yes", None).is_err());
     }
 
     #[test]
@@ -1603,7 +1941,7 @@ mod tests {
     #[tokio::test]
     async fn http_exchange_round_trips_over_duplex_stream() {
         let ep = DaemonEndpoint::parse("http://127.0.0.1:7845").unwrap();
-        let req_bytes = build_http_request(&ep, "GET", "/v1/snapshot", None);
+        let req_bytes = build_http_request(&ep, "GET", "/v1/snapshot", None, None);
 
         let snap = PoolSnapshot {
             generated_at_secs: 100,
