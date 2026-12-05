@@ -115,6 +115,10 @@ pub struct VtScreen {
     osc_buf: Vec<u8>,
     osc_overflow: bool,
     status_frames: VecDeque<StatusFrame>,
+    /// The child is inside a synchronized update (DEC private mode 2026).
+    synchronized: bool,
+    /// The screen epoch right after the last change of width, until something is drawn.
+    resize_epoch: Option<u64>,
     /// Monotonically incremented whenever the visible screen changes.
     pub screen_epoch: u64,
 }
@@ -145,6 +149,8 @@ impl VtScreen {
             osc_buf: Vec::new(),
             osc_overflow: false,
             status_frames: VecDeque::new(),
+            synchronized: false,
+            resize_epoch: None,
             screen_epoch: 0,
         }
     }
@@ -166,6 +172,9 @@ impl VtScreen {
         if rows == self.rows && cols == self.cols {
             return;
         }
+        // A new width cuts or pads the rows the child drew for the old one. A new height
+        // alone keeps every row whole, and leaves rows that were already cut unread.
+        let undrawn = cols != self.cols || !self.drawn_since_resize();
 
         if cols != self.cols {
             for row in &mut self.grid {
@@ -194,6 +203,26 @@ impl VtScreen {
         self.cursor_col = self.cursor_col.min(self.cols - 1);
         self.wrap_pending = false;
         self.bump_epoch();
+        if undrawn {
+            self.resize_epoch = Some(self.screen_epoch);
+        }
+    }
+
+    /// Whether the child has changed the visible screen since the terminal's width last
+    /// changed. Until it has, the grid holds rows cut or padded to the new width, not rows
+    /// the child drew for it.
+    #[must_use]
+    pub fn drawn_since_resize(&self) -> bool {
+        self.resize_epoch != Some(self.screen_epoch)
+    }
+
+    /// Whether the bytes fed so far end between frames: outside a synchronized update (DEC
+    /// private mode 2026), outside an escape sequence and at a whole character. A screen
+    /// read at any other moment may be half drawn. More output can always start another
+    /// frame.
+    #[must_use]
+    pub fn frame_complete(&self) -> bool {
+        !self.synchronized && self.state == ParserState::Ground && self.utf8_len == 0
     }
 
     /// Returns the number of visible rows.
@@ -508,8 +537,20 @@ impl VtScreen {
     }
 
     fn dispatch_csi(&mut self, final_byte: u8) {
-        // Ignore private-mode CSI sequences (e.g. ?25h, ?1049h, ?2004h).
-        if self.csi.private_prefix.is_some() {
+        // Private-mode CSI sequences (e.g. ?25h, ?1049h, ?2004h) draw nothing. Mode 2026
+        // brackets one redraw, which tells a reader when a frame is whole.
+        if let Some(prefix) = self.csi.private_prefix {
+            if prefix == b'?'
+                && matches!(final_byte, b'h' | b'l')
+                && self
+                    .csi
+                    .params
+                    .iter()
+                    .take(self.csi.param_count)
+                    .any(|param| *param == 2026)
+            {
+                self.synchronized = final_byte == b'h';
+            }
             return;
         }
 
@@ -848,6 +889,71 @@ mod tests {
 
         s.feed(b"\x1b[2J");
         assert_eq!(s.visible_lines(), vec!["", "", ""]);
+    }
+
+    #[test]
+    fn a_frame_is_whole_between_synchronized_updates_and_sequences() {
+        let mut s = VtScreen::new(3, 10, 0);
+        assert!(s.frame_complete());
+        s.feed(b"abc");
+        assert!(s.frame_complete());
+        // DEC private mode 2026 brackets one redraw. Toggling it draws nothing.
+        let epoch = s.screen_epoch;
+        s.feed(b"\x1b[?2026h");
+        assert!(!s.frame_complete());
+        s.feed(b"def\r\n");
+        assert!(!s.frame_complete());
+        s.feed(b"\x1b[?25l\x1b[?2026$p");
+        assert!(
+            !s.frame_complete(),
+            "other modes and a query change nothing"
+        );
+        s.feed(b"\x1b[?2026l");
+        assert!(s.frame_complete());
+        assert_eq!(s.visible_lines(), vec!["abcdef", "", ""]);
+        s.feed(b"\x1b[?25;2026h\x1b[?2026l");
+        assert!(s.frame_complete(), "listed with other modes");
+        assert_eq!(s.screen_epoch, epoch + 3);
+        // Without the private prefix it is another sequence.
+        s.feed(b"\x1b[2026h");
+        assert!(s.frame_complete());
+        // An unfinished escape sequence, string or character is not a whole frame.
+        for partial in [
+            &b"\x1b"[..],
+            b"\x1b[12",
+            b"\x1b]0;title",
+            b"\x1bPq",
+            b"\xe2\x9d",
+        ] {
+            let mut s = VtScreen::new(3, 10, 0);
+            s.feed(partial);
+            assert!(!s.frame_complete(), "{partial:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_width_is_undrawn_until_the_screen_changes() {
+        let mut s = VtScreen::new(3, 10, 4);
+        assert!(s.drawn_since_resize());
+        s.feed(b"hello");
+        s.resize(3, 10);
+        assert!(s.drawn_since_resize(), "the same size");
+        // Rows are kept whole when only the height changes.
+        s.resize(5, 10);
+        assert!(s.drawn_since_resize());
+        s.resize(5, 4);
+        assert!(!s.drawn_since_resize());
+        assert_eq!(s.visible_lines()[0], "hell");
+        // Nothing visible changed: a mode, a cursor move, the same text again.
+        s.feed(b"\x1b[?25h\x1b[1;1Hhell");
+        assert!(!s.drawn_since_resize());
+        // Another height keeps the cut rows unread, and so does growing back.
+        s.resize(4, 4);
+        assert!(!s.drawn_since_resize());
+        s.resize(4, 10);
+        assert!(!s.drawn_since_resize());
+        s.feed(b"\x1b[1;1HHello");
+        assert!(s.drawn_since_resize());
     }
 
     #[test]

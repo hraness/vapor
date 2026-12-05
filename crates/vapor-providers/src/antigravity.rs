@@ -28,7 +28,7 @@ pub const WEEKLY_WINDOW_SECS: u64 = 7 * 24 * 60 * 60;
 
 const MAX_CONTINUATION_TAIL_CHARS: usize = 4_000;
 
-const QUOTA_ERROR_PATTERNS: &[&str] = &[
+pub(crate) const QUOTA_ERROR_PATTERNS: &[&str] = &[
     "quota exceeded",
     "quota for this model",
     "exhausted your quota",
@@ -38,7 +38,7 @@ const QUOTA_ERROR_PATTERNS: &[&str] = &[
     "resource_exhausted (code 429)",
 ];
 
-const TRANSIENT_ERROR_PATTERNS: &[&str] = &[
+pub(crate) const TRANSIENT_ERROR_PATTERNS: &[&str] = &[
     "the stream was interrupted.",
     "unavailable (code 503)",
     "internal (code 500)",
@@ -472,7 +472,7 @@ fn parse_timestamp_value(val: &Value) -> Option<u64> {
 }
 
 /// Zero-dependency RFC 3339 timestamp parser (`YYYY-MM-DDTHH:MM:SS[.fff](Z|+HH:MM|-HH:MM)`).
-fn parse_rfc3339_to_unix_secs(input: &str) -> Option<u64> {
+pub(crate) fn parse_rfc3339_to_unix_secs(input: &str) -> Option<u64> {
     let bytes = input.as_bytes();
     if bytes.len() < 20 {
         return None;

@@ -12,8 +12,12 @@ mod unix_e2e {
     use vapor::client::LocalPoolStore;
     use vapor::swap::{PtySessionRunner, RunnerConfig};
     use vapor_proto::{
-        AccountId, AccountReadiness, AccountRecord, ProviderKind, SessionId, SwapEpoch,
+        AccountId, AccountReadiness, AccountRecord, AttentionKind, PoolEvent, ProviderKind,
+        SessionActivity, SessionId, SwapEpoch,
     };
+    use vapor_providers::claude::slug_for_cwd;
+    use vapor_providers::interrupted::CONTINUE_PROMPT;
+    use vapor_vt::samples;
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -23,6 +27,46 @@ mod unix_e2e {
             std::env::temp_dir().join(format!("vapor-e2e-{label}-{}-{seq}", std::process::id()));
         fs::create_dir_all(&dir).expect("create temp dir");
         dir
+    }
+
+    /// Writes a whole screen frame to a file a mock CLI can `cat`, and returns its path.
+    fn frame_file(dir: &Path, name: &str, frame: &str) -> String {
+        let path = dir.join(format!("{name}.frame"));
+        fs::write(&path, frame).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// Claude Code's folder question about `folder`, with the pointer on the given choice.
+    fn claude_folder_question(folder: &str, pointer_on_accept: bool) -> String {
+        let frame = samples::CLAUDE_FOLDER_QUESTION.replace(samples::FOLDER, folder);
+        assert!(frame.contains(folder));
+        if pointer_on_accept {
+            let moved = frame
+                .replace(" ❯ No, exit", "   No, exit")
+                .replace("   Yes, I trust this folder", " ❯ Yes, I trust this folder");
+            assert_ne!(moved, frame);
+            moved
+        } else {
+            frame
+        }
+    }
+
+    /// A mock Claude Code that asks the folder question the way the real client does: the
+    /// pointer starts on "No, exit" and moves only when an arrow key arrives. It records the
+    /// exact keys it was sent, then runs `after`.
+    fn folder_question_script(dir: &Path, folder: &str, after: &str) -> String {
+        let on_no = frame_file(dir, "question-no", &claude_folder_question(folder, false));
+        let on_yes = frame_file(dir, "question-yes", &claude_folder_question(folder, true));
+        format!(
+            "#!/bin/sh\n\
+             stty -icanon -echo\n\
+             cat '{on_no}'\n\
+             k1=$(dd bs=1 count=3 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+             cat '{on_yes}'\n\
+             k2=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+             stty icanon\n\
+             {after}\n"
+        )
     }
 
     fn write_executable_script(path: &Path, body: &str) {
@@ -79,19 +123,23 @@ mod unix_e2e {
         let script_a = dir.join("mock_claude_a.sh");
         write_executable_script(
             &script_a,
-            "#!/bin/sh\n\
-             printf \"You've hit your usage limit\\r\\n\"\n\
-             sleep 30\n",
+            &format!(
+                "#!/bin/sh\ncat '{}'\nsleep 30\n",
+                frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU)
+            ),
         );
 
         let script_b = dir.join("mock_claude_b.sh");
         write_executable_script(
             &script_b,
-            "#!/bin/sh\n\
-             printf \"> \"\n\
-             IFS= read -r line\n\
-             printf \"RECEIVED_HANDOFF: %s\\r\\n\" \"$line\"\n\
-             exit 0\n",
+            &format!(
+                "#!/bin/sh\n\
+                 cat '{}'\n\
+                 IFS= read -r line\n\
+                 printf \"\\033[2J\\033[HRECEIVED_HANDOFF: %s\\r\\n\" \"$line\"\n\
+                 exit 0\n",
+                frame_file(&dir, "idle", samples::CLAUDE_IDLE)
+            ),
         );
 
         let store = LocalPoolStore::in_memory();
@@ -184,35 +232,60 @@ mod unix_e2e {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Collects the lifecycle events a runner emits.
+    fn event_log() -> (
+        Arc<Mutex<Vec<PoolEvent>>>,
+        impl Fn(PoolEvent) + Send + Sync + 'static,
+    ) {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&log);
+        (log, move |event| sink.lock().unwrap().push(event))
+    }
+
+    fn needs_you_kinds(events: &[PoolEvent]) -> Vec<AttentionKind> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                PoolEvent::SessionStatus {
+                    activity: SessionActivity::NeedsYou,
+                    attention: Some(attention),
+                    ..
+                } => Some(attention.kind),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Regression: the replacement's folder question used to be answered with a blind Enter.
+    /// Claude Code opens that question with the pointer on "No, exit", so Enter declined it.
     #[test]
-    fn real_pty_auto_accepts_folder_trust_dialog_on_replacement() {
+    fn real_pty_answers_the_replacements_folder_question_with_arrow_then_enter() {
         let dir = unique_temp_dir("trust-dialog");
         let cfg_a = dir.join("cfg-a");
         let cfg_b = dir.join("cfg-b");
         let handoff_dir = dir.join("handoffs");
         fs::create_dir_all(&cfg_a).unwrap();
         fs::create_dir_all(&cfg_b).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
 
         let script_a = dir.join("mock_claude_a.sh");
         write_executable_script(
             &script_a,
-            "#!/bin/sh\n\
-             printf \"You've hit your usage limit\\r\\n\"\n\
-             sleep 30\n",
+            &format!(
+                "#!/bin/sh\ncat '{}'\nsleep 30\n",
+                frame_file(&dir, "limit", samples::CLAUDE_LIMIT_MENU)
+            ),
         );
 
-        // Account B first shows Claude's FolderTrustDialog, waits for 'y', then prints "> ".
         let script_b = dir.join("mock_claude_b_trust.sh");
-        write_executable_script(
-            &script_b,
-            "#!/bin/sh\n\
-             printf \"Do you trust the files in this folder?\\r\\n1. Yes, proceed\\r\\n\"\n\
-             IFS= read -r trust_ans\n\
-             printf \"\\033[2J\\033[H> \"\n\
+        let after = format!(
+            "cat '{}'\n\
              IFS= read -r line\n\
-             printf \"TRUST=%s RECEIVED_HANDOFF: %s\\r\\n\" \"$trust_ans\" \"$line\"\n\
-             exit 0\n",
+             printf \"\\033[2J\\033[HKEYS=%s,%s RECEIVED_HANDOFF: %s\\r\\n\" \"$k1\" \"$k2\" \"$line\"\n\
+             exit 0",
+            frame_file(&dir, "idle", samples::CLAUDE_IDLE)
         );
+        write_executable_script(&script_b, &folder_question_script(&dir, &cwd, &after));
 
         let store = LocalPoolStore::in_memory();
         store
@@ -222,10 +295,11 @@ mod unix_e2e {
             .upsert_account(make_claude_account("claude:b", "Account B", &cfg_b))
             .unwrap();
 
-        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
         config.session_id = SessionId("e2e-trust-1".to_string());
         config.handoff_dir = handoff_dir;
         config.admission_timeout = Duration::from_secs(10);
+        config.cols = 200;
 
         let script_a_str = script_a.to_string_lossy().into_owned();
         let script_b_str = script_b.to_string_lossy().into_owned();
@@ -243,14 +317,245 @@ mod unix_e2e {
 
         let outcome = runner
             .run_with_writer(host_out.clone(), None)
-            .expect("PtySessionRunner should auto-trust and swap cleanly");
+            .expect("PtySessionRunner should answer the question and swap cleanly");
         let captured = host_out.as_string();
 
         assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
         assert_eq!(outcome.swap_epoch, SwapEpoch(1));
+        // Down arrow, then Enter (which the terminal delivers as a newline).
         assert!(
-            captured.contains("TRUST=y RECEIVED_HANDOFF:"),
-            "expected auto-trust + handoff in output:\n{captured}"
+            captured.contains("KEYS=1b5b42,0a RECEIVED_HANDOFF:"),
+            "expected arrow then Enter, then the handoff:\n{captured}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_pty_answers_the_launch_folder_question_for_its_own_folder() {
+        let dir = unique_temp_dir("launch-question");
+        let cfg = dir.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        let script = dir.join("mock_claude.sh");
+        let after = format!(
+            "cat '{}'\nprintf \"\\033[2J\\033[HKEYS=%s,%s\\r\\n\" \"$k1\" \"$k2\"\nexit 0",
+            frame_file(&dir, "idle", samples::CLAUDE_IDLE)
+        );
+        write_executable_script(&script, &folder_question_script(&dir, &cwd, &after));
+
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+        config.session_id = SessionId("e2e-launch-1".to_string());
+        config.cols = 200;
+
+        let script_str = script.to_string_lossy().into_owned();
+        let (events, sink) = event_log();
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script_str.clone();
+                spec
+            })
+            .with_event_callback(sink)
+            .run_with_writer(host_out.clone(), None)
+            .expect("session should run");
+        let captured = host_out.as_string();
+
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert!(captured.contains("KEYS=1b5b42,0a"), "captured:\n{captured}");
+        // A question the wrapper answers itself never asks for the person.
+        assert_eq!(needs_you_kinds(&events.lock().unwrap()), Vec::new());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_pty_leaves_a_question_about_another_folder_and_reports_it_needs_you() {
+        let dir = unique_temp_dir("other-folder");
+        let cfg = dir.join("cfg");
+        fs::create_dir_all(&cfg).unwrap();
+
+        // The question names a folder the session was not started in. The mock waits 1.4 s
+        // for a key (a timed read) and reports any it gets.
+        let script = dir.join("mock_claude.sh");
+        let question = frame_file(
+            &dir,
+            "question",
+            &claude_folder_question("/srv/somewhere-else", false),
+        );
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 stty -icanon -echo min 0 time 14\n\
+                 cat '{question}'\n\
+                 keys=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                 printf \"\\033[2J\\033[HDONE keys=[%s]\\r\\n\" \"$keys\"\n\
+                 exit 0\n"
+            ),
+        );
+
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, dir.to_string_lossy().as_ref());
+        config.session_id = SessionId("e2e-other-1".to_string());
+        config.cols = 200;
+
+        let script_str = script.to_string_lossy().into_owned();
+        let (events, sink) = event_log();
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script_str.clone();
+                spec
+            })
+            .with_event_callback(sink)
+            .run_with_writer(host_out.clone(), None)
+            .expect("session should run");
+        let captured = host_out.as_string();
+
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert!(
+            captured.contains("DONE keys=[]"),
+            "no key may be sent for another folder:\n{captured}"
+        );
+        assert_eq!(
+            needs_you_kinds(&events.lock().unwrap()),
+            vec![AttentionKind::Permission],
+            "the unanswered question is reported once"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_pty_continues_a_turn_that_failed_transiently_and_only_once() {
+        let dir = unique_temp_dir("auto-continue");
+        let cfg = dir.join("cfg");
+        let cwd = dir.to_string_lossy().into_owned();
+        let project = cfg.join("projects").join(slug_for_cwd(&cwd));
+        fs::create_dir_all(&project).unwrap();
+        let transcript = project.join("conversation.jsonl");
+
+        // Runs a turn, records an API failure the client marks as transient, and returns to
+        // an empty prompt. Whatever is then typed at the prompt is echoed back.
+        let script = dir.join("mock_claude.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 cat '{working}'\n\
+                 sleep 1.1\n\
+                 now=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\n\
+                 printf '{{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit\",\"apiError\":null,\"apiErrorStatus\":429,\"apiErrorIsTransient\":true,\"sessionId\":\"s\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"API Error\"}}]}}}}\\n' \"$now\" > '{transcript}'\n\
+                 cat '{idle}'\n\
+                 IFS= read -r line\n\
+                 printf '{{\"type\":\"user\",\"sessionId\":\"s\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"user\",\"content\":\"go on\"}}}}\\n' \"$now\" >> '{transcript}'\n\
+                 printf \"\\033[2J\\033[HTYPED: %s\\r\\n\" \"$line\"\n\
+                 cat '{idle}'\n\
+                 sleep 0.8\n\
+                 exit 0\n",
+                working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
+                idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+                transcript = transcript.to_string_lossy(),
+            ),
+        );
+
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+        config.session_id = SessionId("e2e-continue-1".to_string());
+        config.continue_policy.first_wait_ms = 0;
+        config.continue_idle_settle = Duration::from_millis(150);
+
+        let script_str = script.to_string_lossy().into_owned();
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script_str.clone();
+                spec
+            })
+            .run_with_writer(host_out.clone(), None)
+            .expect("session should run");
+        let captured = host_out.as_string();
+
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert!(
+            captured.contains(&format!("TYPED: {CONTINUE_PROMPT}")),
+            "the interrupted turn should be continued:\n{captured}"
+        );
+        assert_eq!(
+            captured.matches("TYPED:").count(),
+            1,
+            "one failure is continued once:\n{captured}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_pty_types_nothing_when_auto_continue_is_off() {
+        let dir = unique_temp_dir("auto-continue-off");
+        let cfg = dir.join("cfg");
+        let cwd = dir.to_string_lossy().into_owned();
+        let project = cfg.join("projects").join(slug_for_cwd(&cwd));
+        fs::create_dir_all(&project).unwrap();
+        let transcript = project.join("conversation.jsonl");
+
+        let script = dir.join("mock_claude.sh");
+        write_executable_script(
+            &script,
+            &format!(
+                "#!/bin/sh\n\
+                 cat '{working}'\n\
+                 sleep 1.1\n\
+                 now=$(date -u +%Y-%m-%dT%H:%M:%S.000Z)\n\
+                 printf '{{\"type\":\"assistant\",\"isApiErrorMessage\":true,\"error\":\"rate_limit\",\"apiError\":null,\"apiErrorStatus\":429,\"apiErrorIsTransient\":true,\"sessionId\":\"s\",\"timestamp\":\"%s\",\"message\":{{\"role\":\"assistant\",\"content\":[{{\"type\":\"text\",\"text\":\"API Error\"}}]}}}}\\n' \"$now\" > '{transcript}'\n\
+                 stty -icanon -echo min 0 time 7\n\
+                 cat '{idle}'\n\
+                 keys=$(dd bs=1 count=1 2>/dev/null | od -An -tx1 | tr -d ' \\n')\n\
+                 printf \"\\033[2J\\033[HDONE keys=[%s]\\r\\n\" \"$keys\"\n\
+                 exit 0\n",
+                working = frame_file(&dir, "working", samples::CLAUDE_WORKING),
+                idle = frame_file(&dir, "idle", samples::CLAUDE_IDLE),
+                transcript = transcript.to_string_lossy(),
+            ),
+        );
+
+        let store = LocalPoolStore::in_memory();
+        store
+            .upsert_account(make_claude_account("claude:a", "Account A", &cfg))
+            .unwrap();
+        let mut config = RunnerConfig::new(ProviderKind::Claude, cwd);
+        config.session_id = SessionId("e2e-continue-off".to_string());
+        config.continue_policy.first_wait_ms = 0;
+        config.continue_idle_settle = Duration::from_millis(150);
+        config.auto_continue = false;
+
+        let script_str = script.to_string_lossy().into_owned();
+        let host_out = SharedBuf::default();
+        let outcome = PtySessionRunner::new(config, store)
+            .with_spawn_customizer(move |_, mut spec| {
+                spec.program = script_str.clone();
+                spec
+            })
+            .run_with_writer(host_out.clone(), None)
+            .expect("session should run");
+        let captured = host_out.as_string();
+
+        assert_eq!(outcome.exit_code, 0, "captured:\n{captured}");
+        assert!(
+            captured.contains("DONE keys=[]"),
+            "nothing may be typed with auto-continue off:\n{captured}"
         );
 
         let _ = fs::remove_dir_all(&dir);
