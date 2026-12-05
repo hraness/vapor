@@ -1377,9 +1377,9 @@ async fn run_hook_process_with_timeout(
     let mut command = Command::new(resolve_program(program, plugin_dir));
     command
         .args(args)
+        .envs(env.iter().map(|(name, value)| (name, value)))
         .env_remove("VAPOR_RELAY_TOKEN")
         .env_remove("VAPOR_AUTH_TOKEN")
-        .envs(env.iter().map(|(name, value)| (name, value)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -2426,6 +2426,37 @@ with socket.socket(socket.AF_UNIX) as connection:
     async fn plugin_processes_do_not_inherit_daemon_auth_or_relay_tokens() {
         use std::os::unix::fs::PermissionsExt;
 
+        if std::env::var_os("VAPOR_TEST_SCRUB_SUBPROC").is_none() {
+            let exe = std::env::current_exe().expect("current test binary");
+            let out = std::process::Command::new(exe)
+                .args([
+                    "--exact",
+                    "plugins::tests::plugin_processes_do_not_inherit_daemon_auth_or_relay_tokens",
+                    "--nocapture",
+                ])
+                .env("VAPOR_TEST_SCRUB_SUBPROC", "1")
+                .env("VAPOR_RELAY_TOKEN", "secret-relay-token")
+                .env("VAPOR_AUTH_TOKEN", "secret-auth-token")
+                .output()
+                .expect("spawn child test process");
+            assert!(
+                out.status.success(),
+                "subproc test failed:\nstdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        }
+
+        assert_eq!(
+            std::env::var("VAPOR_RELAY_TOKEN").as_deref(),
+            Ok("secret-relay-token")
+        );
+        assert_eq!(
+            std::env::var("VAPOR_AUTH_TOKEN").as_deref(),
+            Ok("secret-auth-token")
+        );
+
         let tmp = TempDir::new("scrub-secrets");
         let plugin_dir = tmp.path().join("env-check");
         std::fs::create_dir_all(&plugin_dir).unwrap();
@@ -2453,12 +2484,6 @@ with socket.socket(socket.AF_UNIX) as connection:
         )
         .unwrap();
 
-        // Set in process env temporarily inside this test, then restore.
-        // SAFETY: test-only env check; restored immediately after spawning the child.
-        unsafe {
-            std::env::set_var("VAPOR_RELAY_TOKEN", "secret-relay-token");
-            std::env::set_var("VAPOR_AUTH_TOKEN", "secret-auth-token");
-        }
         let res = run_hook_process_with_timeout(
             &manifest,
             "{}",
@@ -2466,10 +2491,6 @@ with socket.socket(socket.AF_UNIX) as connection:
             &[("VAPOR_EVENT".to_string(), "name_task".to_string())],
         )
         .await;
-        unsafe {
-            std::env::remove_var("VAPOR_RELAY_TOKEN");
-            std::env::remove_var("VAPOR_AUTH_TOKEN");
-        }
         assert!(res.is_ok(), "{}", res.err().unwrap_or_default());
         let seen = std::fs::read_to_string(&dump).unwrap();
         assert_eq!(seen.trim(), "relay=|auth=");

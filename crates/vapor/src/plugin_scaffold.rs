@@ -201,7 +201,7 @@ pub fn validate_events(events: &[String]) -> Result<(), String> {
 pub fn validate_capability(capability: &str) -> Result<(), String> {
     let valid = matches!(
         capability,
-        "name_task" | "route_dispatch" | "select_account" | "claim_reset"
+        "name_task" | "route_dispatch" | "select_account"
     ) || capability
         .strip_prefix("claim_reset:")
         .is_some_and(|provider| validate_plugin_name(provider).is_ok());
@@ -499,6 +499,7 @@ mod tests {
         for bad in [
             "",
             "task_name",
+            "claim_reset",
             "claim_reset:",
             "claim_reset:../x",
             "name_task\"\ncommand = [\"/bin/sh",
