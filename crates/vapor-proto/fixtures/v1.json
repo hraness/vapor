@@ -305,6 +305,16 @@
       "cwd": "/Users/dev/src/vapor",
       "started_at_secs": 1765000000
     },
+    "session_status": {
+      "type": "session_status",
+      "session_id": "sess-01",
+      "activity": "needs_you",
+      "attention": {
+        "kind": "permission",
+        "message": "Allow Bash: cargo test --workspace",
+        "since_secs": 1765000118
+      }
+    },
     "snapshot": {
       "type": "snapshot",
       "generated_at_secs": 1765000120,

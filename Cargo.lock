@@ -1661,8 +1661,9 @@ checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
 
 [[package]]
 name = "vapor"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
+ "libc",
  "portable-pty",
  "rustls",
  "rustls-pki-types",
@@ -1680,7 +1681,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-core"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "proptest",
  "serde",
@@ -1690,7 +1691,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-proto"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1698,7 +1699,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-providers"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "proptest",
  "rand 0.9.5",
@@ -1711,7 +1712,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-sim"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "crossterm",
  "rand 0.9.5",
@@ -1727,7 +1728,7 @@ dependencies = [
 
 [[package]]
 name = "vapor-tui"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "base64",
  "crossterm",
@@ -1742,14 +1743,14 @@ dependencies = [
 
 [[package]]
 name = "vapor-vt"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "vapord"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "axum",
  "futures-util",

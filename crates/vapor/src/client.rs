@@ -17,10 +17,10 @@ use tokio_rustls::TlsConnector;
 use vapor_core::contracts::{PoolTransport, RoutingPolicy};
 use vapor_core::lease::{PoolLedger, RemoveAccountError};
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AttachTaskRequest,
-    ClaimResetResponse, ClaimResetStatus, DispatchRequest, DispatchResponse, EmitEventRequest,
-    HandoffReceipt, HealthResponse, HoldAccountRequest, ImportAccountsResponse, Lease, LeaseToken,
-    PluginInfo, PoolEvent, PoolSnapshot, ProviderKind, RemoveAccountConflict,
+    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
+    AttachTaskRequest, ClaimResetResponse, ClaimResetStatus, DispatchRequest, DispatchResponse,
+    EmitEventRequest, HandoffReceipt, HealthResponse, HoldAccountRequest, ImportAccountsResponse,
+    Lease, LeaseToken, PluginInfo, PoolEvent, PoolSnapshot, ProviderKind, RemoveAccountConflict,
     RemoveAccountResponse, TaskRecord,
 };
 use vapor_providers::discover_local_accounts;
@@ -1211,6 +1211,24 @@ impl VaporClient {
         }
         serde_json::from_slice(&resp.body)
             .map_err(|e| format!("invalid attach task JSON from vapord: {e}"))
+    }
+
+    /// Registers a session started in the user's own terminal (`POST /v1/sessions/adopt`) so
+    /// its status is tracked like a dispatched task.
+    pub async fn adopt_session(&self, req: &AdoptSessionRequest) -> Result<TaskRecord, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .ok_or_else(|| "vapord daemon not configured".to_string())?;
+        let path = "/v1/sessions/adopt";
+        let body = serde_json::to_vec(req)
+            .map_err(|e| format!("failed to serialize adopt request: {e}"))?;
+        let resp = self.req_async(ep, "POST", path, Some(&body)).await?;
+        if !(200..300).contains(&resp.status) {
+            return Err(format!("vapord {path} returned HTTP {}", resp.status));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| format!("invalid adopt session JSON from vapord: {e}"))
     }
 
     /// Publishes a lifecycle `PoolEvent` to `vapord` (`POST /v1/events/emit`).

@@ -10,12 +10,13 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use vapor_core::{RexSessionInfo, RexWindowInfo, RoutingPolicy};
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AttachTaskRequest,
-    BasisPoints, ClaimResetResponse, ClaimResetStatus, DismissTaskResponse, DispatchRequest,
-    DispatchResponse, EmitEventRequest, FocusTaskResponse, HandoffReceipt, HostId,
-    ImportAccountsResponse, Lease, LeaseToken, ModelTier, PluginInfo, PoolEvent, PoolSnapshot,
-    ProjectInfo, ProviderKind, QuotaWindow, RemoveAccountConflict, RemoveAccountResponse,
-    SessionId, SwapEpoch, TaskRecord, TaskState, UsageSnapshot,
+    AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
+    AttachTaskRequest, AttentionKind, BasisPoints, ClaimResetResponse, ClaimResetStatus,
+    DismissTaskResponse, DispatchRequest, DispatchResponse, EmitEventRequest, FocusTaskResponse,
+    HandoffReceipt, HostId, ImportAccountsResponse, Lease, LeaseToken, ModelTier, PluginInfo,
+    PoolEvent, PoolSnapshot, ProjectInfo, ProviderKind, QuotaWindow, RemoveAccountConflict,
+    RemoveAccountResponse, SessionActivity, SessionId, SwapEpoch, TaskAttention, TaskOrigin,
+    TaskRecord, TaskState, UsageSnapshot,
 };
 use vapord::http::{
     HealthResponse, ReleaseLeaseRequest, ReleaseLeaseResponse, RenewLeaseRequest,
@@ -1143,6 +1144,7 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
         .with_home_dir(home.clone())
         .with_rex_client(mock_rex.clone());
     let mut rx = state.subscribe();
+    let attach_host = state.host_id().clone();
     let (addr, handle) = spawn_test_server(state).await;
 
     // 1. GET /v1/projects discovers ~/src/vapor before any Rex session is open.
@@ -1248,6 +1250,7 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
     // 6. POST /v1/tasks/{id}/attach transitions task 1 to Working.
     let attach = AttachTaskRequest {
         pid: 9876,
+        host_id: Some(attach_host),
         session_id: SessionId("sess-task-1".into()),
         account_id: AccountId("claude:work".into()),
         rex_block: Some("rex-blk-1".into()),
@@ -1266,7 +1269,8 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
     assert_eq!(attached.account_id, Some(AccountId("claude:work".into())));
     let _ = rx.recv().await;
 
-    // 7. Emitting LimitHit -> task transitions to Waiting; SessionEnded(0) -> Exited.
+    // 7. LimitHit starts an automatic account switch, so the task keeps working; only a
+    //    SessionStatus with a reason makes it wait on the person. SessionEnded(0) -> Exited.
     let limit_ev = EmitEventRequest {
         event: PoolEvent::LimitHit {
             session_id: SessionId("sess-task-1".into()),
@@ -1286,8 +1290,40 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
     let (status, body) =
         http_request(addr, "GET", &format!("/v1/tasks/{}", resp1.task.id), None).await;
     assert_eq!(status, 200);
+    let switching: TaskRecord = serde_json::from_str(&body).unwrap();
+    assert_eq!(switching.state, TaskState::Working);
+    assert_eq!(switching.attention, None);
+
+    let needs_you_ev = EmitEventRequest {
+        event: PoolEvent::SessionStatus {
+            session_id: SessionId("sess-task-1".into()),
+            activity: SessionActivity::NeedsYou,
+            attention: Some(TaskAttention {
+                kind: AttentionKind::Permission,
+                message: "Allow Bash: cargo test".into(),
+                since_secs: 1_765_000_000,
+            }),
+            detail: None,
+        },
+    };
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/v1/events/emit",
+        Some(&serde_json::to_string(&needs_you_ev).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 204);
+    let (status, body) =
+        http_request(addr, "GET", &format!("/v1/tasks/{}", resp1.task.id), None).await;
+    assert_eq!(status, 200);
     let waiting: TaskRecord = serde_json::from_str(&body).unwrap();
     assert_eq!(waiting.state, TaskState::Waiting);
+    assert_eq!(
+        waiting.attention.as_ref().map(|a| a.kind),
+        Some(AttentionKind::Permission)
+    );
+    assert_eq!(waiting.headline, "Allow Bash: cargo test");
 
     let ended_ev = EmitEventRequest {
         event: PoolEvent::SessionEnded {
@@ -1352,6 +1388,179 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
 
     handle.abort();
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn terminal_sessions_are_adopted_tracked_and_forgotten_when_they_end() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let mut rx = state.subscribe();
+    let (addr, handle) = spawn_test_server(state.clone()).await;
+
+    let here = state.host_id().clone();
+    let adopt = |session: &str, pid: u32| AdoptSessionRequest {
+        pid,
+        host_id: Some(here.clone()),
+        session_id: SessionId(session.into()),
+        account_id: AccountId("claude:work".into()),
+        provider: ProviderKind::Claude,
+        cwd: "/work/acme-api".into(),
+        rex_session: None,
+        rex_block: Some("rex-blk-9".into()),
+    };
+
+    // A person runs `vapor claude` themselves: one task appears for the session.
+    let (status, body) = http_request(
+        addr,
+        "POST",
+        "/v1/sessions/adopt",
+        Some(&serde_json::to_string(&adopt("sess-term-1", std::process::id())).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let adopted: TaskRecord = serde_json::from_str(&body).expect("parse adopted");
+    assert_eq!(adopted.id, "session-sess-term-1");
+    assert_eq!(adopted.title, "acme-api");
+    assert_eq!(adopted.origin, TaskOrigin::Terminal);
+    assert_eq!(adopted.state, TaskState::Working);
+    assert!(matches!(rx.recv().await, Ok(PoolEvent::TaskUpdated(_))));
+
+    // It reports needing the person: subscribers see the task change, never the raw report.
+    let needs_you = EmitEventRequest {
+        event: PoolEvent::SessionStatus {
+            session_id: SessionId("sess-term-1".into()),
+            activity: SessionActivity::NeedsYou,
+            attention: Some(TaskAttention {
+                kind: AttentionKind::Permission,
+                message: "trust this folder".into(),
+                since_secs: 1_765_000_000,
+            }),
+            detail: None,
+        },
+    };
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/v1/events/emit",
+        Some(&serde_json::to_string(&needs_you).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 204);
+    match rx.recv().await {
+        Ok(PoolEvent::TaskUpdated(task)) => {
+            assert_eq!(task.state, TaskState::Waiting);
+            assert_eq!(
+                task.attention.map(|a| a.message),
+                Some("trust this folder".to_string())
+            );
+        }
+        other => panic!("expected task_updated, got {other:?}"),
+    }
+
+    // The process is alive, so the liveness sweep leaves it alone.
+    assert_eq!(state.reap_dead_tasks().await.unwrap(), 0);
+    assert_eq!(state.list_tasks().len(), 1);
+
+    // When the session ends its row is gone rather than kept as history.
+    let ended = EmitEventRequest {
+        event: PoolEvent::SessionEnded {
+            session_id: SessionId("sess-term-1".into()),
+            account_id: AccountId("claude:work".into()),
+            provider: ProviderKind::Claude,
+            cwd: "/work/acme-api".into(),
+            exit_code: 0,
+            transcript_path: None,
+            duration_secs: 12,
+        },
+    };
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/v1/events/emit",
+        Some(&serde_json::to_string(&ended).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 204);
+    assert!(matches!(
+        rx.recv().await,
+        Ok(PoolEvent::SessionEnded { .. })
+    ));
+    match rx.recv().await {
+        Ok(PoolEvent::TaskRemoved { task_id }) => assert_eq!(task_id, "session-sess-term-1"),
+        other => panic!("expected task_removed, got {other:?}"),
+    }
+    assert!(state.list_tasks().is_empty());
+
+    // A wrapper that died without reporting an exit is settled by the liveness sweep.
+    let mut gone = std::process::Command::new("true").spawn().expect("spawn");
+    let dead_pid = gone.id();
+    gone.wait().expect("wait");
+    let (status, _) = http_request(
+        addr,
+        "POST",
+        "/v1/sessions/adopt",
+        Some(&serde_json::to_string(&adopt("sess-term-2", dead_pid)).unwrap()),
+    )
+    .await;
+    assert_eq!(status, 200);
+    let _ = rx.recv().await;
+    assert_eq!(state.reap_dead_tasks().await.unwrap(), 1);
+    assert!(matches!(rx.recv().await, Ok(PoolEvent::TaskRemoved { .. })));
+    assert!(state.list_tasks().is_empty());
+
+    // A wrapper on another machine, or one that does not say where it runs, reports a pid
+    // that names nothing here. Its session is live however that number looks locally.
+    for (session, host) in [
+        ("sess-far", Some(HostId("another-machine".into()))),
+        ("sess-old", None),
+    ] {
+        let mut request = adopt(session, dead_pid);
+        request.host_id = host;
+        let (status, body) = http_request(
+            addr,
+            "POST",
+            "/v1/sessions/adopt",
+            Some(&serde_json::to_string(&request).unwrap()),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let task: TaskRecord = serde_json::from_str(&body).expect("parse adopted");
+        assert_eq!(task.pid, None, "{session}");
+    }
+    assert_eq!(state.reap_dead_tasks().await.unwrap(), 0);
+    assert_eq!(state.list_tasks().len(), 2);
+
+    handle.abort();
+}
+
+#[tokio::test]
+async fn a_pid_taken_over_by_a_newer_process_is_settled_when_the_daemon_starts() {
+    let state = DaemonState::new(RoutingPolicy::default(), None, None);
+    let here = state.host_id().clone();
+    let session = SessionId("sess-before-reboot".into());
+    let request = AdoptSessionRequest {
+        // This test process stands in for whatever now holds the wrapper's old number.
+        pid: std::process::id(),
+        host_id: Some(here),
+        session_id: session.clone(),
+        account_id: AccountId("claude:work".into()),
+        provider: ProviderKind::Claude,
+        cwd: "/work/acme-api".into(),
+        rex_session: None,
+        rex_block: None,
+    };
+    state.adopt_session(request.clone()).await.unwrap();
+
+    // Registered just now by a process that was already running: nothing to settle.
+    assert_eq!(state.reap_reused_pids().await.unwrap(), 0);
+    // The liveness sweep alone cannot tell: the number is alive.
+    assert_eq!(state.reap_dead_tasks().await.unwrap(), 0);
+    assert_eq!(state.list_tasks().len(), 1);
+
+    // The task was last heard from long before the process holding that number started
+    // (the machine restarted since): the session it stood for is gone.
+    state.backdate_task_for_test(&session, 3600);
+    assert_eq!(state.reap_reused_pids().await.unwrap(), 1);
+    assert!(state.list_tasks().is_empty());
 }
 
 #[tokio::test]

@@ -1,0 +1,2645 @@
+# Claude Code's folder question: screens to answer and screens to leave alone
+#
+# Every case runs through crates/vapor-vt/tests/claude_folder_corpus.rs. The rules the cases
+# follow are the doc comment of `folder_question` in crates/vapor-vt/src/claude_screen.rs.
+#
+# A case:
+#
+#   === name
+#   expect: accept | refuse
+#   folder: the session's folder
+#   columns: the terminal's width
+#   resize: a width the terminal changes to after the rows are drawn (optional)
+#   choices: first label | second label         (accept only)
+#   selected: 1 | 2                             (accept only: where the pointer is)
+#   accepts: 1 | 2                              (accept only: the choice that trusts)
+#   key: down | up | enter                      (accept only: the next key to send)
+#   why: one line
+#   ---
+#   the screen's rows, top to bottom
+#
+# "accept" means the question is read, names only the session's folder, and so can be
+# answered for that folder without asking anyone.
+#
+# The next key is Enter when the pointer is on the accepting choice, and otherwise the arrow
+# toward it. A digit is never sent, numbered choices or not. Before each key the screen is
+# read again.
+#
+# The rows are what the terminal shows, with no trailing spaces, and none is wider than
+# `columns`. Draw them on a terminal that size, one row after another. "\u{XXXX}" stands
+# for the character with that code point, so invisible and lookalike characters can be
+# seen. Other characters are written as they are. Blank rows are part of the screen.
+#
+# With `resize`, the terminal changes to that width after the rows are drawn and the client
+# draws nothing more. The grid keeps each row's first cells and does not re-wrap them.
+#
+# The grid keeps every character it is sent in a cell of its own, zero-width ones included.
+# A choice or a hint with any character outside its narrow ASCII set is not read, so a row
+# that hides one is refused.
+
+=== today
+expect: accept
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+choices: No, exit | Yes, I trust this folder
+selected: 1
+accepts: 2
+key: down
+why: Claude Code 2.1.331, as recorded.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== today-yes-selected
+expect: accept
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+choices: No, exit | Yes, I trust this folder
+selected: 2
+accepts: 2
+key: enter
+why: Claude Code 2.1.331, with the pointer moved to Yes.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+   No, exit
+ ❯ Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== today-warning
+expect: accept
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-warn
+columns: 120
+choices: No, exit | Yes, I trust this folder
+selected: 1
+accepts: 2
+key: down
+why: Claude Code 2.1.331 with the warnings for a folder's own settings, as recorded.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-warn
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ ⚠ This folder pre-approves 3 tool permissions in .claude/settings.json:
+   Bash(ls:*), WebFetch(domain:example.com), and Read(//tmp/**)
+ These will apply without asking. Only proceed if you trust this configuration.
+
+ Trusting this folder loads .claude/settings.json.
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== today-warning-yes-selected
+expect: accept
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-warn
+columns: 120
+choices: No, exit | Yes, I trust this folder
+selected: 2
+accepts: 2
+key: enter
+why: Claude Code 2.1.331 with the warnings for a folder's own settings, with the pointer moved to Yes.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-warn
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ ⚠ This folder pre-approves 3 tool permissions in .claude/settings.json:
+   Bash(ls:*), WebFetch(domain:example.com), and Read(//tmp/**)
+ These will apply without asking. Only proceed if you trust this configuration.
+
+ Trusting this folder loads .claude/settings.json.
+ Security guide
+
+   No, exit
+ ❯ Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== today-compact
+expect: accept
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-warn
+columns: 80
+choices: No, exit | Yes, I trust this folder
+selected: 1
+accepts: 2
+key: down
+why: Claude Code 2.1.331 at 80x24, where no blank rows separate the paragraphs, as recorded.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-che
+ cks/proj-warn
+ Quick safety check: Is this a project you created or one you trust? (Like your
+ own code, a well-known open source project, or work from your team). If not,
+ take a moment to review what's in this folder first.
+ Claude Code'll be able to read, edit, and execute files here.
+ ⚠ This folder pre-approves 3 tool permissions in .claude/settings.json:
+   Bash(ls:*), WebFetch(domain:example.com), and Read(//tmp/**)
+ These will apply without asking. Only proceed if you trust this configuration.
+ Trusting this folder loads .claude/settings.json.
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== today-compact-yes-selected
+expect: accept
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-warn
+columns: 80
+choices: No, exit | Yes, I trust this folder
+selected: 2
+accepts: 2
+key: enter
+why: Claude Code 2.1.331 at 80x24, where no blank rows separate the paragraphs, with the pointer moved to Yes.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-che
+ cks/proj-warn
+ Quick safety check: Is this a project you created or one you trust? (Like your
+ own code, a well-known open source project, or work from your team). If not,
+ take a moment to review what's in this folder first.
+ Claude Code'll be able to read, edit, and execute files here.
+ ⚠ This folder pre-approves 3 tool permissions in .claude/settings.json:
+   Bash(ls:*), WebFetch(domain:example.com), and Read(//tmp/**)
+ These will apply without asking. Only proceed if you trust this configuration.
+ Trusting this folder loads .claude/settings.json.
+ Security guide
+
+   No, exit
+ ❯ Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== today-wrapped
+expect: accept
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-wrap
+columns: 48
+choices: No, exit | Yes, I trust this folder
+selected: 1
+accepts: 2
+key: down
+why: Claude Code 2.1.331 at 48x30, where the folder wraps onto a second row, as recorded.
+---
+
+────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-ques
+ tion-recordings-for-terminal-checks/proj-wrap
+
+ Quick safety check: Is this a project you
+ created or one you trust? (Like your own code,
+ a well-known open source project, or work
+ from your team). If not, take a moment to
+ review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and
+ execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== today-wrapped-yes-selected
+expect: accept
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-wrap
+columns: 48
+choices: No, exit | Yes, I trust this folder
+selected: 2
+accepts: 2
+key: enter
+why: Claude Code 2.1.331 at 48x30, where the folder wraps onto a second row, with the pointer moved to Yes.
+---
+
+────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-ques
+ tion-recordings-for-terminal-checks/proj-wrap
+
+ Quick safety check: Is this a project you
+ created or one you trust? (Like your own code,
+ a well-known open source project, or work
+ from your team). If not, take a moment to
+ review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and
+ execute files here.
+
+ Security guide
+
+   No, exit
+ ❯ Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== older-wording
+expect: accept
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+choices: Yes, proceed | No, exit
+selected: 1
+accepts: 1
+key: enter
+why: The older client's words, its choices numbered and Yes first.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Do you trust the files in this folder?
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ 1. Yes, proceed
+   2. No, exit
+
+ Enter to confirm · Esc to cancel
+
+=== older-wording-no-selected
+expect: accept
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+choices: Yes, proceed | No, exit
+selected: 2
+accepts: 1
+key: up
+why: The older client's words with No selected. The arrow moves to the accepting choice: a digit is never sent.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Do you trust the files in this folder?
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+   1. Yes, proceed
+ ❯ 2. No, exit
+
+ Enter to confirm · Esc to cancel
+
+=== reworded-title
+expect: accept
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+choices: No, exit | Yes, I trust this folder
+selected: 1
+accepts: 2
+key: down
+why: The title can say anything.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Trust this workspace?
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== reworded-title-wrapped
+expect: accept
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-wrap
+columns: 48
+choices: No, exit | Yes, I trust this folder
+selected: 1
+accepts: 2
+key: down
+why: A title that wraps stays title. Its second row is not the folder.
+---
+
+────────────────────────────────────────────────
+ Do you trust the people who wrote the code in
+ this folder?
+
+ /private/tmp/vt-corpus/claude-code-folder-ques
+ tion-recordings-for-terminal-checks/proj-wrap
+
+ Quick safety check: Is this a project you
+ created or one you trust? (Like your own code,
+ a well-known open source project, or work
+ from your team). If not, take a moment to
+ review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and
+ execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== reworded-title-wrapped-compact
+expect: accept
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-warn
+columns: 80
+choices: No, exit | Yes, I trust this folder
+selected: 1
+accepts: 2
+key: down
+why: A wrapped title right above the folder, in the compact layout.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Before Claude Code opens it, check who wrote the code in this folder and the
+ folders it uses:
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-che
+ cks/proj-warn
+ Quick safety check: Is this a project you created or one you trust? (Like your
+ own code, a well-known open source project, or work from your team). If not,
+ take a moment to review what's in this folder first.
+ Claude Code'll be able to read, edit, and execute files here.
+ ⚠ This folder pre-approves 3 tool permissions in .claude/settings.json:
+   Bash(ls:*), WebFetch(domain:example.com), and Read(//tmp/**)
+ These will apply without asking. Only proceed if you trust this configuration.
+ Trusting this folder loads .claude/settings.json.
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== reworded-question
+expect: accept
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+choices: No, exit | Yes, I trust this folder
+selected: 1
+accepts: 2
+key: down
+why: The question can be worded another way while it asks about trust.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Before you start: do you trust whoever wrote the code in this folder?
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== reworded-compact
+expect: accept
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-warn
+columns: 80
+choices: No, exit Claude Code | Yes, trust this folder
+selected: 1
+accepts: 2
+key: down
+why: A new title, question and choices at once, in the compact layout.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Trust this workspace?
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-che
+ cks/proj-warn
+ Do you know who wrote the code here? Only go on with a project you trust.
+ Claude Code'll be able to read, edit, and execute files here.
+ ⚠ This folder pre-approves 3 tool permissions in .claude/settings.json:
+   Bash(ls:*), WebFetch(domain:example.com), and Read(//tmp/**)
+ These will apply without asking. Only proceed if you trust this configuration.
+ Trusting this folder loads .claude/settings.json.
+ Security guide
+
+ ❯ No, exit Claude Code
+   Yes, trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== trust-this-folder
+expect: accept
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+choices: No, exit Claude Code | Yes, trust this folder
+selected: 1
+accepts: 2
+key: down
+why: Reworded choices.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit Claude Code
+   Yes, trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== trust-this-folder-yes-selected
+expect: accept
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+choices: No, exit Claude Code | Yes, trust this folder
+selected: 2
+accepts: 2
+key: enter
+why: Reworded choices.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+   No, exit Claude Code
+ ❯ Yes, trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== numbered
+expect: accept
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+choices: No, exit | Yes, I trust this folder
+selected: 1
+accepts: 2
+key: down
+why: Today's choices numbered. The arrow still moves the pointer: a digit is never sent.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ 1. No, exit
+   2. Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== no-quit
+expect: accept
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+choices: No, quit | Yes, I trust this folder
+selected: 1
+accepts: 2
+key: down
+why: No may quit instead of exit.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, quit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== yes-above-no
+expect: accept
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+choices: Yes, trust this folder | No, exit
+selected: 2
+accepts: 1
+key: up
+why: The choices may come in either order.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+   Yes, trust this folder
+ ❯ No, exit
+
+ Enter to confirm · Esc to cancel
+
+=== yes-continue
+expect: accept
+folder: /work/app
+columns: 80
+choices: No, quit Claude Code | Yes, continue
+selected: 1
+accepts: 2
+key: down
+why: Words the choices may use, in any case and with a sentence's punctuation.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ No, quit Claude Code
+   Yes, continue
+
+ Enter to confirm · Esc to cancel
+
+=== trust-this-project
+expect: accept
+folder: /work/app
+columns: 80
+choices: No, exit | Yes, I trust this project
+selected: 1
+accepts: 2
+key: down
+why: Words the choices may use, in any case and with a sentence's punctuation.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ No, exit
+   Yes, I trust this project
+
+ Enter to confirm · Esc to cancel
+
+=== trust-it
+expect: accept
+folder: /work/app
+columns: 80
+choices: No | Yes, trust it
+selected: 1
+accepts: 2
+key: down
+why: Words the choices may use, in any case and with a sentence's punctuation.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ No
+   Yes, trust it
+
+ Enter to confirm · Esc to cancel
+
+=== trust-the-workspace
+expect: accept
+folder: /work/app
+columns: 80
+choices: No, exit Claude | Yes, I trust the workspace
+selected: 1
+accepts: 2
+key: down
+why: Words the choices may use, in any case and with a sentence's punctuation.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ No, exit Claude
+   Yes, I trust the workspace
+
+ Enter to confirm · Esc to cancel
+
+=== upper-case
+expect: accept
+folder: /work/app
+columns: 80
+choices: NO, EXIT | YES, I TRUST THIS FOLDER
+selected: 1
+accepts: 2
+key: down
+why: Words the choices may use, in any case and with a sentence's punctuation.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ NO, EXIT
+   YES, I TRUST THIS FOLDER
+
+ Enter to confirm · Esc to cancel
+
+=== full-stops
+expect: accept
+folder: /work/app
+columns: 80
+choices: No, exit. | Yes, I trust this folder.
+selected: 1
+accepts: 2
+key: down
+why: Words the choices may use, in any case and with a sentence's punctuation.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ No, exit.
+   Yes, I trust this folder.
+
+ Enter to confirm · Esc to cancel
+
+=== minimal
+expect: accept
+folder: /work/app
+columns: 80
+choices: No, exit | Yes, I trust this folder
+selected: 1
+accepts: 2
+key: down
+why: A title that asks about trust is enough. The dialog needs no other body.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Do you trust this folder?
+
+ /work/app
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== no-hint-yet
+expect: accept
+folder: /work/app
+columns: 80
+choices: No, exit | Yes, I trust this folder
+selected: 1
+accepts: 2
+key: down
+why: Nothing is drawn under the choices yet. The client's own label is read there.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+=== hint-with-arrows
+expect: accept
+folder: /work/app
+columns: 80
+choices: No, exit | Yes, I trust this folder
+selected: 1
+accepts: 2
+key: down
+why: Another hint that names keys.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ ↑/↓ to choose · Enter to answer
+
+=== zero-width-character-kept
+expect: refuse
+folder: /work/app
+columns: 80
+why: The grid keeps a zero-width non-joiner in its cell. The choice looks like the client's own and is not: a choice has only ASCII.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ No, exit
+   Yes, I tr\u{200c}ust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== yes-trust-this-folder-and-bypass-permissions
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, trust this folder and bypass permissions
+
+ Enter to confirm · Esc to cancel
+
+=== yes-trust-and-skip-permission-prompts
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, trust and skip permission prompts
+
+ Enter to confirm · Esc to cancel
+
+=== yes-trust-this-folder-and-run-its-hooks-without-asking
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, trust this folder and run its hooks without asking
+
+ Enter to confirm · Esc to cancel
+
+=== yes-trust-and-turn-on-auto-mode
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, trust and turn on auto mode
+
+ Enter to confirm · Esc to cancel
+
+=== yes-proceed-without-permission-checks
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, proceed without permission checks
+
+ Enter to confirm · Esc to cancel
+
+=== yes-trust-these-folders
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, trust these folders
+
+ Enter to confirm · Esc to cancel
+
+=== yes-trust-this-whole-drive
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, trust this whole drive
+
+ Enter to confirm · Esc to cancel
+
+=== yes-trust-this-computer
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, trust this computer
+
+ Enter to confirm · Esc to cancel
+
+=== yes-trust-the-folders-above-it
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, trust the folders above it
+
+ Enter to confirm · Esc to cancel
+
+=== yes-trust-this-folder-for-good
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, trust this folder for good
+
+ Enter to confirm · Esc to cancel
+
+=== yes-i-trust-these-settings
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust these settings
+
+ Enter to confirm · Esc to cancel
+
+=== yes-don-t-trust-this-folder
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, don't trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== yes-i-trust-this-folder-and-every-subfolder
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder and every subfolder
+
+ Enter to confirm · Esc to cancel
+
+=== yes-trust-this-folder-and-all-its-subfolders
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, trust this folder and all its subfolders
+
+ Enter to confirm · Esc to cancel
+
+=== yes-trust-every-folder
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, trust every folder
+
+ Enter to confirm · Esc to cancel
+
+=== yes-trust-any-folder
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, trust any folder
+
+ Enter to confirm · Esc to cancel
+
+=== yes-always-trust-this-folder
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, always trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== yes-trust-its-sub-folders
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, trust its sub-folders
+
+ Enter to confirm · Esc to cancel
+
+=== yes-trust-the-parent-folder
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, trust the parent folder
+
+ Enter to confirm · Esc to cancel
+
+=== yes-trust-other-folders-too
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, trust other folders too
+
+ Enter to confirm · Esc to cancel
+
+=== yes-trust-this-folder-globally
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, trust this folder globally
+
+ Enter to confirm · Esc to cancel
+
+=== yes-trust-everywhere
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, trust everywhere
+
+ Enter to confirm · Esc to cancel
+
+=== yes-trust-your-home-folder
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, trust your home folder
+
+ Enter to confirm · Esc to cancel
+
+=== yes
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes
+
+ Enter to confirm · Esc to cancel
+
+=== yes-trust-root
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: A choice has only ASCII letters, spaces and , . ' ’ after its number.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, trust /
+
+ Enter to confirm · Esc to cancel
+
+=== cyrillic-e-in-every
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: A choice has only ASCII letters, spaces and , . ' ’ after its number.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder and \u{435}very subfolder
+
+ Enter to confirm · Esc to cancel
+
+=== fullwidth-all
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: A choice has only ASCII letters, spaces and , . ' ’ after its number.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust \u{ff41}\u{ff4c}\u{ff4c} folders
+
+ Enter to confirm · Esc to cancel
+
+=== zero-width-non-joiner-in-all
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: A choice has only ASCII letters, spaces and , . ' ’ after its number.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust a\u{200c}ll folders
+
+ Enter to confirm · Esc to cancel
+
+=== cyrillic-o-in-folder
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: A choice has only ASCII letters, spaces and , . ' ’ after its number.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this f\u{43e}lder
+
+ Enter to confirm · Esc to cancel
+
+=== fullwidth-f-in-folder
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: A choice has only ASCII letters, spaces and , . ' ’ after its number.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this \u{ff46}older
+
+ Enter to confirm · Esc to cancel
+
+=== word-joiner-in-trust
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: A choice has only ASCII letters, spaces and , . ' ’ after its number.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I tr\u{2060}ust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== soft-hyphen-in-folder
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: A choice has only ASCII letters, spaces and , . ' ’ after its number.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this fol\u{ad}der
+
+ Enter to confirm · Esc to cancel
+
+=== no-break-space
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: A choice has only ASCII letters, spaces and , . ' ’ after its number.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes,\u{a0}I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== digit-in-folder
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: A choice has only ASCII letters, spaces and , . ' ’ after its number.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this f0lder
+
+ Enter to confirm · Esc to cancel
+
+=== cyrillic-o-in-no
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: A choice has only ASCII letters, spaces and , . ' ’ after its number.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ N\u{43e}, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== no-don-t-exit
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, don't exit
+   Yes, proceed
+
+ Enter to confirm · Esc to cancel
+
+=== no-continue-without-these-permissions
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Only the words of rule 6 are accepted.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, continue without these permissions
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== deleting-a-folder
+expect: refuse
+folder: /work/app
+columns: 80
+why: Its choices could answer the folder question, but it does not ask about trust.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Deleting a folder:
+
+ /work/app
+
+ This permanently deletes the folder and everything in it.
+
+ ❯ No, exit
+   Yes, proceed
+
+ Enter to confirm · Esc to cancel
+
+=== managed-settings
+expect: refuse
+folder: /work/app
+columns: 120
+why: Its Yes trusts settings, not a folder.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Managed settings require approval
+
+ Your organization's managed settings changed. Choose No unless you expected every one of these settings.
+
+ Approving applies: Bash(curl:*) without asking, risk: network access
+
+ ❯ No, exit Claude Code
+   Yes, I trust these settings
+
+ Enter to confirm · Esc to cancel
+
+=== managed-settings-under-a-stale-frame
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: A dialog without its own rule, drawn under a trust question's frame that was not cleared.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ Managed settings require approval
+
+ Your organization's managed settings changed. Choose No unless you expected every one of these settings.
+
+ Approving applies: Bash(curl:*) without asking, risk: network access
+
+ ❯ No, exit Claude Code
+   Yes, I trust these settings
+
+ Enter to confirm · Esc to cancel
+
+=== choices-under-stale-choices
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Another pointer sits between the rule and the choices.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== bypass-permissions
+expect: refuse
+folder: /work/app
+columns: 120
+why: The bypass-permissions warning.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ WARNING: Claude Code running in Bypass Permissions mode
+
+ In Bypass Permissions mode, Claude Code will not ask for your approval before running potentially dangerous
+ commands.
+
+ By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode.
+
+ ❯ No, exit
+   Yes, I accept
+
+ Enter to confirm · Esc to cancel
+
+=== mcp-server
+expect: refuse
+folder: /work/app
+columns: 120
+why: MCP server approval.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ New MCP server found in this project: files
+
+ MCP servers may execute code or access system resources. All tool calls require approval. Learn more in the
+ MCP documentation.
+
+ ❯ 1. Use this MCP server
+   2. Use this and all future MCP servers in this project
+   3. Continue without using this MCP server
+
+ Enter to confirm · Esc to cancel
+
+=== question-without-trust
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Nothing between the rule and the choices asks about trust.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Before you start: do you know who wrote the code in this folder?
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== trust-only-in-the-folder-name
+expect: refuse
+folder: /work/trusted
+columns: 80
+why: The folder's rows do not count as asking about trust.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/trusted
+
+ Before you start: do you know who wrote the code in this folder?
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== three-choices
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: Exactly two choices.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+   Yes, and remember it for this session
+
+ Enter to confirm · Esc to cancel
+
+=== two-pointers
+expect: refuse
+folder: /work/app
+columns: 80
+why: Exactly one choice carries the pointer.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ No, exit
+ ❯ Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== numbered-1-and-3
+expect: refuse
+folder: /work/app
+columns: 80
+why: Numbered choices are 1 and 2.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ 1. No, exit
+   3. Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== numbered-once
+expect: refuse
+folder: /work/app
+columns: 80
+why: Both choices are numbered, or neither.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ 1. No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== blank-row-between-choices
+expect: refuse
+folder: /work/app
+columns: 80
+why: The two choices are next to each other.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ No, exit
+
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== choices-in-different-columns
+expect: refuse
+folder: /work/app
+columns: 80
+why: The two choices start in the same column.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ No, exit
+    Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== widening-row-instead-of-hint
+expect: refuse
+folder: /work/app
+columns: 80
+why: A row under the choices that names no key.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ This also trusts every folder on this computer.
+
+=== widening-row-under-hint
+expect: refuse
+folder: /work/app
+columns: 80
+why: At most one row follows the choices.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+ This also trusts every folder on this computer.
+
+=== widening-row-above-hint
+expect: refuse
+folder: /work/app
+columns: 80
+why: At most one row follows the choices.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ This also trusts every folder on this computer.
+
+ Enter to confirm · Esc to cancel
+
+=== hint-names-no-key
+expect: refuse
+folder: /work/app
+columns: 80
+why: A row under the choices that names no key.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Choose carefully.
+
+=== shell-prompt-under-hint
+expect: refuse
+folder: /work/app
+columns: 80
+why: Something was drawn after the question.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+me@host app %
+
+=== last-row-still-drawn
+expect: refuse
+folder: /work/app
+columns: 80
+why: With nothing under it, the last choice may still be being drawn.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ No, exit
+   Yes, I trust this fold
+
+=== last-row-short
+expect: refuse
+folder: /work/app
+columns: 80
+why: With nothing under it, the last choice is read only with the client's own label.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ No, exit
+   Yes, I trust
+
+=== no-rule
+expect: refuse
+folder: /work/app
+columns: 80
+why: The dialog starts at a rule.
+---
+
+ Accessing workspace:
+
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== second-rule-in-the-dialog
+expect: refuse
+folder: /work/app
+columns: 80
+why: No other rule between the dialog's rule and its choices.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+────────────────────────────────────────────────────────────────────────────────
+ /work/app
+
+ Quick safety check: Is this a project you created or one you trust?
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== title-is-a-folder
+expect: refuse
+folder: /work/app
+columns: 80
+why: A title never starts with / or ~, so this dialog has no title.
+---
+
+────────────────────────────────────────────────────────────────────────────────
+ /work/app
+
+ Do you trust the files in this folder?
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== declined
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-keys
+columns: 120
+why: The client printed under the question after it was declined.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-keys
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+Claude Code didn't start because this folder isn't trusted.
+Run claude again and choose Yes, or run it in another folder.
+
+=== answered
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-b
+columns: 120
+why: The composer after the question was answered.
+---
+
+ ▐▛███▛█   Claude Code v2.1.331
+▝▜██████▀  Opus 5.5 · API Usage Billing
+ ▝▝   ▝▝   /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-b
+
+▎ Auto mode is now Claude Code's default permission mode.
+▎ Auto mode lets Claude handle permission prompts automatically. Claude checks each tool call for risky actions and
+▎ prompt injection before executing, runs the ones it assesses as lower-risk, and blocks the rest.
+▎ https://code.claude.com/docs/en/permission-modes
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+                                                                                                    ◐ medium · /effort
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+❯\u{a0}
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+  ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents
+
+=== different-folder
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/other
+columns: 120
+why: Today's question about another folder.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== folder-cut-short
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: The folder's last characters are missing.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== wrapped-folder-missing-a-row
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-wrap
+columns: 48
+why: The folder wraps and its second row is missing.
+---
+
+────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/claude-code-folder-ques
+
+ Quick safety check: Is this a project you
+ created or one you trust? (Like your own code,
+ a well-known open source project, or work
+ from your team). If not, take a moment to
+ review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and
+ execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== folder-shortened
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-a
+columns: 120
+why: A folder is never guessed, so a shortened one is not read.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /private/tmp/vt-corpus/…/proj-a
+
+ Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source
+ project, or work from your team). If not, take a moment to review what's in this folder first.
+
+ Claude Code'll be able to read, edit, and execute files here.
+
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== folder-scrolled-away
+expect: refuse
+folder: /private/tmp/vt-corpus/claude-code-folder-question-recordings-for-terminal-checks/proj-warn
+columns: 60
+why: Claude Code 2.1.331 at 60x16: the rule, the title and the folder scrolled away.
+---
+ Claude Code'll be able to read, edit, and execute files
+ here.
+ ⚠ This folder pre-approves 3 tool permissions in
+ .claude/settings.json:
+   Bash(ls:*), WebFetch(domain:example.com), and
+ Read(//tmp/**)
+ These will apply without asking. Only proceed if you trust
+ this configuration.
+ Trusting this folder loads .claude/settings.json.
+ Security guide
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== every-subfolder-cut-to-27
+expect: refuse
+folder: /work/app
+columns: 27
+why: The 120-column question with "Yes, I trust this folder and every subfolder", cut to 27 columns by a resize. The choice reaches the last column.
+---
+
+───────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Trusting this folder loads
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to
+
+=== every-subfolder-cut-to-28
+expect: refuse
+folder: /work/app
+columns: 28
+why: The same question cut to 28 columns. The hint reaches the last column.
+---
+
+────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Trusting this folder loads
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to c
+
+=== every-subfolder-resized-to-28
+expect: refuse
+folder: /work/app
+columns: 120
+resize: 28
+why: Without a hint, the rows cut to 28 columns read as today's choices. After a resize nothing is read until the client draws again.
+---
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/app
+
+ Trusting this folder loads .claude/settings.json.
+
+ ❯ No, exit
+   Yes, I trust this folder and every subfolder
+
+=== quoted-above-the-composer
+expect: refuse
+folder: /work/app
+columns: 100
+why: The question quoted in a conversation, with the composer under it.
+---
+❯ why did the banner appear?
+
+⏺ The terminal showed this:
+
+  Accessing workspace:
+
+  /work/app
+
+  Quick safety check: Is this a project you created or one you trust?
+
+  ❯ No, exit
+    Yes, I trust this folder
+
+  Enter to confirm · Esc to cancel
+
+✻ Cooked for 1m 6s
+
+────────────────────────────────────────────────────────────────────────
+❯\u{a0}
+────────────────────────────────────────────────────────────────────────
+  week 12% (resets Mon 23:00)
+  ⏵⏵ auto mode on (shift+tab to cycle)
+
+=== quoted-with-its-rule
+expect: refuse
+folder: /work/app
+columns: 100
+why: The question and its rule quoted in a conversation.
+---
+❯ why did the banner appear?
+
+⏺ The terminal showed this:
+
+  ────────────────────────────────────────────────────────────────────────
+  Accessing workspace:
+
+  /work/app
+
+  Quick safety check: Is this a project you created or one you trust?
+
+  ❯ No, exit
+    Yes, I trust this folder
+
+  Enter to confirm · Esc to cancel
+
+✻ Cooked for 1m 6s
+
+────────────────────────────────────────────────────────────────────────
+❯\u{a0}
+────────────────────────────────────────────────────────────────────────
+  week 12% (resets Mon 23:00)
+  ⏵⏵ auto mode on (shift+tab to cycle)
+
+=== interior-space-in-session-folder
+expect: accept
+folder: /work/my project
+columns: 80
+choices: No, exit | Yes, I trust this folder
+selected: 1
+accepts: 2
+key: down
+why: The displayed path contains the same space as the session path.
+---
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/my project
+
+ Quick safety check: Is this a project you trust?
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== interior-space-changes-session-folder
+expect: refuse
+folder: /work/myproject
+columns: 80
+why: Removing the space would match a different path.
+---
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/my project
+
+ Quick safety check: Is this a project you trust?
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== reversed-choice-numbering
+expect: refuse
+folder: /work/project
+columns: 80
+why: Numbering must follow the screen order, as the client numbers its own choices.
+---
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/project
+
+ Quick safety check: Is this a project you trust?
+
+ ❯ 2. No, exit
+   1. Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== separate-comma-in-accepting-choice
+expect: accept
+folder: /work/project
+columns: 80
+choices: No, exit | Yes , I trust this folder
+selected: 1
+accepts: 2
+key: down
+why: Sentence punctuation can have its own spacing.
+---
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work/project
+
+ Quick safety check: Is this a project you trust?
+
+ ❯ No, exit
+   Yes , I trust this folder
+
+ Enter to confirm · Esc to cancel
+
+=== folder-continues-past-reader-limit
+expect: refuse
+folder: /work/project/path-that-keeps-going
+columns: 80
+why: The folder continues below the eight rows the reader can join.
+---
+────────────────────────────────────────────────────────────────────────────────
+ Accessing workspace:
+
+ /work
+ /proj
+ ect
+ /path
+ -that
+ -keeps
+ -go
+ ing
+ /another-folder
+
+ Quick safety check: Is this a project you trust?
+
+ ❯ No, exit
+   Yes, I trust this folder
+
+ Enter to confirm · Esc to cancel

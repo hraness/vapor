@@ -112,6 +112,13 @@ vapor agy
 
 Pass any provider CLI arguments directly after the subcommand (e.g. `vapor claude --resume`). Check Rex environment detection with `vapor rex status`.
 
+A wrapped session is supervised so it keeps moving without you, and says so when it cannot:
+
+- **Launch question.** When the client asks whether to work in the folder the session was started in, Vapor answers it: one key at a time, Enter only while the pointer is drawn on the accepting choice. It never answers for another folder, never approves anything wider (bypassing permissions, MCP servers, managed settings), and stops for good once you type. After an account switch the new client's question is answered the same way, before your keys reach it. For Codex, which saves its answer for the whole repository, the repository root counts as the session's folder unless that is your home folder. `--no-auto-approve` or `VAPOR_AUTO_APPROVE=0` switches it off.
+- **Interrupted turns.** When a turn dies of a transient failure (an overloaded or unreachable API), Vapor waits 15 seconds, doubling up to 30 minutes, and asks the agent to continue from the last confirmed result. Each failure is retried once, at most 12 times in six hours, only at an empty prompt, only when the conversation file can be nobody else's, and never after you typed. Usage limits are handled by account rotation instead. `--no-auto-continue` or `VAPOR_AUTO_CONTINUE=0` switches it off. Claude Code and Codex only.
+- **Needs you.** The client's own `OSC 7501` status reports (permission, question, sign-in) are the authority for whether a session waits on a person; Vapor answers the protocol's capability query itself outside Rex, so this works in any terminal. `vapord` shows such a session as `waiting` with the request's kind and text (`attention` on `/v1/tasks`), which [`Vapor.app`](https://github.com/hraness/vapor-mac) turns into its menu bar count. Sessions started by hand (`vapor claude` without `--task`) are listed too, and forgotten when they end. A session that ends without a word (its terminal was closed, the machine restarted) is cleared within seconds when it ran on the daemon's own machine; one that ran on another machine stays listed until it is dismissed.
+- **Terminal.** The host terminal is put in raw mode for the session and restored on exit, and the client's PTY follows the real window size, so the client's own interface behaves as it does unwrapped.
+
 ### 4. Run the shared pool daemon (optional)
 
 ```bash

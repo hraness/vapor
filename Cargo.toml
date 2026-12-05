@@ -12,16 +12,16 @@ members = [
 ]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 license = "FSL-1.1-MIT"
 
 [workspace.dependencies]
-vapor-proto = { version = "0.3.0", path = "crates/vapor-proto" }
-vapor-core = { version = "0.3.0", path = "crates/vapor-core" }
-vapor-vt = { version = "0.3.0", path = "crates/vapor-vt" }
-vapor-providers = { version = "0.3.0", path = "crates/vapor-providers" }
-vapor-tui = { version = "0.3.0", path = "crates/vapor-tui" }
+vapor-proto = { version = "0.4.0", path = "crates/vapor-proto" }
+vapor-core = { version = "0.4.0", path = "crates/vapor-core" }
+vapor-vt = { version = "0.4.0", path = "crates/vapor-vt" }
+vapor-providers = { version = "0.4.0", path = "crates/vapor-providers" }
+vapor-tui = { version = "0.4.0", path = "crates/vapor-tui" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -40,6 +40,7 @@ futures-util = "0.3"
 tower = { version = "0.5", default-features = false, features = ["util"] }
 http-body-util = "0.1"
 portable-pty = "0.9"
+libc = "0.2"
 proptest = "1"
 rand = "0.9"
 rand_chacha = "0.9"
@@ -47,6 +48,15 @@ rand_chacha = "0.9"
 [profile.dev]
 # Faster local incremental link times on macOS/Linux while preserving full backtraces.
 debug = "line-tables-only"
+
+# The terminal parser and the routing core are the hot paths of the simulator and the
+# property tests; optimizing these two small zero-I/O crates keeps the test suite inside
+# its time budget. Debug assertions and overflow checks stay on.
+[profile.dev.package.vapor-vt]
+opt-level = 2
+
+[profile.dev.package.vapor-core]
+opt-level = 2
 
 [profile.release]
 # Keep the TLS/HTTP I/O shells small; retain speed optimization for the
