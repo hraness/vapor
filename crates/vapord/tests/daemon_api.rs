@@ -2547,11 +2547,11 @@ fn report_title(state: &DaemonState, session: &str, title: &str) {
 
 /// Waits until the task's title is `want`, or fails with what it was.
 async fn wait_for_title(state: &DaemonState, id: &str, want: &str) {
-    for _ in 0..200 {
+    for _ in 0..400 {
         if state.get_task(id).is_some_and(|task| task.title == want) {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     panic!(
         "title never became {want:?}; it is {:?}",
@@ -2683,7 +2683,7 @@ async fn a_finished_task_gives_up_its_pane_before_another_group_opens() {
 async fn titles_follow_the_terminal_title_until_a_person_pins_one() {
     let mock = Arc::new(MockRexClient::new());
     let (state, dir) = state_with_project("rename", &mock);
-    state.set_auto_rename_interval_for_test(Duration::from_millis(150));
+    state.set_auto_rename_interval_for_test(Duration::from_millis(80));
     let mut rx = state.subscribe();
     let (addr, handle) = spawn_test_server(state.clone()).await;
 
@@ -2699,17 +2699,17 @@ async fn titles_follow_the_terminal_title_until_a_person_pins_one() {
     // The client's own name and an empty title say nothing about the work.
     report_title(&state, "sess-rename", "Claude Code");
     report_title(&state, "sess-rename", "");
-    tokio::time::sleep(Duration::from_millis(30)).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(state.get_task(&task.id).unwrap().title, "fix-router-lint");
 
     // A real title renames the task, and the pane's label follows.
     report_title(&state, "sess-rename", "Router lint cleanup");
     wait_for_title(&state, &task.id, "Router lint cleanup").await;
-    for _ in 0..100 {
+    for _ in 0..200 {
         if !mock.inner.lock().unwrap().renames.is_empty() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(
         mock.inner.lock().unwrap().renames,
@@ -2726,13 +2726,15 @@ async fn titles_follow_the_terminal_title_until_a_person_pins_one() {
     // Titles that change faster than the pause allows: only the newest lands, after it.
     report_title(&state, "sess-rename", "Router lint: step 1");
     report_title(&state, "sess-rename", "Router lint: step 2");
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    tokio::time::sleep(Duration::from_millis(15)).await;
     assert_eq!(
         state.get_task(&task.id).unwrap().title,
         "Router lint cleanup",
         "a second automatic rename waits for the pause"
     );
     wait_for_title(&state, &task.id, "Router lint: step 2").await;
+    // From here on an automatic rename would land at once, if one were allowed.
+    state.set_auto_rename_interval_for_test(Duration::ZERO);
 
     // POST /v1/tasks/{id}/rename pins a name.
     let (status, body) = http_request(
@@ -2758,9 +2760,8 @@ async fn titles_follow_the_terminal_title_until_a_person_pins_one() {
     assert!(saw_update, "a rename is announced as TaskUpdated");
 
     // A pinned name is never renamed automatically.
-    tokio::time::sleep(Duration::from_millis(160)).await;
     report_title(&state, "sess-rename", "Something else entirely");
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
     assert_eq!(state.get_task(&task.id).unwrap().title, "My router work");
 
     // {"title": null} unpins and returns to the automatic name: the newest terminal title.
@@ -2900,14 +2901,22 @@ printf '%s|%s|%s|%s|%s|%s\n' "$PWD" "$VAPOR_PLUGIN_DIR" "$VAPOR_EVENT" "$VAPOR_D
         "capabilities = [\"name_task\"]",
         r#"cat >/dev/null
 case "$VAPOR_TERMINAL_TITLE" in
-  keep*) echo '{}' ;;
+  keep*) echo '{}'; : > asked-to-keep ;;
   *) printf '{"title": "json: %s"}\n' "$VAPOR_TERMINAL_TITLE" ;;
 esac"#,
     );
     report_title(&state, "sess-plugin", "Second topic");
     wait_for_title(&state, &task.id, "json: Second topic").await;
+    let mut updates = state.subscribe();
     report_title(&state, "sess-plugin", "keep this one");
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    let asked = plugins.join("my-namer").join("asked-to-keep");
+    for _ in 0..400 {
+        if asked.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(asked.exists(), "the plugin was asked about the new title");
     assert_eq!(
         state.get_task(&task.id).unwrap().title,
         "json: Second topic"
@@ -2922,6 +2931,21 @@ esac"#,
     );
     report_title(&state, "sess-plugin", "Third topic");
     wait_for_title(&state, &task.id, "Third topic").await;
+    // Every rename is announced, and none of them was to the title the plugin passed on.
+    let mut announced = Vec::new();
+    while let Ok(event) = updates.try_recv() {
+        if let PoolEvent::TaskUpdated(updated) = event {
+            announced.push(updated.title);
+        }
+    }
+    assert!(
+        announced.contains(&"Third topic".to_string()),
+        "{announced:?}"
+    );
+    assert!(
+        announced.iter().all(|title| !title.contains("keep")),
+        "an empty answer keeps the current name: {announced:?}"
+    );
     let failed = state
         .list_plugins()
         .into_iter()

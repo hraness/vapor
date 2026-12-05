@@ -441,13 +441,13 @@ mod unix_e2e {
                 "#!/bin/sh\n\
                  printf '\\033]0;\\342\\234\\263 Claude Code\\007'\n\
                  cat '{idle}'\n\
-                 sleep 0.5\n\
+                 sleep 0.45\n\
                  for glyph in '\\342\\227\\220' '\\342\\227\\221' '\\342\\227\\220' '\\342\\234\\263'; do\n\
                    printf \"\\033]0;$glyph Router lint cleanup\\007\"\n\
-                   sleep 0.2\n\
+                   sleep 0.1\n\
                  done\n\
                  printf '\\033]0;\\007'\n\
-                 sleep 0.2\n\
+                 sleep 0.1\n\
                  exit 0\n"
             ),
         );

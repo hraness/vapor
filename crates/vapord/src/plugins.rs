@@ -1928,10 +1928,16 @@ enabled = false
             claim_url: None,
         };
 
+        // The manifest allows a second; the caller's own limit is the shorter one.
         let started = tokio::time::Instant::now();
         let err = registry
-            .invoke_action("claim_reset:claude", &req)
+            .invoke_json_action::<_, PluginActionResponse>(
+                "claim_reset:claude",
+                &req,
+                Some(Duration::from_millis(250)),
+            )
             .await
+            .expect("a plugin claims resets")
             .expect_err("slow plugin must time out");
         let elapsed = started.elapsed();
 
@@ -1940,7 +1946,7 @@ enabled = false
             "expected timeout error, got: {err}"
         );
         assert!(
-            elapsed < Duration::from_secs(5),
+            elapsed < Duration::from_secs(1),
             "timeout should kill promptly, elapsed: {elapsed:?}"
         );
     }
@@ -1963,7 +1969,7 @@ cat >/dev/null
 if ! mkdir '{}' 2>/dev/null; then
     echo overlap >> '{}'
 fi
-sleep 0.2
+sleep 0.1
 rmdir '{}' 2>/dev/null || true
 echo '{{"status":"submitted"}}'
 "#,
