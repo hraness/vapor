@@ -37,17 +37,17 @@
 ## What it does
 
 - **Starts each agent on the subscription with the most room.** Type `vapor claude` where you would type `claude`, or send a task from the menu bar.
-- **Carries on at a limit.** When a Claude Code or Codex account hits its 5-hour or weekly limit, the session continues in the same terminal pane on your next account. If every Claude account is spent, it continues in Codex, and the other way round.
+- **Carries on at a limit.** When a Claude Code or Codex account hits its 5-hour or weekly limit, the session continues in the same terminal pane on your next account. If every Claude account is spent, it continues on another agent you have signed in, usually Codex, and the other way round.
 - **Uses the free resets you have earned.** Codex resets are claimed automatically. Claude's takes one click.
 - **Shows what every subscription has left.** 5-hour and weekly usage, time to reset and running sessions, in the menu bar or full screen in a terminal.
 - **Gives your agents one browser to share.** [Vapor Browser](https://github.com/hraness/vapor-browser) keeps a sign-in per site for all of them, apart from your own browser, and hands you the window when a site needs a person.
-- **Leaves your sign-ins where they are.** Each account stays signed in through the vendor's own CLI, in that CLI's own folder. No proxy, no stored tokens, no account with us.
+- **Leaves your sign-ins where they are.** Each account stays signed in through the vendor's own CLI, with credentials wherever that CLI keeps them. No proxy, no stored tokens, no account with us.
 
 Free on one machine, with the source here under FSL-1.1-MIT. [Vapor Pro](https://vapor.town/pricing) is $10 a month and links several machines.
 
 ## Install
 
-**Mac menu bar app + CLI** (macOS 14 or later):
+**Mac menu bar app + CLI** (Apple silicon, macOS 14 or later):
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hraness/vapor-mac/main/scripts/install.sh | sh -s -- --with-vapor
@@ -64,9 +64,12 @@ This puts `vapor` and `vapord` in `~/.local/bin` (change it with `VAPOR_INSTALL_
 Then:
 
 ```bash
+vapor daemon install  # start the local service (on Linux, run vapord under your service manager)
 vapor pool import     # find the accounts you are already signed in to
 vapor claude          # or: vapor codex, vapor agy
 ```
+
+The local service is what measures usage, claims Codex resets and runs plugins. Without it `vapor claude` still starts an agent and still switches at a limit, but it cannot tell which account has the most room. In the Mac app, the same step is the **Start Daemon** button.
 
 ## At a limit
 
@@ -77,7 +80,7 @@ vapor claude          # or: vapor codex, vapor agy
 1. Vapor reads what the agent prints. When Claude Code or Codex says its limit is reached, it acts.
 2. If that account is a Codex account with a free reset banked, Vapor uses it and nothing else happens.
 3. Otherwise it picks the account with the most room, skipping any you paused.
-4. A new session starts on that account in the same pane, with the last 20 turns and a copy of the transcript.
+4. A new session starts on that account in the same pane and reads a handoff file: the last 20 turns, plus a copy of the transcript.
 
 It is a new session that has read the old one, not the vendor's own resume, and a reply that was mid-stream stops at the limit. Antigravity does not report a limit, so `vapor agy` chooses an account at the start and stays on it. Vapor does not raise or get around anyone's limits; it moves work between subscriptions you pay for. [More](https://vapor.town/docs/in-place-rotation).
 
@@ -88,15 +91,15 @@ Use one or all of them.
 | Piece | What it is | Needs |
 | --- | --- | --- |
 | **`vapor`** (this repo) | The CLI and its local service: `vapor claude`, account commands, a full-screen view | macOS or Linux, any terminal |
-| **[Vapor for Mac](https://github.com/hraness/vapor-mac)** | The menu bar app: send tasks with `⌘⇧V`, watch subscriptions and tasks | macOS 14+. Sending tasks needs [Rex](https://www.superlogical.com/rex). |
-| **[Vapor Browser](https://github.com/hraness/vapor-browser)** | A browser your agents share | macOS 14+. Works without the rest. |
-| **[Claude reset helper](https://github.com/hraness/vapor-plugin-claude-reset)** | Presses Claude's "Reset for free" for you | macOS 14+ |
+| **[Vapor for Mac](https://github.com/hraness/vapor-mac)** | The menu bar app: send tasks with `⌘⇧V`, watch subscriptions and tasks | Apple silicon Mac, macOS 14+. Sending tasks needs [Rex](https://www.superlogical.com/rex). |
+| **[Vapor Browser](https://github.com/hraness/vapor-browser)** | A browser your agents share | Apple silicon Mac, macOS 14+. A separate install; works without the rest. |
+| **[Claude reset helper](https://github.com/hraness/vapor-plugin-claude-reset)** | Presses Claude's "Reset for free" for you | Apple silicon Mac, macOS 14+. A separate install. |
 | **Plugins** | Your own program, run on a limit or a switch, or asked which account to use | Anything that reads stdin |
 | **[Cloud Relay](https://vapor.town/docs/cloud-relay)** (Vapor Pro) | See and reach several machines | A Vapor account, $10 a month |
 
 <table>
   <tr>
-    <td width="30%"><img alt="The Vapor menu listing four tasks: one waiting for approval, three working." src="docs/images/app-tasks.png" /></td>
+    <td width="30%"><img alt="The Vapor menu's Home tab: 1 blocked, 3 working, with tasks grouped under Blocked and Working." src="docs/images/app-tasks.png" /></td>
     <td width="30%"><img alt="The Vapor menu listing four accounts with 5-hour and weekly usage bars." src="docs/images/app-accounts.png" /></td>
     <td width="40%"><img alt="A Vapor Browser window on a two-step verification page, with a footer asking for the code and a Return to agent button." src="docs/images/browser-handoff.png" /></td>
   </tr>
@@ -117,13 +120,13 @@ Use one or all of them.
 | `vapor` | A full-screen view of every account, its usage and its sessions. |
 | `vapor pool import` | Find the sign-ins on this machine (`~/.claude`, `~/.codex`, `~/.gemini/antigravity-cli`, `$CLAUDE_CONFIG_DIR`, `$CODEX_HOME`, `~/.config/vapor/profiles`). |
 | `vapor pool add --id claude:work --provider claude --label work --config-dir <dir>` | Register another sign-in folder. |
-| `vapor pool ls` · `vapor pool status` | List accounts with usage and reset times. |
+| `vapor pool ls` · `vapor pool status` | List accounts and their state. Usage and reset times are in the full-screen view. |
 | `vapor pool hold <id>` · `unhold <id>` | Keep Vapor off an account, then let it back on. |
 | `vapor pool claim-reset <id>` | Use a free reset. |
 | `vapor dispatch [--project <p>] [--cwd <dir>] [--provider <claude\|codex\|agy>] <prompt>` | Send a task into its own Rex pane. Needs Rex. |
 | `vapor tasks` | List dispatched tasks and their state. |
 | `vapor plugin ls` · `vapor plugin test <name>` | See installed plugins and try one. |
-| `vapor daemon install\|start\|restart\|stop\|status` | Manage the local service. |
+| `vapor daemon install\|start\|restart\|stop\|status` | Manage the local service on a Mac. On Linux, run `vapord --state ~/.config/vapor/pool.json` yourself. |
 | `vapor login` · `vapor cloud status` | Link this machine to Cloud Relay (Vapor Pro). |
 | `vapor doctor [--json]` | Check the service, Rex, Vapor Browser and your sign-ins. |
 
@@ -172,7 +175,7 @@ events = ["limit_hit", "handoff_committed"]
 command = ["/usr/local/bin/notify-slack"]
 ```
 
-Events: `session_started`, `session_ended`, `limit_hit`, `handoff_committed`, `reset_eligible`. A plugin can also answer a question: `select_account` (which account should this session get), `route_dispatch` (where should this task go) and `claim_reset:<provider>`. A plugin that is slow or fails is ignored. [Plugin guide](https://vapor.town/docs/plugins).
+Events: `session_started`, `session_ended`, `limit_hit`, `handoff_committed`, `reset_eligible`. A plugin can also answer a question: `select_account` (which account should this session get), `route_dispatch` (where should this task go) and `claim_reset:<provider>`. A plugin that is slow or fails is ignored. Plugins are read when the service starts, so run `vapor daemon restart` after adding one. [Plugin guide](https://vapor.town/docs/plugins).
 
 ### Two machines
 
