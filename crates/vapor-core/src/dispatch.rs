@@ -232,13 +232,13 @@ pub fn apply_route_override(
 }
 
 fn override_route_intent(base: RouteIntent, override_fields: &RouteOverride) -> RouteIntent {
-    let project_overridden = override_fields.project.is_some();
-    let project = override_fields
+    let project_override = override_fields
         .project
         .as_deref()
         .map(sanitize_label)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(base.project);
+        .filter(|s| !s.is_empty());
+    let project_overridden = project_override.is_some();
+    let project = project_override.unwrap_or(base.project);
 
     let cwd = override_fields
         .cwd
@@ -1233,6 +1233,27 @@ mod tests {
                 .chars()
                 .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
         );
+    }
+
+    #[test]
+    fn invalid_project_override_preserves_a_custom_session_target() {
+        let base = RouteIntent {
+            project: "vapor".into(),
+            cwd: "/home/dev/vapor".into(),
+            session_label: "ops".into(),
+            window_label: "deploy".into(),
+            pane_label: "ship".into(),
+        };
+        for invalid in ["", "   ", "!!!", "\u{1b}\n"] {
+            let actual = override_route_intent(
+                base.clone(),
+                &RouteOverride {
+                    project: Some(invalid.into()),
+                    ..Default::default()
+                },
+            );
+            assert_eq!(actual, base, "invalid project {invalid:?} must be ignored");
+        }
     }
 
     #[test]

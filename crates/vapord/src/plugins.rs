@@ -16,6 +16,57 @@ const DEFAULT_MODE: &str = "hook";
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 const DEFAULT_MAX_CONCURRENCY: usize = 1;
 const MAX_HOOK_OUTPUT_BYTES: u64 = 1024 * 1024;
+const HOOK_TERMINATE_GRACE: Duration = Duration::from_millis(50);
+
+/// The hook starts as this group's leader. Keep that child unreaped until all
+/// group signals have been sent, so the numeric group ID cannot be reused.
+#[cfg(unix)]
+struct OwnedHookGroup {
+    id: nix::unistd::Pid,
+    armed: bool,
+}
+
+#[cfg(unix)]
+impl OwnedHookGroup {
+    fn for_child(child: &Child) -> Result<Self, String> {
+        let id = child
+            .id()
+            .and_then(|id| i32::try_from(id).ok())
+            .map(nix::unistd::Pid::from_raw)
+            .ok_or_else(|| "hook child has no live process identity".to_string())?;
+        if nix::unistd::getpgid(Some(id)).map_err(|err| err.to_string())? != id {
+            return Err("hook child does not own its process group".to_string());
+        }
+        Ok(Self { id, armed: true })
+    }
+
+    fn signal(&self, signal: nix::sys::signal::Signal) -> Result<(), String> {
+        match nix::sys::signal::killpg(self.id, signal) {
+            Ok(()) | Err(nix::errno::Errno::ESRCH) => Ok(()),
+            Err(err) => Err(format!(
+                "failed sending {signal} to owned hook group: {err}"
+            )),
+        }
+    }
+
+    fn force_stop(&mut self) -> Result<(), String> {
+        let result = self.signal(nix::sys::signal::Signal::SIGKILL);
+        self.armed = false;
+        result
+    }
+}
+
+#[cfg(unix)]
+impl Drop for OwnedHookGroup {
+    fn drop(&mut self) {
+        if self.armed {
+            // Cancellation cannot await a grace period. Enforce this invocation's
+            // lifetime before Child's kill-on-drop can reap the group leader.
+            let _ = self.signal(nix::sys::signal::Signal::SIGTERM);
+            let _ = self.force_stop();
+        }
+    }
+}
 
 /// Parsed plugin manifest loaded from `plugin.toml` or `plugin.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -944,24 +995,35 @@ async fn run_hook_process_with_timeout(
         .split_first()
         .ok_or_else(|| format!("plugin '{}' has empty command", manifest.name))?;
 
-    let mut child = Command::new(program)
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut command = Command::new(program);
+    command
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    command.process_group(0);
+    let mut child = command
         .spawn()
         .map_err(|err| format!("failed spawning '{}': {err}", program))?;
 
-    collect_hook_output(&mut child, stdin_payload, timeout, &manifest.name).await
+    collect_hook_output(&mut child, stdin_payload, deadline, &manifest.name).await
 }
 
 async fn collect_hook_output(
     child: &mut Child,
     stdin_payload: &str,
-    timeout: Duration,
+    deadline: tokio::time::Instant,
     name: &str,
 ) -> Result<ProcessOutput, String> {
+    #[cfg(unix)]
+    let mut group = OwnedHookGroup::for_child(child)?;
+    let timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+    // Reserve cleanup inside the caller's budget, including short routing caps.
+    let grace = HOOK_TERMINATE_GRACE.min(timeout / 4);
+    let io_deadline = deadline - grace * 2;
     let child_stdin = child.stdin.take();
     let child_stdout = child.stdout.take();
     let child_stderr = child.stderr.take();
@@ -1013,12 +1075,16 @@ async fn collect_hook_output(
             Ok::<Vec<u8>, String>(buf)
         };
 
-        let (stdin_res, stdout_res, stderr_res, status_res) =
-            tokio::join!(write_stdin, read_stdout, read_stderr, child.wait());
-
-        stdin_res?;
-        let stdout_bytes = stdout_res?;
-        let stderr_bytes = stderr_res?;
+        let ((), stdout_bytes, stderr_bytes) =
+            tokio::try_join!(write_stdin, read_stdout, read_stderr)?;
+        // Do not reap while descendants can keep inherited pipes open. A pending
+        // wait retains the leader; a completed wait disarms synchronously before
+        // any further await, including exceptional loss of child ownership.
+        let status_res = child.wait().await;
+        #[cfg(unix)]
+        {
+            group.armed = false;
+        }
         let status = status_res.map_err(|err| format!("failed waiting on process: {err}"))?;
 
         Ok::<ProcessOutput, String>(ProcessOutput {
@@ -1028,18 +1094,34 @@ async fn collect_hook_output(
         })
     };
 
-    match tokio::time::timeout(timeout, io_and_wait).await {
+    let result = match tokio::time::timeout_at(io_deadline, io_and_wait).await {
         Ok(result) => result,
-        Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-            Err(format!(
-                "plugin '{}' timed out after {}ms",
-                name,
-                timeout.as_millis()
-            ))
+        Err(_) => Err(format!(
+            "plugin '{}' timed out after {}ms",
+            name,
+            timeout.as_millis()
+        )),
+    };
+    let error = match result {
+        Ok(output) => return Ok(output),
+        Err(error) => error,
+    };
+    #[cfg(unix)]
+    if group.armed {
+        let terminate_result = group.signal(nix::sys::signal::Signal::SIGTERM);
+        tokio::time::sleep_until((tokio::time::Instant::now() + grace).min(deadline)).await;
+        let stop_result = group.force_stop();
+        let _ = tokio::time::timeout_at(deadline, child.wait()).await;
+        if let Err(cleanup_error) = terminate_result.and(stop_result) {
+            return Err(format!("{error}; {cleanup_error}"));
         }
     }
+    #[cfg(not(unix))]
+    {
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout_at(deadline, child.wait()).await;
+    }
+    Err(error)
 }
 
 #[cfg(test)]
@@ -1651,12 +1733,12 @@ printf '%s\n' '{"provider":"sensitive-plugin-output"}'
         );
     }
     #[cfg(unix)]
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn routing_execution_deadline_kills_and_reaps_the_owned_child() {
-        // No real sleep or wall-clock assertion: the child has no way to exit
-        // until the virtual routing deadline stops it.
+        // The child has no way to exit until the routing deadline stops it.
         let mut child = Command::new("/bin/sh")
             .args(["-c", "while :; do :; done"])
+            .process_group(0)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1667,15 +1749,139 @@ printf '%s\n' '{"provider":"sensitive-plugin-output"}'
         let result = collect_hook_output(
             &mut child,
             "{}",
-            Duration::from_millis(10),
+            tokio::time::Instant::now() + Duration::from_millis(40),
             "blocked-router",
         )
         .await;
-        assert!(matches!(result, Err(ref error) if error.contains("timed out")));
+        assert!(
+            matches!(result, Err(ref error) if error.contains("timed out")),
+            "unexpected hook result: {:?}",
+            result.as_ref().err()
+        );
         assert!(
             child.try_wait().unwrap().is_some(),
             "timed-out child must be reaped"
         );
         assert!(child.id().is_none());
+    }
+
+    #[cfg(unix)]
+    async fn spawn_descendant_fixture(
+        tmp: &TempDir,
+        ignore_termination: bool,
+    ) -> (Child, tokio::net::UnixStream, PathBuf) {
+        let socket_path = tmp.path().join("s");
+        let marker = tmp.path().join("survived");
+        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+        let child = Command::new("python3")
+            .args([
+                "-c",
+                r#"import os, pathlib, signal, socket, sys
+if sys.argv[3] == 'ignore':
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+if os.fork():
+    sys.exit(0)
+with socket.socket(socket.AF_UNIX) as connection:
+    connection.connect(sys.argv[1])
+    connection.sendall(b'R')
+    if connection.recv(1):
+        pathlib.Path(sys.argv[2]).touch()
+        connection.sendall(b'W')
+"#,
+            ])
+            .arg(&socket_path)
+            .arg(&marker)
+            .arg(if ignore_termination {
+                "ignore"
+            } else {
+                "handle"
+            })
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let (mut connection, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("owned descendant connects")
+            .unwrap();
+        assert_eq!(connection.read_u8().await.unwrap(), b'R');
+        (child, connection, marker)
+    }
+
+    #[cfg(unix)]
+    async fn assert_descendant_stopped(connection: &mut tokio::net::UnixStream, marker: &Path) {
+        // If the timed-out descendant is still running, let it finish itself
+        // before asserting, so the red regression leaves no fixture orphan.
+        let _ = connection.write_all(b"P").await;
+        let mut acknowledgement = [0];
+        let response = tokio::time::timeout(
+            Duration::from_secs(1),
+            connection.read(&mut acknowledgement),
+        )
+        .await;
+        // Linux can reset the socket when the killed peer has unread data;
+        // macOS reports EOF. Both prove closure, while a surviving child sends
+        // an acknowledgement and writes the marker checked below.
+        assert!(
+            matches!(&response, Ok(Ok(0)))
+                || matches!(&response, Ok(Err(error)) if error.kind() == std::io::ErrorKind::ConnectionReset),
+            "descendant survived: {response:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "descendant wrote after its hook timed out"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn routing_timeout_stops_descendant_after_its_parent_exits() {
+        for ignore_termination in [false, true] {
+            let tmp = TempDir::new("d");
+            let (mut child, mut connection, marker) =
+                spawn_descendant_fixture(&tmp, ignore_termination).await;
+            let result = collect_hook_output(
+                &mut child,
+                "{}",
+                tokio::time::Instant::now() + Duration::from_millis(40),
+                "descendant-router",
+            )
+            .await;
+            assert_descendant_stopped(&mut connection, &marker).await;
+            assert!(
+                matches!(result, Err(ref error) if error.contains("timed out")),
+                "unexpected hook result: {:?}",
+                result.as_ref().err()
+            );
+            assert!(child.try_wait().unwrap().is_some());
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_routing_hook_stops_its_owned_descendant() {
+        use std::future::Future;
+        use std::task::Poll;
+
+        let tmp = TempDir::new("d");
+        let (mut child, mut connection, marker) = spawn_descendant_fixture(&tmp, true).await;
+        let mut operation = Box::pin(collect_hook_output(
+            &mut child,
+            "{}",
+            tokio::time::Instant::now() + Duration::from_secs(30),
+            "cancelled-router",
+        ));
+        let pending =
+            std::future::poll_fn(|cx| Poll::Ready(operation.as_mut().poll(cx).is_pending())).await;
+        assert!(pending, "fixture must be blocked before cancellation");
+        drop(operation);
+        assert_descendant_stopped(&mut connection, &marker).await;
+        tokio::time::timeout(Duration::from_secs(1), child.wait())
+            .await
+            .expect("cancelled owned leader is reaped")
+            .unwrap();
     }
 }
