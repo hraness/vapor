@@ -17,8 +17,8 @@ use vapor_core::{
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AttachTaskRequest,
     ClaimResetResponse, ClaimResetStatus, DispatchRequest, DispatchResponse, FocusTaskResponse,
-    HandoffReceipt, ImportAccountsResponse, Lease, LeaseToken, PluginActionRequest, PluginInfo,
-    PoolEvent, PoolSnapshot, ProjectInfo, ProviderKind, TaskRecord, TaskState,
+    HandoffReceipt, HostId, ImportAccountsResponse, Lease, LeaseToken, PluginActionRequest,
+    PluginInfo, PoolEvent, PoolSnapshot, ProjectInfo, ProviderKind, TaskRecord, TaskState,
 };
 
 use crate::plugins::{PluginRegistry, default_plugins_dir};
@@ -128,6 +128,44 @@ fn default_home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
+/// Resolves the local machine hostname for multi-host identification.
+pub fn local_hostname() -> String {
+    static HOST_NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HOST_NAME.get_or_init(resolve_local_hostname).clone()
+}
+
+fn resolve_local_hostname() -> String {
+    for key in ["HOSTNAME", "COMPUTERNAME"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_string();
+            }
+        }
+    }
+    if let Ok(raw) = std::fs::read_to_string("/etc/hostname") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(output) = std::process::Command::new("hostname").arg("-s").output()
+        && output.status.success()
+    {
+        let trimmed = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !trimmed.is_empty() {
+            return trimmed;
+        }
+    }
+    "local".to_string()
+}
+
+/// In-memory test/embedded fallback. The executable overrides this with its
+/// persisted random installation ID before exposing any host routes or relay.
+fn local_host_id() -> HostId {
+    HostId(local_hostname())
+}
+
 fn default_plugin_registry() -> Arc<PluginRegistry> {
     let dir = default_plugins_dir(&default_home_dir());
     Arc::new(PluginRegistry::load_from_dir(&dir))
@@ -174,6 +212,7 @@ struct DaemonStateInner {
     plugins: Arc<PluginRegistry>,
     rex_client: Arc<dyn RexClient>,
     home_dir: Option<PathBuf>,
+    host_id: HostId,
     persist_lock: Arc<Mutex<()>>,
     tasks_persist_lock: Arc<Mutex<()>>,
     dispatch_lock: Arc<Mutex<()>>,
@@ -204,6 +243,7 @@ impl DaemonState {
                 plugins: default_plugin_registry(),
                 rex_client: Arc::new(CliRexClient::new()),
                 home_dir: None,
+                host_id: local_host_id(),
                 persist_lock: Arc::new(Mutex::new(())),
                 tasks_persist_lock: Arc::new(Mutex::new(())),
                 dispatch_lock: Arc::new(Mutex::new(())),
@@ -221,9 +261,19 @@ impl DaemonState {
         if let Some(ref path) = state_path {
             match load_snapshot(path) {
                 Ok(snapshot) => {
+                    if let Some(raw) = snapshot.metadata.get("lease_token_watermark") {
+                        let watermark = raw.parse::<u64>().map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "invalid lease token watermark",
+                            )
+                        })?;
+                        ledger.restore_token_watermark(watermark);
+                    }
                     for account in snapshot.accounts {
                         ledger.upsert_account(account);
                     }
+                    ledger.restore_leases(snapshot.leases, Self::now_secs());
                 }
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {}
                 Err(err) => return Err(err),
@@ -249,6 +299,7 @@ impl DaemonState {
                 plugins: default_plugin_registry(),
                 rex_client: Arc::new(CliRexClient::new()),
                 home_dir: None,
+                host_id: local_host_id(),
                 persist_lock: Arc::new(Mutex::new(())),
                 tasks_persist_lock: Arc::new(Mutex::new(())),
                 dispatch_lock: Arc::new(Mutex::new(())),
@@ -270,6 +321,7 @@ impl DaemonState {
                 plugins: Arc::new(plugins),
                 rex_client: Arc::clone(&self.inner.rex_client),
                 home_dir: self.inner.home_dir.clone(),
+                host_id: self.inner.host_id.clone(),
                 persist_lock: Arc::clone(&self.inner.persist_lock),
                 tasks_persist_lock: Arc::clone(&self.inner.tasks_persist_lock),
                 dispatch_lock: Arc::clone(&self.inner.dispatch_lock),
@@ -291,6 +343,7 @@ impl DaemonState {
                 plugins: Arc::clone(&self.inner.plugins),
                 rex_client,
                 home_dir: self.inner.home_dir.clone(),
+                host_id: self.inner.host_id.clone(),
                 persist_lock: Arc::clone(&self.inner.persist_lock),
                 tasks_persist_lock: Arc::clone(&self.inner.tasks_persist_lock),
                 dispatch_lock: Arc::clone(&self.inner.dispatch_lock),
@@ -312,11 +365,39 @@ impl DaemonState {
                 plugins: Arc::clone(&self.inner.plugins),
                 rex_client: Arc::clone(&self.inner.rex_client),
                 home_dir: Some(home_dir),
+                host_id: self.inner.host_id.clone(),
                 persist_lock: Arc::clone(&self.inner.persist_lock),
                 tasks_persist_lock: Arc::clone(&self.inner.tasks_persist_lock),
                 dispatch_lock: Arc::clone(&self.inner.dispatch_lock),
             }),
         }
+    }
+
+    /// Overrides the local `HostId` stamped onto discovered projects and dispatched tasks.
+    pub fn with_host_id(self, host_id: HostId) -> Self {
+        Self {
+            inner: Arc::new(DaemonStateInner {
+                ledger: Arc::clone(&self.inner.ledger),
+                tasks: Arc::clone(&self.inner.tasks),
+                policy: self.inner.policy.clone(),
+                events: self.inner.events.clone(),
+                state_path: self.inner.state_path.clone(),
+                tasks_path: self.inner.tasks_path.clone(),
+                reset_hook: self.inner.reset_hook.clone(),
+                plugins: Arc::clone(&self.inner.plugins),
+                rex_client: Arc::clone(&self.inner.rex_client),
+                home_dir: self.inner.home_dir.clone(),
+                host_id,
+                persist_lock: Arc::clone(&self.inner.persist_lock),
+                tasks_persist_lock: Arc::clone(&self.inner.tasks_persist_lock),
+                dispatch_lock: Arc::clone(&self.inner.dispatch_lock),
+            }),
+        }
+    }
+
+    /// Returns this daemon's local `HostId`.
+    pub fn host_id(&self) -> &HostId {
+        &self.inner.host_id
     }
 
     fn effective_home_dir(&self) -> PathBuf {
@@ -393,14 +474,17 @@ impl DaemonState {
     /// Lists known local git repositories under `~/src` merged with active Rex sessions.
     pub async fn list_projects(&self) -> Vec<ProjectInfo> {
         let home = self.effective_home_dir();
+        let host_id = self.inner.host_id.clone();
         let rex = Arc::clone(&self.inner.rex_client);
         let sessions = tokio::task::spawn_blocking(move || rex.list_sessions().unwrap_or_default())
             .await
             .unwrap_or_default();
-        let scanned = tokio::task::spawn_blocking(move || scan_src_git_repos(&home))
-            .await
-            .unwrap_or_default();
-        cap_listed_projects(merge_projects_with_rex(scanned, &sessions))
+        let host_for_scan = host_id.clone();
+        let scanned =
+            tokio::task::spawn_blocking(move || scan_src_git_repos(&home, &host_for_scan))
+                .await
+                .unwrap_or_default();
+        cap_listed_projects(merge_projects_with_rex(scanned, &sessions, &host_id))
     }
 
     /// Routes `req` into Rex via `route_dispatch`, spawns the Rex session/window/block,
@@ -409,6 +493,15 @@ impl DaemonState {
         &self,
         req: DispatchRequest,
     ) -> Result<DispatchResponse, DispatchError> {
+        if req
+            .host_id
+            .as_ref()
+            .is_some_and(|host| host != &self.inner.host_id)
+        {
+            return Err(DispatchError::BadRequest(
+                "dispatch targets a different host".to_string(),
+            ));
+        }
         let prompt = req.prompt.trim().to_string();
         let (_at_project, prompt_body) = extract_at_project(&prompt);
         if prompt.is_empty() || prompt_body.trim().is_empty() {
@@ -441,10 +534,13 @@ impl DaemonState {
                 .await
                 .unwrap_or_default();
         let home_for_scan = home.clone();
-        let scanned = tokio::task::spawn_blocking(move || scan_src_git_repos(&home_for_scan))
-            .await
-            .unwrap_or_default();
-        let known_projects = merge_projects_with_rex(scanned, &rex_sessions);
+        let host_id = self.inner.host_id.clone();
+        let host_for_scan = host_id.clone();
+        let scanned =
+            tokio::task::spawn_blocking(move || scan_src_git_repos(&home_for_scan, &host_for_scan))
+                .await
+                .unwrap_or_default();
+        let known_projects = merge_projects_with_rex(scanned, &rex_sessions, &host_id);
 
         let (_, mut routing_config) = load_routing_config(&home);
         for rule in &mut routing_config.rules {
@@ -550,6 +646,7 @@ impl DaemonState {
             headline: format!("Launching in {}/{}", plan.session_label, plan.window_label),
             created_at_secs: now,
             updated_at_secs: now,
+            host_id: Some(host_id),
         };
 
         {
@@ -1442,7 +1539,7 @@ fn repo_latest_mtime(repo_dir: &Path) -> SystemTime {
 }
 
 /// Scans immediate git repositories under `<home>/src`, bounded to `MAX_SCANNED_PROJECTS`.
-fn scan_src_git_repos(home: &Path) -> Vec<ScannedProject> {
+fn scan_src_git_repos(home: &Path, host_id: &HostId) -> Vec<ScannedProject> {
     let src_dir = home.join("src");
     let Ok(entries) = std::fs::read_dir(&src_dir) else {
         return Vec::new();
@@ -1469,6 +1566,7 @@ fn scan_src_git_repos(home: &Path) -> Vec<ScannedProject> {
                 name: name.to_string(),
                 path: path.to_string_lossy().into_owned(),
                 active_rex_session: false,
+                host_id: Some(host_id.clone()),
             },
             mtime,
         });
@@ -1484,6 +1582,7 @@ fn scan_src_git_repos(home: &Path) -> Vec<ScannedProject> {
 fn merge_projects_with_rex(
     scanned: Vec<ScannedProject>,
     sessions: &[RexSessionInfo],
+    host_id: &HostId,
 ) -> Vec<ProjectInfo> {
     let mut by_name: BTreeMap<String, ScannedProject> = BTreeMap::new();
     for proj in scanned {
@@ -1518,6 +1617,7 @@ fn merge_projects_with_rex(
                         name: sess.label.clone(),
                         path: cwd.to_string(),
                         active_rex_session: true,
+                        host_id: Some(host_id.clone()),
                     },
                     mtime,
                 },
@@ -1610,8 +1710,9 @@ mod tests {
             windows: Vec::new(),
         }];
 
-        let scanned = scan_src_git_repos(&home);
-        let sorted = cap_listed_projects(merge_projects_with_rex(scanned, &sessions));
+        let host = HostId("test-host".to_string());
+        let scanned = scan_src_git_repos(&home, &host);
+        let sorted = cap_listed_projects(merge_projects_with_rex(scanned, &sessions, &host));
         let names: Vec<&str> = sorted.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(
             names,
@@ -1638,8 +1739,9 @@ mod tests {
             );
         }
 
-        let scanned = scan_src_git_repos(&home);
-        let capped = cap_listed_projects(merge_projects_with_rex(scanned, &[]));
+        let host = HostId("test-host".to_string());
+        let scanned = scan_src_git_repos(&home, &host);
+        let capped = cap_listed_projects(merge_projects_with_rex(scanned, &[], &host));
         assert_eq!(capped.len(), MAX_LISTED_PROJECTS);
         assert_eq!(capped[0].name, "repo-29");
         assert_eq!(capped[24].name, "repo-05");
@@ -1658,8 +1760,8 @@ mod tests {
                 windows: Vec::new(),
             })
             .collect();
-        let scanned = scan_src_git_repos(&home);
-        let capped_active = cap_listed_projects(merge_projects_with_rex(scanned, &sessions));
+        let scanned = scan_src_git_repos(&home, &host);
+        let capped_active = cap_listed_projects(merge_projects_with_rex(scanned, &sessions, &host));
         assert_eq!(capped_active.len(), 27);
         assert!(capped_active.iter().all(|p| p.active_rex_session));
 

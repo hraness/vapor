@@ -3,9 +3,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use vapor::client::{DAEMON_URL_ENV, DEFAULT_DAEMON_URL, VaporClient};
+use vapor::cloud::{
+    cloud_status, link_cloud_from_stdin, login_cloud, logout_cloud, unlink_cloud_from_stdin,
+};
 use vapor::daemon::{
-    DEFAULT_LISTEN_ADDR, InstallOptions, install_daemon, start_daemon, status_daemon, stop_daemon,
-    uninstall_daemon,
+    DEFAULT_LISTEN_ADDR, InstallOptions, install_daemon, restart_daemon, start_daemon,
+    status_daemon, stop_daemon, uninstall_daemon,
 };
 use vapor::doctor::{collect_doctor_report, format_doctor_report};
 use vapor::rex::{RexEnv, open_url_via_rex, rex_status_summary};
@@ -55,9 +58,17 @@ enum Command {
     },
     DaemonInstall(InstallOptions),
     DaemonStart,
+    DaemonRestart,
     DaemonStop,
     DaemonUninstall,
     DaemonStatus,
+    Login {
+        url: Option<String>,
+    },
+    Logout,
+    CloudStatus,
+    CloudLink,
+    CloudUnlink,
     PluginLs,
     PluginTest {
         name: String,
@@ -67,6 +78,7 @@ enum Command {
         project: Option<String>,
         cwd: Option<String>,
         provider: Option<ProviderKind>,
+        host_id: Option<HostId>,
         prompt: String,
     },
     Tasks,
@@ -117,6 +129,17 @@ where
             Ok(Command::Tasks)
         }
         "doctor" => parse_doctor_args(iter),
+        "login" => parse_login_args(iter),
+        "logout" => {
+            if let Some(flag) = iter.next() {
+                if matches!(flag.as_str(), "-h" | "--help") {
+                    return Ok(Command::Help);
+                }
+                return Err(format!("unexpected argument `{flag}` for `vapor logout`"));
+            }
+            Ok(Command::Logout)
+        }
+        "cloud" => parse_cloud_args(iter),
         other => Err(format!(
             "unknown subcommand `{other}` (run `vapor --help` for usage)"
         )),
@@ -156,6 +179,66 @@ where
         }
     }
     Ok(Command::Doctor { json })
+}
+
+fn parse_login_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let mut url: Option<String> = None;
+    while let Some(flag) = iter.next() {
+        match flag.as_str() {
+            "--url" => {
+                url = Some(next_flag_value(&mut iter, "--url")?);
+            }
+            "-h" | "--help" => return Ok(Command::Help),
+            other => {
+                return Err(format!("unknown flag `{other}` for `vapor login`"));
+            }
+        }
+    }
+    Ok(Command::Login { url })
+}
+
+fn parse_cloud_args<I>(mut iter: I) -> Result<Command, String>
+where
+    I: Iterator<Item = String>,
+{
+    let Some(sub) = iter.next() else {
+        return Err("missing `cloud` subcommand (expected: status)".to_string());
+    };
+    match sub.as_str() {
+        "link" => {
+            if iter.next().as_deref() != Some("--json-stdin") || iter.next().is_some() {
+                return Err(
+                    "use `vapor cloud link --json-stdin` with a credential JSON document on stdin"
+                        .to_string(),
+                );
+            }
+            Ok(Command::CloudLink)
+        }
+        "unlink" => {
+            if iter.next().as_deref() != Some("--json-stdin") || iter.next().is_some() {
+                return Err("use `vapor cloud unlink --json-stdin` with a credential JSON document on stdin".to_string());
+            }
+            Ok(Command::CloudUnlink)
+        }
+        "status" => {
+            if let Some(flag) = iter.next() {
+                if matches!(flag.as_str(), "-h" | "--help") {
+                    return Ok(Command::Help);
+                }
+                return Err(format!(
+                    "unexpected argument `{flag}` for `vapor cloud status`"
+                ));
+            }
+            Ok(Command::CloudStatus)
+        }
+        "-h" | "--help" => Ok(Command::Help),
+        other => Err(format!(
+            "unknown `cloud` subcommand `{other}` (expected: status)"
+        )),
+    }
 }
 
 fn parse_pool_args<I>(mut iter: I) -> Result<Command, String>
@@ -339,12 +422,13 @@ where
             Ok(Command::DaemonInstall(opts))
         }
         "start" => Ok(Command::DaemonStart),
+        "restart" => Ok(Command::DaemonRestart),
         "stop" => Ok(Command::DaemonStop),
         "uninstall" => Ok(Command::DaemonUninstall),
         "status" => Ok(Command::DaemonStatus),
         "-h" | "--help" => Ok(Command::Help),
         other => Err(format!(
-            "unknown `daemon` subcommand `{other}` (expected: install, start, stop, uninstall, status)"
+            "unknown `daemon` subcommand `{other}` (expected: install, start, restart, stop, uninstall, status)"
         )),
     }
 }
@@ -402,6 +486,7 @@ where
     let mut project: Option<String> = None;
     let mut cwd: Option<String> = None;
     let mut provider: Option<ProviderKind> = None;
+    let mut host_id: Option<HostId> = None;
     let mut prompt_parts: Vec<String> = Vec::new();
     let mut parsing_flags = true;
 
@@ -426,6 +511,10 @@ where
                     provider = Some(parse_provider(&raw)?);
                     continue;
                 }
+                "--host" => {
+                    host_id = Some(HostId(next_flag_value(&mut iter, "--host")?));
+                    continue;
+                }
                 other if other.starts_with('-') && prompt_parts.is_empty() => {
                     return Err(format!("unknown flag `{other}` for `vapor dispatch`"));
                 }
@@ -446,6 +535,7 @@ where
         project,
         cwd,
         provider,
+        host_id,
         prompt,
     })
 }
@@ -506,7 +596,7 @@ USAGE:
   vapor claude [--task <id>] [args...]
   vapor codex [--task <id>] [args...]
   vapor agy [--task <id>] [args...]
-  vapor dispatch [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
+  vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
   vapor tasks
   vapor pool ls
   vapor pool add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>]
@@ -517,7 +607,12 @@ USAGE:
   vapor pool rm <account-id> [--force]
   vapor pool claim-reset <account-id>
   vapor daemon install [--listen 127.0.0.1:7845] [--state ~/.config/vapor/pool.json] [--force]
-  vapor daemon start | stop | uninstall | status
+  vapor daemon start | restart | stop | uninstall | status
+  vapor login [--url https://vapor.town]
+  vapor logout
+  vapor cloud status
+  vapor cloud link --json-stdin
+  vapor cloud unlink --json-stdin
   vapor plugin ls
   vapor plugin test <name>
   vapor rex status
@@ -756,6 +851,10 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             start_daemon()?;
             Ok(0)
         }
+        Command::DaemonRestart => {
+            restart_daemon()?;
+            Ok(0)
+        }
         Command::DaemonStop => {
             stop_daemon()?;
             Ok(0)
@@ -765,6 +864,11 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             Ok(0)
         }
         Command::DaemonStatus => status_daemon().await,
+        Command::Login { url } => login_cloud(url.as_deref()).await,
+        Command::Logout => logout_cloud().await,
+        Command::CloudStatus => cloud_status().await,
+        Command::CloudLink => link_cloud_from_stdin().await,
+        Command::CloudUnlink => unlink_cloud_from_stdin(),
         Command::PoolStatus => {
             let client = VaporClient::from_env()?;
             let daemon_healthy = client.health().await.unwrap_or(false);
@@ -856,6 +960,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             project,
             cwd,
             provider,
+            host_id,
             prompt,
         } => {
             let client = VaporClient::from_env()?;
@@ -864,6 +969,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 project,
                 cwd,
                 provider,
+                host_id,
             };
             let resp = client.dispatch_task(&req).await?;
             let task = resp.task;
@@ -1467,6 +1573,46 @@ mod tests {
     }
 
     #[test]
+    fn parses_cloud_and_login_commands() {
+        assert_eq!(
+            parse_args(vec_s(&["cloud", "link", "--json-stdin"])).unwrap(),
+            Command::CloudLink
+        );
+        assert!(
+            parse_args(vec_s(&[
+                "cloud",
+                "link",
+                "--token",
+                "should-not-be-on-argv"
+            ]))
+            .is_err()
+        );
+        assert_eq!(
+            parse_args(vec_s(&["login"])).unwrap(),
+            Command::Login { url: None }
+        );
+        assert_eq!(
+            parse_args(vec_s(&["login", "--url", "https://vapor.town"])).unwrap(),
+            Command::Login {
+                url: Some("https://vapor.town".to_string()),
+            }
+        );
+        assert_eq!(parse_args(vec_s(&["logout"])).unwrap(), Command::Logout);
+        assert_eq!(
+            parse_args(vec_s(&["cloud", "status"])).unwrap(),
+            Command::CloudStatus
+        );
+        assert_eq!(
+            parse_args(vec_s(&["daemon", "restart"])).unwrap(),
+            Command::DaemonRestart
+        );
+        assert!(parse_args(vec_s(&["cloud"])).is_err());
+        assert!(parse_args(vec_s(&["cloud", "nope"])).is_err());
+        assert!(parse_args(vec_s(&["login", "--unknown"])).is_err());
+        assert!(parse_args(vec_s(&["logout", "extra"])).is_err());
+    }
+
+    #[test]
     fn parses_dispatch_tasks_and_extracts_task_flag() {
         assert_eq!(
             parse_args(vec_s(&[
@@ -1486,10 +1632,21 @@ mod tests {
                 project: Some("vapor".to_string()),
                 cwd: Some("/tmp/vapor".to_string()),
                 provider: Some(ProviderKind::Codex),
+                host_id: None,
                 prompt: "fix ci lint".to_string(),
             }
         );
         assert_eq!(parse_args(vec_s(&["tasks"])).unwrap(), Command::Tasks);
+        assert_eq!(
+            parse_args(vec_s(&["dispatch", "--host", "host-1", "run tests"])).unwrap(),
+            Command::Dispatch {
+                project: None,
+                cwd: None,
+                provider: None,
+                host_id: Some(HostId("host-1".to_string())),
+                prompt: "run tests".to_string(),
+            }
+        );
 
         let mut args = vec_s(&["--task", "task-42", "--model", "opus"]);
         let tid = extract_task_flag(&mut args).unwrap();

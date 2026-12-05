@@ -52,6 +52,42 @@ impl PoolLedger {
         self.accounts.insert(account.id.clone(), account);
     }
 
+    /// Restores unexpired leases (e.g. from persisted `pool.json`), advances `next_token`
+    /// past all restored fencing tokens, and recomputes account active session counts.
+    pub fn restore_leases(&mut self, leases: Vec<Lease>, now_secs: u64) {
+        for lease in leases {
+            // Even expired/removed records fence every token previously observed.
+            self.next_token = self.next_token.max(lease.token.0.saturating_add(1));
+            if lease.expires_at_secs <= now_secs {
+                continue;
+            }
+            if lease.token.0 == 0
+                || lease.token.0 == u64::MAX
+                || !self
+                    .accounts
+                    .get(&lease.account_id)
+                    .is_some_and(|account| account.provider == lease.provider)
+            {
+                continue;
+            }
+            self.leases.entry(lease.token).or_insert(lease);
+        }
+
+        let account_ids: Vec<AccountId> = self.accounts.keys().cloned().collect();
+        for id in account_ids {
+            let (active, frontier) = self.count_leases_for_account(&id);
+            if let Some(acc) = self.accounts.get_mut(&id) {
+                acc.active_sessions = active;
+                acc.active_frontier_sessions = frontier;
+            }
+        }
+    }
+
+    /// Restores the durable fencing watermark even when no active leases remain.
+    pub fn restore_token_watermark(&mut self, watermark: u64) {
+        self.next_token = self.next_token.max(watermark.saturating_add(1));
+    }
+
     /// Insert-only import of discovered accounts.
     ///
     /// Skips any account whose `id` OR normalized `config_dir` is already present in the ledger,
@@ -265,10 +301,7 @@ impl PoolLedger {
         let (account_id, provider, tier) = selected?;
 
         let token = LeaseToken(self.next_token);
-        self.next_token = self
-            .next_token
-            .checked_add(1)
-            .expect("lease token space exhausted");
+        self.next_token = self.next_token.checked_add(1)?;
 
         let lease = Lease {
             token,
@@ -341,7 +374,10 @@ impl PoolLedger {
             generated_at_secs: now_secs,
             accounts: self.accounts.values().cloned().collect(),
             leases: self.leases.values().cloned().collect(),
-            metadata: BTreeMap::new(),
+            metadata: BTreeMap::from([(
+                "lease_token_watermark".to_string(),
+                self.next_token.saturating_sub(1).to_string(),
+            )]),
         }
     }
 
@@ -812,6 +848,108 @@ mod tests {
         }
     }
 
+    #[test]
+    fn restore_leases_filters_expired_advances_next_token_and_recomputes_counts() {
+        let mut ledger = PoolLedger::new();
+        ledger.upsert_account(make_account("claude:a", ProviderKind::Claude));
+        ledger.upsert_account(make_account("codex:b", ProviderKind::Codex));
+
+        let leases = vec![
+            Lease {
+                token: LeaseToken(10),
+                session_id: SessionId("s-expired".into()),
+                host_id: HostId("mac-1".into()),
+                account_id: AccountId("claude:a".into()),
+                provider: ProviderKind::Claude,
+                tier: ModelTier::Frontier,
+                acquired_at_secs: 100,
+                expires_at_secs: 200, // expired at now=200
+            },
+            Lease {
+                token: LeaseToken(11),
+                session_id: SessionId("s-live-frontier".into()),
+                host_id: HostId("mac-1".into()),
+                account_id: AccountId("claude:a".into()),
+                provider: ProviderKind::Claude,
+                tier: ModelTier::Frontier,
+                acquired_at_secs: 150,
+                expires_at_secs: 300,
+            },
+            Lease {
+                token: LeaseToken(15),
+                session_id: SessionId("s-live-standard".into()),
+                host_id: HostId("mac-1".into()),
+                account_id: AccountId("claude:a".into()),
+                provider: ProviderKind::Claude,
+                tier: ModelTier::Standard,
+                acquired_at_secs: 160,
+                expires_at_secs: 350,
+            },
+            Lease {
+                token: LeaseToken(20),
+                session_id: SessionId("s-orphan".into()),
+                host_id: HostId("mac-1".into()),
+                account_id: AccountId("missing:account".into()),
+                provider: ProviderKind::Claude,
+                tier: ModelTier::Standard,
+                acquired_at_secs: 160,
+                expires_at_secs: 350,
+            },
+        ];
+
+        ledger.restore_leases(leases, 200);
+        ledger.verify_invariants().unwrap();
+
+        assert!(ledger.get_lease(LeaseToken(10)).is_none());
+        assert!(ledger.get_lease(LeaseToken(11)).is_some());
+        assert!(ledger.get_lease(LeaseToken(15)).is_some());
+        assert!(ledger.get_lease(LeaseToken(20)).is_none());
+
+        let acc = ledger.get_account(&AccountId("claude:a".into())).unwrap();
+        assert_eq!(acc.active_sessions, 2);
+        assert_eq!(acc.active_frontier_sessions, 1);
+
+        // Even orphaned/expired records retain their previously observed fence.
+        let policy = RoutingPolicy::default();
+        let next = ledger
+            .acquire(
+                &make_req("s-new", ProviderKind::Codex, ModelTier::Frontier),
+                210,
+                &policy,
+            )
+            .expect("acquire next lease");
+        assert_eq!(next.token, LeaseToken(21));
+        ledger.verify_invariants().unwrap();
+    }
+
+    #[test]
+    fn restore_watermark_survives_released_leases_and_exhaustion_fails_closed() {
+        let mut ledger = PoolLedger::new();
+        ledger.upsert_account(make_account("claude:a", ProviderKind::Claude));
+        let request = make_req("s", ProviderKind::Claude, ModelTier::Standard);
+        let first = ledger
+            .acquire(&request, 100, &RoutingPolicy::default())
+            .unwrap();
+        ledger.release(first.token);
+        let snapshot = ledger.snapshot(101);
+        assert!(snapshot.leases.is_empty());
+        let mut restored = PoolLedger::new();
+        restored.upsert_account(make_account("claude:a", ProviderKind::Claude));
+        restored
+            .restore_token_watermark(snapshot.metadata["lease_token_watermark"].parse().unwrap());
+        let next = restored
+            .acquire(&request, 101, &RoutingPolicy::default())
+            .unwrap();
+        assert!(next.token > first.token);
+        restored.restore_token_watermark(u64::MAX);
+        assert!(
+            restored
+                .acquire(&request, 102, &RoutingPolicy::default())
+                .is_none()
+        );
+        restored.verify_invariants().unwrap();
+    }
+
     #[derive(Debug, Clone)]
     enum LedgerOp {
         Acquire {
@@ -833,6 +971,7 @@ mod tests {
         Upsert {
             acc_idx: usize,
         },
+        Restart,
     }
 
     fn arb_op() -> impl Strategy<Value = LedgerOp> {
@@ -861,6 +1000,7 @@ mod tests {
             (0usize..32).prop_map(|token_idx| LedgerOp::Release { token_idx }),
             (0u64..80).prop_map(|advance_secs| LedgerOp::Expire { advance_secs }),
             (0usize..4).prop_map(|acc_idx| LedgerOp::Upsert { acc_idx }),
+            Just(LedgerOp::Restart),
         ]
     }
 
@@ -917,6 +1057,14 @@ mod tests {
                         acc.active_sessions = 42;
                         acc.active_frontier_sessions = 42;
                         ledger.upsert_account(acc);
+                    }
+                    LedgerOp::Restart => {
+                        let snapshot = ledger.snapshot(now);
+                        let mut restored = PoolLedger::new();
+                        for account in snapshot.accounts { restored.upsert_account(account); }
+                        restored.restore_token_watermark(snapshot.metadata["lease_token_watermark"].parse().unwrap());
+                        restored.restore_leases(snapshot.leases, now);
+                        ledger = restored;
                     }
                 }
                 prop_assert!(ledger.verify_invariants().is_ok());

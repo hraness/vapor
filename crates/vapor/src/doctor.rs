@@ -1189,6 +1189,7 @@ mod tests {
             headline: String::new(),
             created_at_secs: 1,
             updated_at_secs: 1,
+            host_id: None,
         };
         let tasks = vec![
             mk("1", TaskState::Launching),

@@ -4,11 +4,14 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-# Pre-compile workspace tests so workspace_test_ms measures warm test execution time, not rustc compilation.
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --no-run --quiet
+# Keep rustdoc validation outside the warm-runtime metric: --no-run does not
+# precompile doc tests, so timing default `cargo test` includes compiler work.
+# Documentation examples retain their own mandatory gate.
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --doc --quiet
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --all-targets --no-run --quiet
 
 START_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
-cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --quiet
+cargo test --manifest-path "$ROOT_DIR/Cargo.toml" --workspace --all-targets --quiet
 END_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
 ELAPSED_MS=$((END_MS - START_MS))
 

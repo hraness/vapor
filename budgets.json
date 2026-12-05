@@ -6,7 +6,7 @@
       "max": 10000,
       "unit": "ms",
       "goal": 4000,
-      "note": "Warm cargo test --workspace wall-clock duration (ratcheted 15000 -> 10000 ms; measured ~6.5s)."
+      "note": "Warm cargo test --workspace --all-targets wall-clock duration; rustdoc is checked separately before timing so compiler work is excluded (ratcheted 15000 -> 10000 ms)."
     },
     "route_dispatch_us_p99": {
       "max": 6,

@@ -308,6 +308,8 @@ pub struct TaskRecord {
     pub headline: String,
     pub created_at_secs: u64,
     pub updated_at_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<HostId>,
 }
 
 /// Request payload for `POST /v1/dispatch`.
@@ -320,6 +322,8 @@ pub struct DispatchRequest {
     pub cwd: Option<String>,
     #[serde(default)]
     pub provider: Option<ProviderKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<HostId>,
 }
 
 /// Response payload for `POST /v1/dispatch`.
@@ -360,6 +364,19 @@ pub struct ProjectInfo {
     pub name: String,
     pub path: String,
     pub active_rex_session: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<HostId>,
+}
+
+/// Summary of a host participating in a multi-host Vapor pool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostSummary {
+    pub host_id: HostId,
+    pub name: String,
+    pub online: bool,
+    pub last_seen_secs: u64,
+    pub project_count: u32,
+    pub active_tasks: u32,
 }
 
 /// Outcome of a native or plugin-backed earned-reset claim attempt.
@@ -655,6 +672,7 @@ mod tests {
             headline: "Running on claude:work".to_string(),
             created_at_secs: 1_765_000_000,
             updated_at_secs: 1_765_000_120,
+            host_id: None,
         };
 
         let dispatch_response = DispatchResponse {
@@ -673,6 +691,7 @@ mod tests {
             name: "vapor".to_string(),
             path: "/Users/dev/src/vapor".to_string(),
             active_rex_session: true,
+            host_id: None,
         };
 
         let events = [
@@ -791,5 +810,54 @@ mod tests {
             "vapor-proto golden fixture drift detected in {}; run `UPDATE_FIXTURES=1 cargo test -p vapor-proto` if the schema change is intentional",
             fixture_path.display()
         );
+    }
+
+    #[test]
+    fn host_summary_and_optional_host_id_round_trip_backward_compatible() {
+        let summary = HostSummary {
+            host_id: HostId("macbook-pro".to_string()),
+            name: "MacBook Pro".to_string(),
+            online: true,
+            last_seen_secs: 1_765_000_500,
+            project_count: 12,
+            active_tasks: 3,
+        };
+        let encoded = serde_json::to_string(&summary).expect("serialize HostSummary");
+        let decoded: HostSummary = serde_json::from_str(&encoded).expect("deserialize HostSummary");
+        assert_eq!(decoded, summary);
+
+        // Wire payloads without host_id deserialize to None, and None is omitted on serialization.
+        let legacy_project = r#"{"name":"vapor","path":"/src/vapor","active_rex_session":false}"#;
+        let project: ProjectInfo =
+            serde_json::from_str(legacy_project).expect("deserialize legacy ProjectInfo");
+        assert_eq!(project.host_id, None);
+        let reencoded = serde_json::to_string(&project).expect("serialize ProjectInfo");
+        assert!(!reencoded.contains("host_id"));
+
+        let tagged_project = ProjectInfo {
+            host_id: Some(HostId("mac-1".to_string())),
+            ..project
+        };
+        let tagged_json = serde_json::to_string(&tagged_project).expect("serialize tagged project");
+        assert!(tagged_json.contains(r#""host_id":"mac-1""#));
+
+        let legacy_dispatch = r#"{"prompt":"fix lint"}"#;
+        let dispatch: DispatchRequest =
+            serde_json::from_str(legacy_dispatch).expect("deserialize legacy DispatchRequest");
+        assert_eq!(dispatch.host_id, None);
+        assert!(
+            !serde_json::to_string(&dispatch)
+                .unwrap()
+                .contains("host_id")
+        );
+
+        let tagged_dispatch = DispatchRequest {
+            host_id: Some(HostId("mac-2".to_string())),
+            ..dispatch
+        };
+        let tagged_dispatch_json = serde_json::to_string(&tagged_dispatch).unwrap();
+        let decoded_dispatch: DispatchRequest =
+            serde_json::from_str(&tagged_dispatch_json).unwrap();
+        assert_eq!(decoded_dispatch.host_id, Some(HostId("mac-2".to_string())));
     }
 }

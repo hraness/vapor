@@ -737,6 +737,7 @@ mod tests {
             name: name.to_string(),
             path: path.to_string(),
             active_rex_session: active,
+            host_id: None,
         }
     }
 
