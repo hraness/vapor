@@ -16,5 +16,5 @@ if command -v osascript >/dev/null 2>&1; then
     -e 'display notification (item 1 of argv) with title (item 2 of argv)' \
     -e 'end run' "$message" "$title"
 elif command -v notify-send >/dev/null 2>&1; then
-  notify-send "$title" "$message"
+  notify-send -- "$title" "$message"
 fi

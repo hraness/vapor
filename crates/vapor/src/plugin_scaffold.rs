@@ -25,6 +25,14 @@ pub const KNOWN_EVENTS: &[&str] = &[
     "*",
 ];
 
+/// Capabilities a plugin can answer in `capabilities = [...]` (plus `claim_reset:<provider>`).
+pub const KNOWN_CAPABILITIES: &[&str] = &[
+    "name_task",
+    "route_dispatch",
+    "select_account",
+    "claim_reset:<provider>",
+];
+
 /// `plugin.toml` of the ejected session namer.
 pub const SESSION_NAMER_MANIFEST: &str = r#"# session-namer: names each session after what it is working on.
 #
@@ -189,6 +197,23 @@ pub fn validate_events(events: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// Checks the capability name given to `--capability`.
+pub fn validate_capability(capability: &str) -> Result<(), String> {
+    let valid = matches!(
+        capability,
+        "name_task" | "route_dispatch" | "select_account" | "claim_reset"
+    ) || capability
+        .strip_prefix("claim_reset:")
+        .is_some_and(|provider| validate_plugin_name(provider).is_ok());
+    if !valid {
+        return Err(format!(
+            "unknown capability `{capability}` (capabilities: {})",
+            KNOWN_CAPABILITIES.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 /// The files of the ejected copy of a built-in.
 pub fn eject_files(builtin: &str) -> Result<Vec<ScaffoldFile>, String> {
     match builtin.strip_prefix("builtin:").unwrap_or(builtin) {
@@ -321,15 +346,23 @@ pub fn write_plugin(
     force: bool,
 ) -> Result<PathBuf, String> {
     let dir = plugins_dir.join(name);
-    if dir.exists() && !force {
+    if fs::symlink_metadata(&dir).is_ok() && !force {
         return Err(format!(
             "{} already exists; edit it there, or pass --force to replace its files",
             dir.display()
         ));
     }
+    if fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        fs::remove_file(&dir)
+            .map_err(|e| format!("cannot replace symlink {}: {e}", dir.display()))?;
+    }
     fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     for file in files {
         let path = dir.join(file.name);
+        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink()) {
+            fs::remove_file(&path)
+                .map_err(|e| format!("cannot replace symlink {}: {e}", path.display()))?;
+        }
         fs::write(&path, &file.contents)
             .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
         #[cfg(unix)]
@@ -453,6 +486,26 @@ mod tests {
         assert!(validate_events(&["task_lifecycle".into(), "limit_hit".into()]).is_ok());
         assert!(validate_events(&["task_lifecyle".into()]).is_err());
         assert!(validate_events(&[]).is_err());
+
+        for good in [
+            "name_task",
+            "route_dispatch",
+            "select_account",
+            "claim_reset:claude",
+            "claim_reset:codex",
+        ] {
+            assert!(validate_capability(good).is_ok(), "{good:?}");
+        }
+        for bad in [
+            "",
+            "task_name",
+            "claim_reset:",
+            "claim_reset:../x",
+            "name_task\"\ncommand = [\"/bin/sh",
+            "name_task\nid",
+        ] {
+            assert!(validate_capability(bad).is_err(), "{bad:?}");
+        }
 
         let events = new_plugin_files(
             "notify",

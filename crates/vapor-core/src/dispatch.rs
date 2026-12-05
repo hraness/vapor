@@ -124,6 +124,13 @@ pub struct RouteIntent {
     pane_label: String,
 }
 
+impl RouteIntent {
+    /// Base window bucket label before any numbered spill suffix (`-2`, `-3`, ...).
+    pub fn window_label(&self) -> &str {
+        &self.window_label
+    }
+}
+
 /// Declarative result retaining the logical target for safe plugin composition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedDispatch {

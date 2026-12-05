@@ -1141,7 +1141,7 @@ done
         fs::write(
             &slow_claude,
             r#"#!/bin/sh
-sleep 0.35
+sleep 0.15
 printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"result":"Current session: 25%% used (resets 4pm)\\nCurrent week (all models): 50%% used (resets Dec 10, 12pm)"}'
 "#,
         )

@@ -364,9 +364,10 @@ fn dst_tui_chaos_10_seeds_aggressive() {
     assert!(saw_vert, "expected vertical split (< 155 cols) renders");
     assert!(saw_sessions_pane, "expected Sessions pane focus");
 
+    let max_secs = if cfg!(debug_assertions) { 5.0 } else { 2.0 };
     assert!(
-        elapsed.as_secs_f64() < 2.0,
-        "10 seeds x 80 ticks TUI chaos took {:.3}s (must be < 2.0s)",
+        elapsed.as_secs_f64() < max_secs,
+        "10 seeds x 80 ticks TUI chaos took {:.3}s (must be < {max_secs:.1}s)",
         elapsed.as_secs_f64()
     );
 }

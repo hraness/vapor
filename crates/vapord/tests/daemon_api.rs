@@ -3057,3 +3057,143 @@ printf '%s\n' "$payload" >> payloads.jsonl"#,
 
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reuse_checks_are_scoped_to_target_group_and_work_after_plugin_redirect() {
+    let mock = Arc::new(MockRexClient::new());
+    let (state, dir) = state_with_project("target-proj", &mock);
+    std::fs::create_dir_all(dir.join("home/src/other-proj/.git")).unwrap();
+    std::fs::create_dir_all(dir.join("home/.config/vapor")).unwrap();
+    std::fs::write(
+        dir.join("home/.config/vapor/routing.toml"),
+        "max_panes_per_window = 2\n",
+    )
+    .unwrap();
+    let plugins = dir.join("plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    let state = state.with_plugins(PluginRegistry::load_from_dir(&plugins));
+
+    // Create 10 exited panes in an unrelated project session ("other-proj"), exceeding MAX_REUSE_CHECKS (8).
+    for i in 1..=10 {
+        let mut req = dispatch_req(&format!("unrelated work {i}"));
+        req.project = Some("other-proj".to_string());
+        let t = state.dispatch_task(req).await.unwrap().task;
+        attach(&state, &t, &format!("other-sess-{i}")).await;
+        end_session(&state, &format!("other-sess-{i}"));
+        if let Some(ref blk) = t.rex_block {
+            mock.inner.lock().unwrap().exited.push(blk.clone());
+        }
+    }
+
+    // Fill target-proj's `ci` bucket (2 panes) and mark its first pane exited.
+    let ci_one = state
+        .dispatch_task(dispatch_req("run ci build one"))
+        .await
+        .unwrap()
+        .task;
+    let ci_two = state
+        .dispatch_task(dispatch_req("run ci build two"))
+        .await
+        .unwrap()
+        .task;
+    assert_eq!(ci_one.rex_window, ci_two.rex_window);
+    attach(&state, &ci_one, "ci-sess-1").await;
+    end_session(&state, "ci-sess-1");
+    mock.inner
+        .lock()
+        .unwrap()
+        .exited
+        .push(ci_one.rex_block.clone().unwrap());
+
+    // Add 1 pane in `main` so a non-CI prompt defaults to SplitBlock in `main`, then have a
+    // route_dispatch plugin redirect it to `ci` (which is full, with an exited pane).
+    let _main_one = state
+        .dispatch_task(dispatch_req("draft notes"))
+        .await
+        .unwrap()
+        .task;
+    write_plugin(
+        &plugins,
+        "redirect-ci",
+        "capabilities = [\"route_dispatch\"]",
+        "cat >/dev/null\necho '{\"window_label\":\"ci\"}'",
+    );
+    state.reload_plugins();
+
+    let redirected = state
+        .dispatch_task(dispatch_req("draft second note"))
+        .await
+        .unwrap()
+        .task;
+    assert_eq!(
+        redirected.rex_window, ci_one.rex_window,
+        "plugin redirect into full `ci` window must reuse its exited pane even with 10 exited panes in other-proj"
+    );
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn slow_unpin_cannot_overwrite_a_title_pinned_while_namer_ran() {
+    let mock = Arc::new(MockRexClient::new());
+    let (state, dir) = state_with_project("unpin-race", &mock);
+    let plugins = dir.join("plugins");
+    std::fs::create_dir_all(&plugins).unwrap();
+    let state = state.with_plugins(PluginRegistry::load_from_dir(&plugins));
+
+    let started_flag = plugins.join("namer-started");
+    write_plugin(
+        &plugins,
+        "slow-namer",
+        "capabilities = [\"name_task\"]",
+        &format!(
+            "cat >/dev/null\n: > '{}'\nsleep 0.15\necho 'Stale auto name'",
+            started_flag.display()
+        ),
+    );
+    state.reload_plugins();
+
+    let task = state
+        .dispatch_task(dispatch_req("investigate unpin race"))
+        .await
+        .unwrap()
+        .task;
+    let _ = std::fs::remove_file(&started_flag);
+    state
+        .rename_task(&task.id, Some("Initial pin"))
+        .await
+        .unwrap();
+
+    // Start unpinning (`None`), wait until slow-namer is running, then pin "Release blocker".
+    let state_for_unpin = state.clone();
+    let id_for_unpin = task.id.clone();
+    let unpin_fut =
+        tokio::spawn(async move { state_for_unpin.rename_task(&id_for_unpin, None).await });
+
+    for _ in 0..100 {
+        if started_flag.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(started_flag.exists(), "slow-namer should have started");
+
+    let pinned = state
+        .rename_task(&task.id, Some("Release blocker"))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pinned.title, "Release blocker");
+    assert!(pinned.title_pinned);
+
+    let after_unpin = unpin_fut.await.unwrap().unwrap().unwrap();
+    assert_eq!(after_unpin.title, "Release blocker");
+    assert!(after_unpin.title_pinned);
+    let final_task = state.get_task(&task.id).unwrap();
+    assert_eq!(final_task.title, "Release blocker");
+    assert!(final_task.title_pinned);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}

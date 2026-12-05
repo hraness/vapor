@@ -1377,6 +1377,8 @@ async fn run_hook_process_with_timeout(
     let mut command = Command::new(resolve_program(program, plugin_dir));
     command
         .args(args)
+        .env_remove("VAPOR_RELAY_TOKEN")
+        .env_remove("VAPOR_AUTH_TOKEN")
         .envs(env.iter().map(|(name, value)| (name, value)))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1934,7 +1936,7 @@ enabled = false
             .invoke_json_action::<_, PluginActionResponse>(
                 "claim_reset:claude",
                 &req,
-                Some(Duration::from_millis(250)),
+                Some(Duration::from_millis(100)),
             )
             .await
             .expect("a plugin claims resets")
@@ -2417,5 +2419,91 @@ with socket.socket(socket.AF_UNIX) as connection:
             resolve_program("./name.sh", None),
             PathBuf::from("./name.sh")
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn plugin_processes_do_not_inherit_daemon_auth_or_relay_tokens() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new("scrub-secrets");
+        let plugin_dir = tmp.path().join("env-check");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        let script = plugin_dir.join("run.sh");
+        let dump = plugin_dir.join("seen.txt");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ncat >/dev/null\nprintf 'relay=%s|auth=%s\\n' \"${{VAPOR_RELAY_TOKEN:-}}\" \"${{VAPOR_AUTH_TOKEN:-}}\" > '{}'\necho '{{\"title\":\"clean\"}}'\n",
+                dump.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manifest_path = plugin_dir.join("plugin.toml");
+        std::fs::write(
+            &manifest_path,
+            "name = \"env-check\"\ncommand = [\"./run.sh\"]\ncapabilities = [\"name_task\"]\n",
+        )
+        .unwrap();
+
+        let manifest = parse_plugin_toml(
+            &std::fs::read_to_string(&manifest_path).unwrap(),
+            manifest_path,
+        )
+        .unwrap();
+
+        // Set in process env temporarily inside this test, then restore.
+        // SAFETY: test-only env check; restored immediately after spawning the child.
+        unsafe {
+            std::env::set_var("VAPOR_RELAY_TOKEN", "secret-relay-token");
+            std::env::set_var("VAPOR_AUTH_TOKEN", "secret-auth-token");
+        }
+        let res = run_hook_process_with_timeout(
+            &manifest,
+            "{}",
+            Duration::from_secs(2),
+            &[("VAPOR_EVENT".to_string(), "name_task".to_string())],
+        )
+        .await;
+        unsafe {
+            std::env::remove_var("VAPOR_RELAY_TOKEN");
+            std::env::remove_var("VAPOR_AUTH_TOKEN");
+        }
+        assert!(res.is_ok(), "{}", res.err().unwrap_or_default());
+        let seen = std::fs::read_to_string(&dump).unwrap();
+        assert_eq!(seen.trim(), "relay=|auth=");
+    }
+
+    #[test]
+    fn refresh_if_changed_picks_up_manifest_edits_without_explicit_reload() {
+        let tmp = TempDir::new("auto-refresh");
+        let dir = tmp.path().join("namer");
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = dir.join("plugin.toml");
+        std::fs::write(
+            &manifest,
+            "name = \"namer\"\ncommand = [\"/bin/true\"]\ncapabilities = [\"name_task\"]\nenabled = true\n",
+        )
+        .unwrap();
+        let registry = PluginRegistry::load_from_dir(tmp.path());
+        assert!(registry.active_capability_plugin("name_task").is_some());
+
+        // Add a second plugin folder so count/stamp definitely changes regardless of fs mtime granularity.
+        let dir2 = tmp.path().join("extra");
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(
+            dir2.join("plugin.toml"),
+            "name = \"extra\"\ncommand = [\"/bin/true\"]\nevents = [\"task_lifecycle\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &manifest,
+            "name = \"namer\"\ncommand = [\"/bin/true\"]\ncapabilities = [\"name_task\"]\nenabled = false\n",
+        )
+        .unwrap();
+        registry.state.write().unwrap().last_check = None;
+        assert!(registry.active_capability_plugin("name_task").is_none());
+        assert_eq!(registry.list_info().len(), 3);
     }
 }

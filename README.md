@@ -127,7 +127,7 @@ Use one or all of them.
 | `vapor dispatch [--project <p>] [--cwd <dir>] [--provider <claude\|codex\|agy>] <prompt>` | Send a task into its own Rex pane. Needs Rex. |
 | `vapor tasks` | List tasks and their state, including sessions you started by hand. |
 | `vapor tasks rename <id> <name>` · `rename <id> --auto` | Give a session a name that sticks, or let its name follow the work again. |
-| `vapor plugin ls` · `vapor plugin test <name>` | See installed plugins and built-ins, with each one's last error, and try one. |
+| `vapor plugin ls` · `vapor plugin reload` · `vapor plugin test <name>` | See installed plugins and built-ins, reread the plugins folder, and try one. |
 | `vapor plugin new <name>` · `vapor plugin eject session-namer` | Start a plugin, or get an editable copy of a built-in. |
 | `vapor daemon install\|start\|restart\|stop\|status` | Manage the local service on a Mac. On Linux, run `vapord --state ~/.config/vapor/pool.json` yourself. |
 | `vapor login` · `vapor cloud status` | Link this machine to Cloud Relay (Vapor Pro). |

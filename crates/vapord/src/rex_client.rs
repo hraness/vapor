@@ -333,10 +333,7 @@ impl RexClient for CliRexClient {
         // by what Rex has now.
         let sessions = self.list_sessions().unwrap_or_default();
         let target = locate_focus_target(&sessions, rex_session, rex_window, rex_block);
-        let session_id = target
-            .session_id
-            .clone()
-            .unwrap_or_else(|| rex_session.to_string());
+        let session_id = target.session_id.clone().unwrap_or_default();
 
         // Focusing a block also makes its tab the session's active one. With the block gone,
         // its tab is the closest thing left.
@@ -352,7 +349,7 @@ impl RexClient for CliRexClient {
         // Asking the app itself to switch session only works with Remote Control turned on
         // in Rex's settings. Otherwise the caller has to do it (`needs_app_activate`).
         let mut needs_app_activate = true;
-        if target.session_id.is_some()
+        if !session_id.is_empty()
             && let Ok(clients_raw) = self.query_rex(&["client", "ls", "--json"])
         {
             for client_id in parse_gui_client_ids(&clients_raw) {
@@ -1414,6 +1411,17 @@ esac
             .expect("focus_block");
         assert!(focus.focused_block);
         assert!(!focus.needs_app_activate);
+        assert_eq!(focus.rex_session, "sess:1");
+        assert_eq!(focus.rex_session_label.as_deref(), Some("vapor"));
+
+        // Focusing a task whose Rex session was closed reports an empty rex_session.
+        let missing = client
+            .focus_block("sess:closed", Some("win:gone"), Some("blk:gone"))
+            .expect("focus_block for closed session");
+        assert!(!missing.focused_block);
+        assert!(missing.needs_app_activate);
+        assert_eq!(missing.rex_session, "");
+        assert_eq!(missing.rex_session_label, None);
 
         let log = std::fs::read_to_string(&log_file).unwrap();
         assert!(log.contains("session ls --json --autostart=false --timeout=2s"));

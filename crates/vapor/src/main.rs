@@ -580,7 +580,10 @@ where
                 (Some(_), Some(_)) => {
                     return Err("pass `--capability` or `--events`, not both".to_string());
                 }
-                (Some(capability), None) => Scaffold::Capability(capability),
+                (Some(capability), None) => {
+                    plugin_scaffold::validate_capability(&capability)?;
+                    Scaffold::Capability(capability)
+                }
                 (None, Some(events)) => {
                     plugin_scaffold::validate_events(&events)?;
                     Scaffold::Events(events)
@@ -1130,7 +1133,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 let home = env::var_os("HOME")
                     .map(PathBuf::from)
                     .unwrap_or_else(|| PathBuf::from("."));
-                scan_local_plugins(&home)
+                offline_plugin_list(&home)
             };
 
             if plugins.is_empty() {
@@ -1465,6 +1468,28 @@ async fn reload_after_scaffold() {
     }
 }
 
+fn offline_plugin_list(home: &Path) -> Vec<PluginInfo> {
+    let local = scan_local_plugins(home);
+    let namer_replaced = local
+        .iter()
+        .any(|p| p.enabled && p.mode == "hook" && p.capabilities.iter().any(|c| c == "name_task"));
+    let mut all = Vec::with_capacity(local.len() + 1);
+    all.push(PluginInfo {
+        name: "builtin:session-namer".to_string(),
+        mode: "builtin".to_string(),
+        events: Vec::new(),
+        capabilities: vec!["name_task".to_string()],
+        command: Vec::new(),
+        manifest_path: String::new(),
+        enabled: !namer_replaced,
+        builtin: true,
+        last_error: None,
+        last_run_secs: None,
+    });
+    all.extend(local);
+    all
+}
+
 fn scan_local_plugins(home: &Path) -> Vec<PluginInfo> {
     let dir = home.join(".config").join("vapor").join("plugins");
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -1473,7 +1498,12 @@ fn scan_local_plugins(home: &Path) -> Vec<PluginInfo> {
     let mut subdirs: Vec<PathBuf> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_dir())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| !n.starts_with('.'))
+        })
         .collect();
     subdirs.sort();
 
@@ -2245,6 +2275,19 @@ mod tests {
             vec!["session_ended", "handoff_committed"]
         );
         assert!(plugins[1].enabled);
+
+        // Hidden dot-directories are ignored, and the offline CLI list includes the built-in namer.
+        let hidden = dir.join(".config/vapor/plugins/.hidden");
+        fs::create_dir_all(&hidden).unwrap();
+        fs::write(
+            hidden.join("plugin.toml"),
+            "name = \"hidden\"\ncommand = [\"/bin/true\"]\ncapabilities = [\"name_task\"]\n",
+        )
+        .unwrap();
+        let listed = offline_plugin_list(&dir);
+        assert_eq!(listed.len(), 3);
+        assert_eq!(listed[0].name, "builtin:session-namer");
+        assert!(listed[0].builtin && listed[0].enabled);
 
         let _ = fs::remove_dir_all(&dir);
     }

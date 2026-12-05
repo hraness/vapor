@@ -301,6 +301,9 @@ struct NamingNote {
     last_auto_rename: Option<Instant>,
     /// A rename is already waiting for [`AUTO_RENAME_INTERVAL`] to pass.
     flush_scheduled: bool,
+    /// Monotonic counter bumped on every manual pin/unpin so a slow unpin plugin cannot
+    /// overwrite a pin or rename that arrived while it was running.
+    rename_epoch: u64,
 }
 
 /// How a task last looked to plugins, to tell what changed.
@@ -363,6 +366,8 @@ struct RuntimeNotes {
     seen: StdMutex<HashMap<String, SeenTask>>,
     /// The least time between two automatic renames of one task, in milliseconds.
     auto_rename_interval_ms: AtomicU64,
+    /// Serializes Rex pane relabelling so rapid renames always apply in order.
+    relabel_lock: Mutex<()>,
 }
 
 impl Default for RuntimeNotes {
@@ -371,6 +376,7 @@ impl Default for RuntimeNotes {
             naming: StdMutex::default(),
             seen: StdMutex::default(),
             auto_rename_interval_ms: AtomicU64::new(AUTO_RENAME_INTERVAL.as_millis() as u64),
+            relabel_lock: Mutex::new(()),
         }
     }
 }
@@ -419,6 +425,39 @@ struct DaemonStateInner {
 
 fn derive_tasks_path(state_path: Option<&Path>) -> Option<PathBuf> {
     state_path.map(|p| p.with_file_name("tasks.json"))
+}
+
+fn sanitize_bucket_label(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_dash = false;
+    for c in input.chars() {
+        if out.len() >= 64 {
+            break;
+        }
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            prev_dash = false;
+        } else if matches!(c, '-' | '_' | '.' | ' ') && !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    out.trim_end_matches('-').to_string()
+}
+
+fn window_in_bucket_family(window: &vapor_core::RexWindowInfo, base_window: &str) -> bool {
+    let Some(label) = window.label.as_deref() else {
+        return false;
+    };
+    let base_lower = base_window.trim().to_ascii_lowercase();
+    let label_lower = label.trim().to_ascii_lowercase();
+    if label_lower == base_lower {
+        return true;
+    }
+    let prefix = format!("{base_lower}-");
+    label_lower
+        .strip_prefix(&prefix)
+        .is_some_and(|suffix| !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()))
 }
 
 impl DaemonState {
@@ -963,19 +1002,38 @@ impl DaemonState {
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
             return;
         };
-        let rex = Arc::clone(&self.inner.rex_client);
-        let task = task.clone();
-        handle.spawn_blocking(move || {
-            let sessions = rex.list_sessions().unwrap_or_default();
-            let target = locate_focus_target(
-                &sessions,
-                &task.rex_session,
-                task.rex_window.as_deref(),
-                task.rex_block.as_deref(),
-            );
-            if let (Some(session), Some(block)) = (target.session_id, target.block_id) {
-                let _ = rex.rename_block(&session, &block, &make_pane_slug(&task.title));
-            }
+        let state = self.clone();
+        let task_id = task.id.clone();
+        handle.spawn(async move {
+            let _guard = state.inner.runtime.relabel_lock.lock().await;
+            let Some(latest) = state.get_task(&task_id) else {
+                return;
+            };
+            let Some(block_id) = latest.rex_block.clone() else {
+                return;
+            };
+            let slug = make_pane_slug(&latest.title);
+            let rex = Arc::clone(&state.inner.rex_client);
+            let _ = tokio::task::spawn_blocking(move || {
+                if !latest.rex_session.is_empty()
+                    && rex
+                        .rename_block(&latest.rex_session, &block_id, &slug)
+                        .is_ok()
+                {
+                    return;
+                }
+                let sessions = rex.list_sessions().unwrap_or_default();
+                let target = locate_focus_target(
+                    &sessions,
+                    &latest.rex_session,
+                    latest.rex_window.as_deref(),
+                    Some(block_id.as_str()),
+                );
+                if let (Some(session), Some(block)) = (target.session_id, target.block_id) {
+                    let _ = rex.rename_block(&session, &block, &slug);
+                }
+            })
+            .await;
         });
     }
 
@@ -989,6 +1047,17 @@ impl DaemonState {
         let pinned = title.and_then(tidy_title);
         let Some(task) = self.get_task(id) else {
             return Ok(None);
+        };
+        let epoch = {
+            let mut notes = self
+                .inner
+                .runtime
+                .naming
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let note = notes.entry(id.to_string()).or_default();
+            note.rename_epoch = note.rename_epoch.wrapping_add(1);
+            note.rename_epoch
         };
         let title = match &pinned {
             Some(title) => title.clone(),
@@ -1009,6 +1078,19 @@ impl DaemonState {
             let Some(mut current) = store.get(id) else {
                 return Ok(None);
             };
+            if pinned.is_none() {
+                let latest_epoch = self
+                    .inner
+                    .runtime
+                    .naming
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(id)
+                    .map(|n| n.rename_epoch);
+                if latest_epoch != Some(epoch) {
+                    return Ok(Some(current));
+                }
+            }
             current.title = title;
             current.title_pinned = pinned.is_some();
             current.updated_at_secs = Self::now_secs();
@@ -1019,9 +1101,16 @@ impl DaemonState {
         Ok(Some(renamed))
     }
 
-    /// Marks the panes of finished dispatched tasks as free to take over, after checking
-    /// with Rex that their program really ended. Returns whether any pane was marked.
-    async fn mark_reusable_slots(&self, sessions: &mut [RexSessionInfo]) -> bool {
+    /// Marks the panes of finished dispatched tasks in `(session_id, base_window)` as free to
+    /// take over, after checking with Rex that their program really ended. Scoping the check
+    /// to the target session and window family ensures exited panes in other projects cannot
+    /// exhaust [`MAX_REUSE_CHECKS`] or add extra `rex` calls.
+    async fn mark_reusable_slots(
+        &self,
+        sessions: &mut [RexSessionInfo],
+        session_id: &str,
+        base_window: &str,
+    ) -> bool {
         let finished: Vec<String> = self
             .list_tasks()
             .into_iter()
@@ -1037,9 +1126,18 @@ impl DaemonState {
             .collect();
         let mut candidates = Vec::new();
         for (si, session) in sessions.iter().enumerate() {
+            if session.id != session_id {
+                continue;
+            }
             for (wi, window) in session.windows.iter().enumerate() {
+                if !window_in_bucket_family(window, base_window) {
+                    continue;
+                }
                 for (bi, slot) in window.slots.iter().enumerate() {
-                    if finished.contains(&slot.block_id) && candidates.len() < MAX_REUSE_CHECKS {
+                    if !slot.reusable
+                        && finished.contains(&slot.block_id)
+                        && candidates.len() < MAX_REUSE_CHECKS
+                    {
                         candidates.push((si, wi, bi, session.id.clone(), slot.block_id.clone()));
                     }
                 }
@@ -1172,8 +1270,14 @@ impl DaemonState {
         );
         // Every group is full. Before opening another, see whether a finished task's pane
         // can give up its place.
-        if matches!(resolved.plan.placement, RoutePlacement::NewWindow { .. })
-            && self.mark_reusable_slots(&mut rex_sessions).await
+        if let RoutePlacement::NewWindow { ref session_id } = resolved.plan.placement.clone()
+            && self
+                .mark_reusable_slots(
+                    &mut rex_sessions,
+                    session_id,
+                    resolved.intent.window_label(),
+                )
+                .await
         {
             resolved = resolve_dispatch_with_config(
                 &prompt,
@@ -1228,12 +1332,31 @@ impl DaemonState {
                         );
                         resp.cwd = None;
                     }
+                    let base_intent = resolved.intent.clone();
+                    let target_bucket = resp
+                        .window_label
+                        .as_deref()
+                        .map(sanitize_bucket_label)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| base_intent.window_label().to_string());
                     plan = apply_route_override(
-                        resolved.intent,
+                        base_intent.clone(),
                         &resp,
                         &rex_sessions,
                         resolved.max_panes_per_window,
                     );
+                    if let RoutePlacement::NewWindow { ref session_id } = plan.placement.clone()
+                        && self
+                            .mark_reusable_slots(&mut rex_sessions, session_id, &target_bucket)
+                            .await
+                    {
+                        plan = apply_route_override(
+                            base_intent,
+                            &resp,
+                            &rex_sessions,
+                            resolved.max_panes_per_window,
+                        );
+                    }
                     if let Some(override_provider) = resp.provider {
                         provider = override_provider;
                     }

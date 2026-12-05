@@ -11,8 +11,9 @@ A plugin is a folder with a manifest and a program. Vapor runs the program when 
 
 ```bash
 vapor plugin new notify                  # scaffold one that runs on task changes
+vapor plugin new notify --events limit_hit,handoff_committed
 vapor plugin new namer --capability name_task
-vapor plugin eject session-namer         # an editable copy of a built-in
+vapor plugin eject session-namer         # an editable copy of a built-in (--dir overrides folder)
 vapor plugin ls                          # what is loaded, and each one's last error
 vapor plugin test notify                 # run it once with a sample event
 vapor plugin reload                      # reread the folder now
@@ -27,6 +28,7 @@ Vapor rereads the plugins folder when a plugin folder or a manifest in it change
 ```toml
 name = "notify"
 command = ["./run.sh"]            # ./ is this plugin's folder; a bare name is found on PATH
+mode = "hook"                     # hook (default), worker, or mcp
 events = ["task_lifecycle"]       # run for these events
 capabilities = []                 # answer these questions
 timeout_secs = 60                 # stop a run that takes longer
