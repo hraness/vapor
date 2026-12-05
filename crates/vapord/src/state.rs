@@ -26,6 +26,7 @@ use crate::tasks::{TaskStore, save_tasks_atomic};
 const EVENT_CHANNEL_CAPACITY: usize = 256;
 const CODEX_CLAIM_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SCANNED_PROJECTS: usize = 200;
+const MAX_LISTED_PROJECTS: usize = 25;
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 static TASK_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -308,7 +309,7 @@ impl DaemonState {
         let scanned = tokio::task::spawn_blocking(move || scan_src_git_repos(&home))
             .await
             .unwrap_or_default();
-        merge_projects_with_rex(scanned, &sessions)
+        cap_listed_projects(merge_projects_with_rex(scanned, &sessions))
     }
 
     /// Routes `req` into Rex via `route_dispatch`, spawns the Rex session/window/block,
@@ -1203,8 +1204,24 @@ pub fn save_snapshot_atomic(path: &Path, snapshot: &PoolSnapshot) -> io::Result<
     Ok(())
 }
 
+struct ScannedProject {
+    info: ProjectInfo,
+    mtime: SystemTime,
+}
+
+/// Returns the latest modification time across `repo_dir`, `.git/HEAD`, and `.git/index`.
+fn repo_latest_mtime(repo_dir: &Path) -> SystemTime {
+    let git_dir = repo_dir.join(".git");
+    let candidates = [repo_dir, &git_dir.join("HEAD"), &git_dir.join("index")];
+    candidates
+        .into_iter()
+        .filter_map(|p| std::fs::metadata(p).ok()?.modified().ok())
+        .max()
+        .unwrap_or(UNIX_EPOCH)
+}
+
 /// Scans immediate git repositories under `<home>/src`, bounded to `MAX_SCANNED_PROJECTS`.
-fn scan_src_git_repos(home: &Path) -> Vec<ProjectInfo> {
+fn scan_src_git_repos(home: &Path) -> Vec<ScannedProject> {
     let src_dir = home.join("src");
     let Ok(entries) = std::fs::read_dir(&src_dir) else {
         return Vec::new();
@@ -1225,10 +1242,14 @@ fn scan_src_git_repos(home: &Path) -> Vec<ProjectInfo> {
         else {
             continue;
         };
-        projects.push(ProjectInfo {
-            name: name.to_string(),
-            path: path.to_string_lossy().into_owned(),
-            active_rex_session: false,
+        let mtime = repo_latest_mtime(&path);
+        projects.push(ScannedProject {
+            info: ProjectInfo {
+                name: name.to_string(),
+                path: path.to_string_lossy().into_owned(),
+                active_rex_session: false,
+            },
+            mtime,
         });
         if projects.len() >= MAX_SCANNED_PROJECTS {
             break;
@@ -1237,14 +1258,15 @@ fn scan_src_git_repos(home: &Path) -> Vec<ProjectInfo> {
     projects
 }
 
-/// Merges scanned `~/src` repositories with open Rex sessions, deduplicating by lowercased name.
+/// Merges scanned `~/src` repositories with open Rex sessions, deduplicating by lowercased name,
+/// and sorts by `(active_rex_session desc, mtime desc, name asc)`.
 fn merge_projects_with_rex(
-    scanned: Vec<ProjectInfo>,
+    scanned: Vec<ScannedProject>,
     sessions: &[RexSessionInfo],
 ) -> Vec<ProjectInfo> {
-    let mut by_name: BTreeMap<String, ProjectInfo> = BTreeMap::new();
+    let mut by_name: BTreeMap<String, ScannedProject> = BTreeMap::new();
     for proj in scanned {
-        by_name.insert(proj.name.to_ascii_lowercase(), proj);
+        by_name.insert(proj.info.name.to_ascii_lowercase(), proj);
     }
 
     for sess in sessions {
@@ -1256,37 +1278,170 @@ fn merge_projects_with_rex(
             .map(str::to_ascii_lowercase);
 
         if let Some(existing) = by_name.get_mut(&label_key) {
-            existing.active_rex_session = true;
+            existing.info.active_rex_session = true;
             continue;
         }
         if let Some(ref base_key) = cwd_base_key
             && let Some(existing) = by_name.get_mut(base_key)
         {
-            existing.active_rex_session = true;
+            existing.info.active_rex_session = true;
             continue;
         }
 
         if let Some(cwd) = sess.cwd.as_deref().filter(|c| !c.trim().is_empty()) {
+            let mtime = repo_latest_mtime(Path::new(cwd));
             by_name.insert(
                 label_key,
-                ProjectInfo {
-                    name: sess.label.clone(),
-                    path: cwd.to_string(),
-                    active_rex_session: true,
+                ScannedProject {
+                    info: ProjectInfo {
+                        name: sess.label.clone(),
+                        path: cwd.to_string(),
+                        active_rex_session: true,
+                    },
+                    mtime,
                 },
             );
         }
     }
 
-    let mut out: Vec<ProjectInfo> = by_name.into_values().collect();
+    let mut out: Vec<ScannedProject> = by_name.into_values().collect();
     out.sort_by(|a, b| {
-        b.active_rex_session
-            .cmp(&a.active_rex_session)
+        b.info
+            .active_rex_session
+            .cmp(&a.info.active_rex_session)
+            .then_with(|| b.mtime.cmp(&a.mtime))
             .then_with(|| {
-                a.name
+                a.info
+                    .name
                     .to_ascii_lowercase()
-                    .cmp(&b.name.to_ascii_lowercase())
+                    .cmp(&b.info.name.to_ascii_lowercase())
             })
     });
-    out
+    out.into_iter().map(|p| p.info).collect()
+}
+
+/// Caps the listed projects to `MAX_LISTED_PROJECTS`, always retaining all active Rex sessions.
+fn cap_listed_projects(mut projects: Vec<ProjectInfo>) -> Vec<ProjectInfo> {
+    let active_count = projects.iter().filter(|p| p.active_rex_session).count();
+    projects.truncate(active_count.max(MAX_LISTED_PROJECTS));
+    projects
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unique_test_dir(label: &str) -> PathBuf {
+        let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "vapord-state-test-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn create_git_repo_with_mtime(
+        src_dir: &Path,
+        name: &str,
+        git_file: &str,
+        mtime: SystemTime,
+    ) -> PathBuf {
+        let repo = src_dir.join(name);
+        let git_dir = repo.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let file = std::fs::File::create(git_dir.join(git_file)).unwrap();
+        file.set_modified(mtime).unwrap();
+        repo
+    }
+
+    #[test]
+    fn projects_sort_active_rex_first_then_mtime_desc_then_name_asc() {
+        let home = unique_test_dir("recent-projects-sort");
+        let src_dir = home.join("src");
+        let base = SystemTime::now() + Duration::from_secs(60);
+
+        create_git_repo_with_mtime(
+            &src_dir,
+            "aaa-stale",
+            "HEAD",
+            base + Duration::from_secs(10),
+        );
+        create_git_repo_with_mtime(&src_dir, "mmm-mid", "index", base + Duration::from_secs(20));
+        create_git_repo_with_mtime(
+            &src_dir,
+            "zzz-newest",
+            "HEAD",
+            base + Duration::from_secs(30),
+        );
+        let active_repo = create_git_repo_with_mtime(
+            &src_dir,
+            "bbb-active-old",
+            "HEAD",
+            base + Duration::from_secs(5),
+        );
+
+        let sessions = vec![RexSessionInfo {
+            id: "sess-1".to_string(),
+            label: "bbb-active-old".to_string(),
+            cwd: Some(active_repo.to_string_lossy().into_owned()),
+            windows: Vec::new(),
+        }];
+
+        let scanned = scan_src_git_repos(&home);
+        let sorted = cap_listed_projects(merge_projects_with_rex(scanned, &sessions));
+        let names: Vec<&str> = sorted.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["bbb-active-old", "zzz-newest", "mmm-mid", "aaa-stale"]
+        );
+        assert!(sorted[0].active_rex_session);
+        assert!(!sorted[1].active_rex_session);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn projects_cap_at_25_but_preserve_all_active_rex_sessions() {
+        let home = unique_test_dir("recent-projects-cap");
+        let src_dir = home.join("src");
+        let base = SystemTime::now() + Duration::from_secs(60);
+
+        for i in 0..30u64 {
+            create_git_repo_with_mtime(
+                &src_dir,
+                &format!("repo-{i:02}"),
+                "HEAD",
+                base + Duration::from_secs(i * 10),
+            );
+        }
+
+        let scanned = scan_src_git_repos(&home);
+        let capped = cap_listed_projects(merge_projects_with_rex(scanned, &[]));
+        assert_eq!(capped.len(), MAX_LISTED_PROJECTS);
+        assert_eq!(capped[0].name, "repo-29");
+        assert_eq!(capped[24].name, "repo-05");
+
+        // When more than MAX_LISTED_PROJECTS Rex sessions are active, all active ones are kept.
+        let sessions: Vec<RexSessionInfo> = (0..27)
+            .map(|i| RexSessionInfo {
+                id: format!("sess-{i}"),
+                label: format!("repo-{i:02}"),
+                cwd: Some(
+                    src_dir
+                        .join(format!("repo-{i:02}"))
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                windows: Vec::new(),
+            })
+            .collect();
+        let scanned = scan_src_git_repos(&home);
+        let capped_active = cap_listed_projects(merge_projects_with_rex(scanned, &sessions));
+        assert_eq!(capped_active.len(), 27);
+        assert!(capped_active.iter().all(|p| p.active_rex_session));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
 }
