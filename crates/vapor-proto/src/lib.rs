@@ -255,9 +255,27 @@ pub enum PoolEvent {
     TaskRemoved {
         task_id: String,
     },
+    /// Live activity of a wrapped session, reported by the `vapor` wrapper as it changes.
+    /// `attention` is present exactly when the session is waiting on a person.
+    SessionStatus {
+        session_id: SessionId,
+        activity: SessionActivity,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attention: Option<TaskAttention>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
+    },
 }
 
 impl PoolEvent {
+    /// Returns `true` for events a wrapper reports to its own daemon as input. The daemon
+    /// folds them into state (a `SessionStatus` becomes a `TaskUpdated`) and never forwards
+    /// the raw event to WebSocket subscribers, plugins, or the cloud relay.
+    #[must_use]
+    pub const fn is_host_local(&self) -> bool {
+        matches!(self, Self::SessionStatus { .. })
+    }
+
     /// Returns the canonical snake_case event name used by plugin manifests (`events = [...]`).
     pub fn event_name(&self) -> &'static str {
         match self {
@@ -273,6 +291,7 @@ impl PoolEvent {
             Self::ResetEligible { .. } => "reset_eligible",
             Self::TaskUpdated(_) => "task_updated",
             Self::TaskRemoved { .. } => "task_removed",
+            Self::SessionStatus { .. } => "session_status",
         }
     }
 }
@@ -289,7 +308,63 @@ pub enum TaskState {
     Failed,
 }
 
-/// Dispatched task tracked by `vapord` and linked to a Rex session/window/block.
+/// Why a session is waiting on a person ("Needs you").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttentionKind {
+    /// A tool, command, or folder-trust approval is pending.
+    Permission,
+    /// The agent asked a question or is waiting for a plan decision.
+    Question,
+    /// Sign-in or re-authentication is required.
+    Auth,
+    /// Every eligible account is out of usage, so the session cannot continue on its own.
+    Limit,
+    /// The session hit an error it could not recover from by itself.
+    Error,
+}
+
+/// The reason a task needs a person, with a short human-readable message.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskAttention {
+    pub kind: AttentionKind,
+    pub message: String,
+    pub since_secs: u64,
+}
+
+/// Coarse live activity of a wrapped session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionActivity {
+    /// The agent is running a turn.
+    Working,
+    /// The agent finished its turn and is ready for the next prompt.
+    Idle,
+    /// The session is stopped until a person acts.
+    NeedsYou,
+}
+
+/// How a task came to be tracked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskOrigin {
+    /// Created by `POST /v1/dispatch`; `vapord` opened the terminal for it.
+    #[default]
+    Dispatch,
+    /// A person ran `vapor <provider>` in their own terminal and the wrapper registered it.
+    /// Such a task lives exactly as long as its session.
+    Terminal,
+}
+
+impl TaskOrigin {
+    /// Returns `true` for the default origin, which is omitted from the wire.
+    #[must_use]
+    pub fn is_dispatch(&self) -> bool {
+        matches!(self, Self::Dispatch)
+    }
+}
+
+/// Task tracked by `vapord`: a dispatched prompt, or a session a person started themselves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub id: String,
@@ -314,6 +389,11 @@ pub struct TaskRecord {
     pub tier: Option<ModelTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// Set while the task is waiting on a person; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attention: Option<TaskAttention>,
+    #[serde(default, skip_serializing_if = "TaskOrigin::is_dispatch")]
+    pub origin: TaskOrigin,
 }
 
 /// Request payload for `POST /v1/dispatch`.
@@ -336,10 +416,34 @@ pub struct DispatchResponse {
     pub task: TaskRecord,
 }
 
+/// Request payload for `POST /v1/sessions/adopt`: registers a session a person started in
+/// their own terminal so its status ("Needs you", working, ready) is tracked like a task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptSessionRequest {
+    /// The wrapper's process id. Only meaningful on the machine named by `host_id`.
+    pub pid: u32,
+    /// The installation the wrapper runs on. A daemon watches the process only when this
+    /// is its own installation; without it, or for another machine, the pid says nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<HostId>,
+    pub session_id: SessionId,
+    pub account_id: AccountId,
+    pub provider: ProviderKind,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rex_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rex_block: Option<String>,
+}
+
 /// Request payload for `POST /v1/tasks/{id}/attach`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttachTaskRequest {
+    /// The wrapper's process id. Only meaningful on the machine named by `host_id`.
     pub pid: u32,
+    /// The installation the wrapper runs on; see [`AdoptSessionRequest::host_id`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<HostId>,
     pub session_id: SessionId,
     pub account_id: AccountId,
     #[serde(default)]
@@ -370,6 +474,10 @@ pub struct ProjectInfo {
     pub active_rex_session: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_id: Option<HostId>,
+    /// For a linked git worktree, the name of the repository it belongs to, so clients can
+    /// group the many short-lived checkouts of one repository under it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_of: Option<String>,
 }
 
 /// Summary of a host participating in a multi-host Vapor pool.
@@ -679,6 +787,8 @@ mod tests {
             host_id: None,
             tier: None,
             model: None,
+            attention: None,
+            origin: TaskOrigin::Dispatch,
         };
 
         let dispatch_response = DispatchResponse {
@@ -698,6 +808,7 @@ mod tests {
             path: "/Users/dev/src/vapor".to_string(),
             active_rex_session: true,
             host_id: None,
+            worktree_of: None,
         };
 
         let events = [
@@ -754,6 +865,16 @@ mod tests {
             PoolEvent::TaskRemoved {
                 task_id: "task-01".to_string(),
             },
+            PoolEvent::SessionStatus {
+                session_id: SessionId("sess-01".to_string()),
+                activity: SessionActivity::NeedsYou,
+                attention: Some(TaskAttention {
+                    kind: AttentionKind::Permission,
+                    message: "Allow Bash: cargo test --workspace".to_string(),
+                    since_secs: 1_765_000_118,
+                }),
+                detail: None,
+            },
         ];
 
         let mut pool_events = BTreeMap::new();
@@ -764,8 +885,8 @@ mod tests {
         }
         assert_eq!(
             pool_events.len(),
-            12,
-            "all 12 PoolEvent variants must be covered"
+            13,
+            "all 13 PoolEvent variants must be covered"
         );
 
         GoldenFixturesV1 {

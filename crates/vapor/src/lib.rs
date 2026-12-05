@@ -1,9 +1,11 @@
 //! CLI and in-place PTY swap wrapper for `vapor`.
 
+pub mod autopilot;
 pub mod client;
 pub mod cloud;
 pub mod daemon;
 pub mod doctor;
+pub mod host_tty;
 pub mod rex;
 pub mod swap;
 

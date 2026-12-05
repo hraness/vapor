@@ -2,7 +2,19 @@
 
 use std::collections::VecDeque;
 
+use crate::osc7501::{StatusFrame, parse_osc_7501_payload};
+
 const MAX_CSI_PARAMS: usize = 16;
+
+/// Hard cap on bytes buffered for a single OSC payload. A well-formed `OSC 7501` report is
+/// at most a few kilobytes (its `msg` is capped at 2048 characters before base64); anything
+/// longer is discarded without growing memory.
+const MAX_OSC_CAPTURE: usize = 4096;
+
+/// Hard cap on decoded status frames waiting to be drained by the caller.
+const MAX_PENDING_STATUS_FRAMES: usize = 16;
+
+const OSC_STATUS_PREFIX: &[u8] = b"7501;";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ParserState {
@@ -100,6 +112,13 @@ pub struct VtScreen {
     utf8_buf: [u8; 4],
     utf8_len: u8,
     utf8_expected: u8,
+    osc_buf: Vec<u8>,
+    osc_overflow: bool,
+    status_frames: VecDeque<StatusFrame>,
+    /// The child is inside a synchronized update (DEC private mode 2026).
+    synchronized: bool,
+    /// The screen epoch right after the last change of width, until something is drawn.
+    resize_epoch: Option<u64>,
     /// Monotonically incremented whenever the visible screen changes.
     pub screen_epoch: u64,
 }
@@ -127,8 +146,83 @@ impl VtScreen {
             utf8_buf: [0; 4],
             utf8_len: 0,
             utf8_expected: 0,
+            osc_buf: Vec::new(),
+            osc_overflow: false,
+            status_frames: VecDeque::new(),
+            synchronized: false,
+            resize_epoch: None,
             screen_epoch: 0,
         }
+    }
+
+    /// Removes and returns the `OSC 7501` status frames decoded since the last call, oldest
+    /// first. At most `MAX_PENDING_STATUS_FRAMES` are retained between calls.
+    pub fn take_status_frames(&mut self) -> Vec<StatusFrame> {
+        self.status_frames.drain(..).collect()
+    }
+
+    /// Resizes the visible grid to `rows` x `cols` (each clamped to at least `1`).
+    ///
+    /// Columns are truncated or padded on the right. When rows shrink, blank rows below the
+    /// cursor are dropped first and the remainder scrolls off the top into scrollback, so the
+    /// most recent output stays visible, matching what a terminal shows after `SIGWINCH`.
+    pub fn resize(&mut self, rows: usize, cols: usize) {
+        let rows = rows.max(1);
+        let cols = cols.max(1);
+        if rows == self.rows && cols == self.cols {
+            return;
+        }
+        // A new width cuts or pads the rows the child drew for the old one. A new height
+        // alone keeps every row whole, and leaves rows that were already cut unread.
+        let undrawn = cols != self.cols || !self.drawn_since_resize();
+
+        if cols != self.cols {
+            for row in &mut self.grid {
+                row.resize(cols, ' ');
+            }
+            self.cols = cols;
+        }
+
+        while self.grid.len() > rows {
+            let last = self.grid.len() - 1;
+            let last_is_blank = self.grid[last].iter().all(|&c| c == ' ');
+            if last_is_blank && self.cursor_row < last {
+                self.grid.pop();
+            } else {
+                let scrolled = self.grid.remove(0);
+                self.push_scrollback(scrolled);
+                self.cursor_row = self.cursor_row.saturating_sub(1);
+            }
+        }
+        while self.grid.len() < rows {
+            self.grid.push(vec![' '; cols]);
+        }
+        self.rows = rows;
+
+        self.cursor_row = self.cursor_row.min(self.rows - 1);
+        self.cursor_col = self.cursor_col.min(self.cols - 1);
+        self.wrap_pending = false;
+        self.bump_epoch();
+        if undrawn {
+            self.resize_epoch = Some(self.screen_epoch);
+        }
+    }
+
+    /// Whether the child has changed the visible screen since the terminal's width last
+    /// changed. Until it has, the grid holds rows cut or padded to the new width, not rows
+    /// the child drew for it.
+    #[must_use]
+    pub fn drawn_since_resize(&self) -> bool {
+        self.resize_epoch != Some(self.screen_epoch)
+    }
+
+    /// Whether the bytes fed so far end between frames: outside a synchronized update (DEC
+    /// private mode 2026), outside an escape sequence and at a whole character. A screen
+    /// read at any other moment may be half drawn. More output can always start another
+    /// frame.
+    #[must_use]
+    pub fn frame_complete(&self) -> bool {
+        !self.synchronized && self.state == ParserState::Ground && self.utf8_len == 0
     }
 
     /// Returns the number of visible rows.
@@ -330,7 +424,7 @@ impl VtScreen {
                 self.state = ParserState::Csi;
             }
             b']' => {
-                self.state = ParserState::Osc;
+                self.begin_osc();
             }
             b'P' | b'_' | b'^' | b'X' => {
                 self.state = ParserState::StringIgnore;
@@ -380,21 +474,50 @@ impl VtScreen {
         }
     }
 
+    fn begin_osc(&mut self) {
+        self.osc_buf.clear();
+        self.osc_overflow = false;
+        self.state = ParserState::Osc;
+    }
+
+    /// Completes the buffered OSC payload, decoding it when it is an `OSC 7501` frame.
+    fn finish_osc(&mut self) {
+        if !self.osc_overflow
+            && let Some(payload) = self.osc_buf.strip_prefix(OSC_STATUS_PREFIX)
+            && let Some(frame) = parse_osc_7501_payload(payload)
+        {
+            while self.status_frames.len() >= MAX_PENDING_STATUS_FRAMES {
+                self.status_frames.pop_front();
+            }
+            self.status_frames.push_back(frame);
+        }
+        self.osc_buf.clear();
+        self.osc_overflow = false;
+    }
+
     fn handle_osc(&mut self, byte: u8) {
         match byte {
             0x07 => {
+                self.finish_osc();
                 self.state = ParserState::Ground;
             }
             0x1B => {
                 self.state = ParserState::OscEsc;
             }
-            _ => {}
+            _ => {
+                if self.osc_buf.len() < MAX_OSC_CAPTURE {
+                    self.osc_buf.push(byte);
+                } else {
+                    self.osc_overflow = true;
+                }
+            }
         }
     }
 
     fn handle_osc_esc(&mut self, byte: u8) {
         match byte {
             b'\\' => {
+                self.finish_osc();
                 self.state = ParserState::Ground;
             }
             b'[' => {
@@ -402,7 +525,7 @@ impl VtScreen {
                 self.state = ParserState::Csi;
             }
             b']' => {
-                self.state = ParserState::Osc;
+                self.begin_osc();
             }
             0x1B => {
                 self.state = ParserState::OscEsc;
@@ -414,8 +537,20 @@ impl VtScreen {
     }
 
     fn dispatch_csi(&mut self, final_byte: u8) {
-        // Ignore private-mode CSI sequences (e.g. ?25h, ?1049h, ?2004h).
-        if self.csi.private_prefix.is_some() {
+        // Private-mode CSI sequences (e.g. ?25h, ?1049h, ?2004h) draw nothing. Mode 2026
+        // brackets one redraw, which tells a reader when a frame is whole.
+        if let Some(prefix) = self.csi.private_prefix {
+            if prefix == b'?'
+                && matches!(final_byte, b'h' | b'l')
+                && self
+                    .csi
+                    .params
+                    .iter()
+                    .take(self.csi.param_count)
+                    .any(|param| *param == 2026)
+            {
+                self.synchronized = final_byte == b'h';
+            }
             return;
         }
 
@@ -757,10 +892,162 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_is_whole_between_synchronized_updates_and_sequences() {
+        let mut s = VtScreen::new(3, 10, 0);
+        assert!(s.frame_complete());
+        s.feed(b"abc");
+        assert!(s.frame_complete());
+        // DEC private mode 2026 brackets one redraw. Toggling it draws nothing.
+        let epoch = s.screen_epoch;
+        s.feed(b"\x1b[?2026h");
+        assert!(!s.frame_complete());
+        s.feed(b"def\r\n");
+        assert!(!s.frame_complete());
+        s.feed(b"\x1b[?25l\x1b[?2026$p");
+        assert!(
+            !s.frame_complete(),
+            "other modes and a query change nothing"
+        );
+        s.feed(b"\x1b[?2026l");
+        assert!(s.frame_complete());
+        assert_eq!(s.visible_lines(), vec!["abcdef", "", ""]);
+        s.feed(b"\x1b[?25;2026h\x1b[?2026l");
+        assert!(s.frame_complete(), "listed with other modes");
+        assert_eq!(s.screen_epoch, epoch + 3);
+        // Without the private prefix it is another sequence.
+        s.feed(b"\x1b[2026h");
+        assert!(s.frame_complete());
+        // An unfinished escape sequence, string or character is not a whole frame.
+        for partial in [
+            &b"\x1b"[..],
+            b"\x1b[12",
+            b"\x1b]0;title",
+            b"\x1bPq",
+            b"\xe2\x9d",
+        ] {
+            let mut s = VtScreen::new(3, 10, 0);
+            s.feed(partial);
+            assert!(!s.frame_complete(), "{partial:?}");
+        }
+    }
+
+    #[test]
+    fn a_new_width_is_undrawn_until_the_screen_changes() {
+        let mut s = VtScreen::new(3, 10, 4);
+        assert!(s.drawn_since_resize());
+        s.feed(b"hello");
+        s.resize(3, 10);
+        assert!(s.drawn_since_resize(), "the same size");
+        // Rows are kept whole when only the height changes.
+        s.resize(5, 10);
+        assert!(s.drawn_since_resize());
+        s.resize(5, 4);
+        assert!(!s.drawn_since_resize());
+        assert_eq!(s.visible_lines()[0], "hell");
+        // Nothing visible changed: a mode, a cursor move, the same text again.
+        s.feed(b"\x1b[?25h\x1b[1;1Hhell");
+        assert!(!s.drawn_since_resize());
+        // Another height keeps the cut rows unread, and so does growing back.
+        s.resize(4, 4);
+        assert!(!s.drawn_since_resize());
+        s.resize(4, 10);
+        assert!(!s.drawn_since_resize());
+        s.feed(b"\x1b[1;1HHello");
+        assert!(s.drawn_since_resize());
+    }
+
+    #[test]
+    fn captures_native_status_frames_across_chunk_boundaries() {
+        use crate::osc7501::{BlockedKind, ProgramStatus, StatusFrame};
+
+        let stream: &[u8] = b"\x1b]7501;?\x07hi\x1b]0;title\x07\
+\x1b]7501;state=blocked:app=claude-code:kind=permission:msg=dHJ1c3QgdGhpcyBmb2xkZXI=\x07\
+\x1b]7501;state=idle:app=codex\x1b\\";
+
+        let mut whole = VtScreen::new(2, 20, 0);
+        whole.feed(stream);
+        let frames = whole.take_status_frames();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(frames[0], StatusFrame::Query);
+        let StatusFrame::Report(blocked) = &frames[1] else {
+            panic!("expected a report");
+        };
+        assert_eq!(blocked.state, ProgramStatus::Blocked);
+        assert_eq!(blocked.kind, Some(BlockedKind::Permission));
+        assert_eq!(blocked.message.as_deref(), Some("trust this folder"));
+        let StatusFrame::Report(idle) = &frames[2] else {
+            panic!("expected a report");
+        };
+        assert_eq!(
+            (idle.state, idle.app.as_str()),
+            (ProgramStatus::Idle, "codex")
+        );
+        assert!(whole.take_status_frames().is_empty(), "frames drain once");
+        assert_eq!(whole.visible_lines()[0], "hi");
+
+        let mut bytewise = VtScreen::new(2, 20, 0);
+        for &b in stream {
+            bytewise.feed(&[b]);
+        }
+        assert_eq!(bytewise.take_status_frames(), frames);
+    }
+
+    #[test]
+    fn oversized_and_aborted_osc_payloads_are_dropped_without_growing() {
+        let mut s = VtScreen::new(2, 20, 0);
+        s.feed(b"\x1b]7501;state=idle:app=");
+        s.feed(&vec![b'a'; MAX_OSC_CAPTURE * 4]);
+        s.feed(b"\x07");
+        assert!(s.take_status_frames().is_empty());
+        assert!(s.osc_buf.capacity() <= MAX_OSC_CAPTURE * 2);
+
+        // An OSC abandoned by a new escape sequence must not leak into the next one.
+        s.feed(b"\x1b]7501;state=working\x1b[31m\x1b]7501;state=done:app=x\x07");
+        let frames = s.take_status_frames();
+        assert_eq!(frames.len(), 1);
+
+        for _ in 0..(MAX_PENDING_STATUS_FRAMES * 3) {
+            s.feed(b"\x1b]7501;state=idle:app=x\x07");
+        }
+        assert_eq!(s.take_status_frames().len(), MAX_PENDING_STATUS_FRAMES);
+    }
+
+    #[test]
+    fn resize_keeps_recent_output_and_stays_in_bounds() {
+        let mut s = VtScreen::new(4, 10, 8);
+        s.feed(b"one\r\ntwo\r\nthree\r\nfour");
+        let before = s.screen_epoch;
+
+        s.resize(2, 6);
+        assert!(s.screen_epoch > before);
+        assert_eq!((s.rows(), s.cols()), (2, 6));
+        assert_eq!(s.visible_lines(), vec!["three", "four"]);
+        assert_eq!(s.tail_text(8), "one\ntwo\nthree\nfour");
+        assert_eq!(s.cursor(), (1, 4));
+
+        s.resize(5, 30);
+        assert_eq!(s.visible_lines(), vec!["three", "four", "", "", ""]);
+        s.feed(b"\x1b[5;30HZ");
+        assert_eq!(s.cursor(), (4, 29));
+
+        // Blank rows below the cursor are dropped before content scrolls away.
+        let mut t = VtScreen::new(6, 8, 4);
+        t.feed(b"top\r\nnext");
+        t.resize(3, 8);
+        assert_eq!(t.visible_lines(), vec!["top", "next", ""]);
+        assert_eq!(t.scrollback_len(), 0);
+
+        s.resize(0, 0);
+        assert_eq!((s.rows(), s.cols()), (1, 1));
+        s.feed(b"xyz\r\n\x1b[9;9H!");
+        assert_eq!(s.cursor().0, 0);
+    }
+
+    #[test]
     fn sgr_and_osc_stripped_without_epoch_bump() {
         let mut s = VtScreen::new(2, 20, 0);
         s.feed(b"\x1b[31;1m");
-        s.feed(b"\x1b]7501;working;building\x1b\\");
+        s.feed(b"\x1b]7501;state=working:app=vapor:msg=YnVpbGRpbmc=\x1b\\");
         s.feed(b"\x1b]0;Window Title\x07");
         assert_eq!(s.screen_epoch, 0);
         assert_eq!(s.visible_lines(), vec!["", ""]);

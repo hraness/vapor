@@ -342,6 +342,11 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         state = state.with_rex_client(Arc::new(CliRexClient::new().with_daemon_url(url)));
     }
 
+    // Sessions that ended with a machine restart left tasks whose process ids now belong
+    // to other programs; settle those before anything reads the task list.
+    if let Err(err) = state.reap_reused_pids().await {
+        eprintln!("vapord: failed to settle tasks left over from before a restart: {err}");
+    }
     let reaper = state.spawn_reaper(DEFAULT_REAPER_INTERVAL);
     let probe_interval_secs = cfg
         .probe_interval_secs

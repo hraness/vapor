@@ -38,9 +38,10 @@
 
 - **Starts each agent on the subscription with the most room.** Type `vapor claude` where you would type `claude`, or send a task from the menu bar.
 - **Carries on at a limit.** When a Claude Code or Codex account hits its 5-hour or weekly limit, the session continues in the same terminal pane on your next account. If every Claude account is spent, it continues on another agent you have signed in, usually Codex, and the other way round.
+- **Keeps a session moving.** It answers the agent's "work in this folder?" question, retries a turn that died of an overloaded API, and marks a session that is waiting on you.
 - **Uses the free resets you have earned.** Codex resets are claimed automatically. Claude's takes one click.
 - **Shows what every subscription has left.** 5-hour and weekly usage, time to reset and running sessions, in the menu bar or full screen in a terminal.
-- **Gives your agents one browser to share.** [Vapor Browser](https://github.com/hraness/vapor-browser) keeps a sign-in per site for all of them, apart from your own browser, and hands you the window when a site needs a person.
+- **Gives your agents one browser to share.** [Vapor Browser](https://github.com/hraness/vapor-browser), which comes inside the Mac app, keeps a sign-in per site for all of them, apart from your own browser, and hands you the window when a site needs a person.
 - **Leaves your sign-ins where they are.** Each account stays signed in through the vendor's own CLI, with credentials wherever that CLI keeps them. No proxy, no stored tokens, no account with us.
 
 Free on one machine, with the source here under FSL-1.1-MIT. [Vapor Pro](https://vapor.town/pricing) is $10 a month and links several machines.
@@ -64,7 +65,7 @@ This puts `vapor` and `vapord` in `~/.local/bin` (change it with `VAPOR_INSTALL_
 Then:
 
 ```bash
-vapor daemon install  # start the local service (on Linux, run vapord under your service manager)
+vapor daemon install  # start the local service; on Linux run: vapord --state ~/.config/vapor/pool.json
 vapor pool import     # find the accounts you are already signed in to
 vapor claude          # or: vapor codex, vapor agy
 ```
@@ -92,7 +93,7 @@ Use one or all of them.
 | --- | --- | --- |
 | **`vapor`** (this repo) | The CLI and its local service: `vapor claude`, account commands, a full-screen view | macOS or Linux, any terminal |
 | **[Vapor for Mac](https://github.com/hraness/vapor-mac)** | The menu bar app: send tasks with `⌘⇧V`, watch subscriptions and tasks | Apple silicon Mac, macOS 14+. Sending tasks needs [Rex](https://www.superlogical.com/rex). |
-| **[Vapor Browser](https://github.com/hraness/vapor-browser)** | A browser your agents share | Apple silicon Mac, macOS 14+. A separate install; works without the rest. |
+| **[Vapor Browser](https://github.com/hraness/vapor-browser)** | A browser your agents share | Apple silicon Mac, macOS 14+. Inside Vapor.app, or installed on its own. |
 | **[Claude reset helper](https://github.com/hraness/vapor-plugin-claude-reset)** | Presses Claude's "Reset for free" for you | Apple silicon Mac, macOS 14+. A separate install. |
 | **Plugins** | Your own program, run on a limit or a switch, or asked which account to use | Anything that reads stdin |
 | **[Cloud Relay](https://vapor.town/docs/cloud-relay)** (Vapor Pro) | See and reach several machines | A Vapor account, $10 a month |
@@ -104,7 +105,7 @@ Use one or all of them.
     <td width="40%"><img alt="A Vapor Browser window on a two-step verification page, with a footer asking for the code and a Return to agent button." src="docs/images/browser-handoff.png" /></td>
   </tr>
   <tr>
-    <td>Tasks you sent from the menu, with the ones waiting on you first.</td>
+    <td>Your tasks and sessions, with the ones waiting on you first.</td>
     <td>Every subscription and what it has left.</td>
     <td>A site needs a code. The agent hands you the window and waits.</td>
   </tr>
@@ -116,7 +117,7 @@ Use one or all of them.
 
 | Command | Does |
 | --- | --- |
-| `vapor claude` · `vapor codex` · `vapor agy` | Start an agent on the account with the most room. Arguments after the name go to the agent (`vapor claude --resume`). |
+| `vapor claude` · `vapor codex` · `vapor agy` | Start an agent on the account with the most room. Arguments after the name go to the agent (`vapor claude --resume`). `--no-auto-approve` and `--no-auto-continue` switch off the two kinds of help described under [While a session runs](#while-a-session-runs). |
 | `vapor` | A full-screen view of every account, its usage and its sessions. |
 | `vapor pool import` | Find the sign-ins on this machine (`~/.claude`, `~/.codex`, `~/.gemini/antigravity-cli`, `$CLAUDE_CONFIG_DIR`, `$CODEX_HOME`, `~/.config/vapor/profiles`). |
 | `vapor pool add --id claude:work --provider claude --label work --config-dir <dir>` | Register another sign-in folder. |
@@ -124,7 +125,7 @@ Use one or all of them.
 | `vapor pool hold <id>` · `unhold <id>` | Keep Vapor off an account, then let it back on. |
 | `vapor pool claim-reset <id>` | Use a free reset. |
 | `vapor dispatch [--project <p>] [--cwd <dir>] [--provider <claude\|codex\|agy>] <prompt>` | Send a task into its own Rex pane. Needs Rex. |
-| `vapor tasks` | List dispatched tasks and their state. |
+| `vapor tasks` | List tasks and their state, including sessions you started by hand. |
 | `vapor plugin ls` · `vapor plugin test <name>` | See installed plugins and try one. |
 | `vapor daemon install\|start\|restart\|stop\|status` | Manage the local service on a Mac. On Linux, run `vapord --state ~/.config/vapor/pool.json` yourself. |
 | `vapor login` · `vapor cloud status` | Link this machine to Cloud Relay (Vapor Pro). |
@@ -132,13 +133,22 @@ Use one or all of them.
 
 The CLI talks to `vapord` at `http://127.0.0.1:7845`. Point it elsewhere with `VAPOR_DAEMON_URL` (HTTP, HTTPS or a Unix socket).
 
+### While a session runs
+
+A wrapped session is supervised so it keeps moving without you, and says so when it cannot:
+
+- **Launch question.** When the client asks whether to work in the folder the session was started in, Vapor answers it: one key at a time, Enter only while the pointer is drawn on the accepting choice. It never answers for another folder, never approves anything wider (bypassing permissions, MCP servers, managed settings), and stops for good once you type. After an account switch the new client's question is answered the same way, before your keys reach it. For Codex, which saves its answer for the whole repository, the repository root counts as the session's folder unless that is your home folder. `--no-auto-approve` or `VAPOR_AUTO_APPROVE=0` switches it off.
+- **Interrupted turns.** When a turn dies of a transient failure (an overloaded or unreachable API), Vapor waits 15 seconds, doubling up to 30 minutes, and asks the agent to continue from the last confirmed result. Each failure is retried once, at most 12 times in six hours, only at an empty prompt, only when the conversation file can be nobody else's, and never after you typed. Usage limits are handled by account rotation instead. `--no-auto-continue` or `VAPOR_AUTO_CONTINUE=0` switches it off. Claude Code and Codex only.
+- **Needs you.** The client's own `OSC 7501` status reports (permission, question, sign-in) are the authority for whether a session waits on a person; Vapor answers the protocol's capability query itself outside Rex, so this works in any terminal. `vapord` shows such a session as `waiting` with the request's kind and text (`attention` on `/v1/tasks`), which [`Vapor.app`](https://github.com/hraness/vapor-mac) turns into its menu bar count. Sessions started by hand (`vapor claude` without `--task`) are listed too, and forgotten when they end. A session that ends without a word (its terminal was closed, the machine restarted) is cleared within seconds when it ran on the daemon's own machine; one that ran on another machine stays listed until it is dismissed.
+- **Terminal.** The host terminal is put in raw mode for the session and restored on exit, and the client's PTY follows the real window size, so the client's own interface behaves as it does unwrapped.
+
 ### Resets
 
 <p align="center">
   <img alt="A terminal showing Codex continuing on the same account after Vapor redeemed a banked reset, with the account's 5-hour usage back at 0%." src="docs/images/reset-claim.png" width="100%" />
 </p>
 
-Claude and Codex sometimes grant a free reset of your limit. When a Codex account hits its limit with a reset banked, Vapor redeems it and the session stays where it is. Claude's reset is a button on claude.ai, so it needs the [helper](https://github.com/hraness/vapor-plugin-claude-reset) and is claimed when you ask: **Claim Reset** in the menu, or `vapor pool claim-reset claude:work`. [More](https://vapor.town/docs/reset-claiming).
+Claude and Codex sometimes grant a free reset of your limit. When a Codex account hits its limit with a reset banked, Vapor redeems it and the session stays where it is. Claude's reset is a button on claude.ai, so it needs the [helper](https://github.com/hraness/vapor-plugin-claude-reset), a separate install, and is claimed when you ask: **Claim Reset** in the menu, or `vapor pool claim-reset claude:work`. [More](https://vapor.town/docs/reset-claiming).
 
 ### Sending tasks and routing them
 
