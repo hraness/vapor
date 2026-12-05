@@ -20,6 +20,17 @@ allow = [
     "Unicode-3.0",
     "CDLA-Permissive-2.0",
 ]
+# Vapor's own workspace crates are FSL-1.1-MIT (see LICENSE); third-party crates stay on the allow list above.
+exceptions = [
+    { allow = ["FSL-1.1-MIT"], crate = "vapor-proto" },
+    { allow = ["FSL-1.1-MIT"], crate = "vapor-core" },
+    { allow = ["FSL-1.1-MIT"], crate = "vapor-vt" },
+    { allow = ["FSL-1.1-MIT"], crate = "vapor-providers" },
+    { allow = ["FSL-1.1-MIT"], crate = "vapor-tui" },
+    { allow = ["FSL-1.1-MIT"], crate = "vapord" },
+    { allow = ["FSL-1.1-MIT"], crate = "vapor" },
+    { allow = ["FSL-1.1-MIT"], crate = "vapor-sim" },
+]
 
 [bans]
 multiple-versions = "warn"

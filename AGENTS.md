@@ -1,6 +1,6 @@
 # Vapor — Agent & Engineering Guidelines
 
-Vapor is an open-source, Linux-first subscription router and in-place terminal session wrapper for **Claude Code**, **Codex**, and **Antigravity (`agy`)**, built to run natively inside **Rex**.
+Vapor is a source-available (FSL-1.1-MIT), Linux-first subscription router and in-place terminal session wrapper for **Claude Code**, **Codex**, and **Antigravity (`agy`)**, built to run natively inside **Rex**.
 
 ## Core Engineering Principles
 
