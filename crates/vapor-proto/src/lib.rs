@@ -310,6 +310,10 @@ pub struct TaskRecord {
     pub updated_at_secs: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_id: Option<HostId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<ModelTier>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// Request payload for `POST /v1/dispatch`.
@@ -673,6 +677,8 @@ mod tests {
             created_at_secs: 1_765_000_000,
             updated_at_secs: 1_765_000_120,
             host_id: None,
+            tier: None,
+            model: None,
         };
 
         let dispatch_response = DispatchResponse {

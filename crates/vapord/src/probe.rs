@@ -13,10 +13,12 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::Value;
 use tokio::process::Command;
+use tokio::task::JoinSet;
 use vapor_proto::{AccountRecord, BasisPoints, ProviderKind, QuotaWindow, UsageSnapshot};
 use vapor_providers::antigravity::{
     FIVE_HOUR_WINDOW_SECS, WEEKLY_WINDOW_SECS, parse_agy_usage_json,
@@ -24,8 +26,8 @@ use vapor_providers::antigravity::{
 use vapor_providers::claude_usage::probe_claude_usage_sync;
 use vapor_providers::codex_rpc::probe_codex_usage_sync;
 
-const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
-const NATIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const NATIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Probes local usage for enrolled accounts and returns only the accounts whose usage
 /// snapshot was updated.
@@ -49,6 +51,9 @@ pub async fn probe_local_usage(
 }
 
 /// Probes local usage using explicit binary paths for Antigravity, Claude, and Codex.
+///
+/// Per-account CLI/RPC probes run concurrently so total latency is bounded by the
+/// slowest single probe rather than summing across all enrolled accounts.
 pub async fn probe_local_usage_with_bins(
     accounts: &[AccountRecord],
     home_dir: &Path,
@@ -57,58 +62,90 @@ pub async fn probe_local_usage_with_bins(
     claude_bin: &str,
     codex_bin: &str,
 ) -> Vec<AccountRecord> {
-    let mut updated = Vec::new();
+    if accounts.is_empty() {
+        return Vec::new();
+    }
 
     let has_antigravity = accounts
         .iter()
         .any(|a| a.provider == ProviderKind::Antigravity);
-    let agy_usage = if has_antigravity {
-        probe_antigravity_usage(agy_bin, now_secs).await
-    } else {
-        None
-    };
+    let capacity_root = Arc::new(load_vapor_usage_json(home_dir));
 
-    let capacity_root = load_vapor_usage_json(home_dir);
-
-    for account in accounts {
+    let mut join_set: JoinSet<(usize, Option<UsageSnapshot>)> = JoinSet::new();
+    for (idx, account) in accounts.iter().enumerate() {
         match account.provider {
-            ProviderKind::Antigravity => {
-                if let Some(ref usage) = agy_usage {
-                    let mut next = account.clone();
-                    next.usage = Some(usage.clone());
-                    updated.push(next);
-                }
-            }
+            ProviderKind::Antigravity => {}
             ProviderKind::Claude => {
-                let native =
-                    probe_claude_usage_native(claude_bin, account.config_dir.as_deref(), now_secs)
-                        .await;
-                let usage = native.or_else(|| {
-                    capacity_root
-                        .as_ref()
-                        .and_then(|root| extract_capacity_usage(root, account, now_secs))
+                let account_clone = account.clone();
+                let bin = claude_bin.to_string();
+                let root = Arc::clone(&capacity_root);
+                join_set.spawn(async move {
+                    let native = probe_claude_usage_native(
+                        &bin,
+                        account_clone.config_dir.as_deref(),
+                        now_secs,
+                    )
+                    .await;
+                    let usage = native.or_else(|| {
+                        root.as_ref()
+                            .as_ref()
+                            .and_then(|val| extract_capacity_usage(val, &account_clone, now_secs))
+                    });
+                    (idx, usage)
                 });
-                if let Some(usage) = usage {
-                    let mut next = account.clone();
-                    next.usage = Some(usage);
-                    updated.push(next);
-                }
             }
             ProviderKind::Codex => {
-                let native =
-                    probe_codex_usage_native(codex_bin, account.config_dir.as_deref(), now_secs)
-                        .await;
-                let usage = native.or_else(|| {
-                    capacity_root
-                        .as_ref()
-                        .and_then(|root| extract_capacity_usage(root, account, now_secs))
+                let account_clone = account.clone();
+                let bin = codex_bin.to_string();
+                let root = Arc::clone(&capacity_root);
+                join_set.spawn(async move {
+                    let native = probe_codex_usage_native(
+                        &bin,
+                        account_clone.config_dir.as_deref(),
+                        now_secs,
+                    )
+                    .await;
+                    let usage = native.or_else(|| {
+                        root.as_ref()
+                            .as_ref()
+                            .and_then(|val| extract_capacity_usage(val, &account_clone, now_secs))
+                    });
+                    (idx, usage)
                 });
-                if let Some(usage) = usage {
-                    let mut next = account.clone();
-                    next.usage = Some(usage);
-                    updated.push(next);
-                }
             }
+        }
+    }
+
+    let collect_per_account = async {
+        let mut by_idx = vec![None; accounts.len()];
+        while let Some(res) = join_set.join_next().await {
+            if let Ok((idx, usage)) = res {
+                by_idx[idx] = usage;
+            }
+        }
+        by_idx
+    };
+
+    let agy_future = async {
+        if has_antigravity {
+            probe_antigravity_usage(agy_bin, now_secs).await
+        } else {
+            None
+        }
+    };
+
+    let (agy_usage, mut per_account_usage) = tokio::join!(agy_future, collect_per_account);
+
+    let mut updated = Vec::with_capacity(accounts.len());
+    for (idx, account) in accounts.iter().enumerate() {
+        let resolved = match account.provider {
+            ProviderKind::Antigravity => agy_usage.clone(),
+            ProviderKind::Claude | ProviderKind::Codex => per_account_usage[idx].take(),
+        };
+        if let Some(usage) = resolved {
+            let mut next = account.clone();
+            next.usage = Some(usage);
+            updated.push(next);
         }
     }
 
@@ -1088,6 +1125,59 @@ done
                 .unwrap()
                 .used,
             BasisPoints(8_800)
+        );
+
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn probes_multiple_accounts_concurrently() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
+
+        let home = unique_temp_dir("concurrent-probe");
+        let slow_claude = home.join("slow-claude");
+        fs::write(
+            &slow_claude,
+            r#"#!/bin/sh
+sleep 0.35
+printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"result":"Current session: 25%% used (resets 4pm)\\nCurrent week (all models): 50%% used (resets Dec 10, 12pm)"}'
+"#,
+        )
+        .unwrap();
+        fs::set_permissions(&slow_claude, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let accounts: Vec<AccountRecord> = (0..6)
+            .map(|i| {
+                sample_account(
+                    &format!("claude:acct-{i}"),
+                    &format!("acct-{i}"),
+                    ProviderKind::Claude,
+                )
+            })
+            .collect();
+
+        let started = Instant::now();
+        let updated = probe_local_usage_with_bins(
+            &accounts,
+            &home,
+            1_700_000_000,
+            "nonexistent-agy",
+            slow_claude.to_str().unwrap(),
+            "nonexistent-codex",
+        )
+        .await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(updated.len(), 6);
+        for (i, acc) in updated.iter().enumerate() {
+            assert_eq!(acc.id, AccountId(format!("claude:acct-{i}")));
+        }
+        // Sequential probing would take >= 2.1s (6 * 0.35s); concurrent probing completes well under 1.5s.
+        assert!(
+            elapsed < Duration::from_millis(1500),
+            "expected concurrent probing under 1.5s, took {elapsed:?}"
         );
 
         let _ = fs::remove_dir_all(&home);
