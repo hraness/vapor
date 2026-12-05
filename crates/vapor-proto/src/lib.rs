@@ -344,7 +344,27 @@ pub enum SessionActivity {
     NeedsYou,
 }
 
-/// Dispatched task tracked by `vapord` and linked to a Rex session/window/block.
+/// How a task came to be tracked.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskOrigin {
+    /// Created by `POST /v1/dispatch`; `vapord` opened the terminal for it.
+    #[default]
+    Dispatch,
+    /// A person ran `vapor <provider>` in their own terminal and the wrapper registered it.
+    /// Such a task lives exactly as long as its session.
+    Terminal,
+}
+
+impl TaskOrigin {
+    /// Returns `true` for the default origin, which is omitted from the wire.
+    #[must_use]
+    pub fn is_dispatch(&self) -> bool {
+        matches!(self, Self::Dispatch)
+    }
+}
+
+/// Task tracked by `vapord`: a dispatched prompt, or a session a person started themselves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskRecord {
     pub id: String,
@@ -372,6 +392,8 @@ pub struct TaskRecord {
     /// Set while the task is waiting on a person; absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attention: Option<TaskAttention>,
+    #[serde(default, skip_serializing_if = "TaskOrigin::is_dispatch")]
+    pub origin: TaskOrigin,
 }
 
 /// Request payload for `POST /v1/dispatch`.
@@ -392,6 +414,21 @@ pub struct DispatchRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatchResponse {
     pub task: TaskRecord,
+}
+
+/// Request payload for `POST /v1/sessions/adopt`: registers a session a person started in
+/// their own terminal so its status ("Needs you", working, ready) is tracked like a task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdoptSessionRequest {
+    pub pid: u32,
+    pub session_id: SessionId,
+    pub account_id: AccountId,
+    pub provider: ProviderKind,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rex_session: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rex_block: Option<String>,
 }
 
 /// Request payload for `POST /v1/tasks/{id}/attach`.
@@ -738,6 +775,7 @@ mod tests {
             tier: None,
             model: None,
             attention: None,
+            origin: TaskOrigin::Dispatch,
         };
 
         let dispatch_response = DispatchResponse {

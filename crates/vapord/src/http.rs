@@ -18,11 +18,11 @@ use tokio::sync::broadcast::error::RecvError;
 use vapor_core::RemoveAccountError;
 pub use vapor_proto::HealthResponse;
 use vapor_proto::{
-    AccountId, AccountRecord, AcquireLeaseRequest, AttachTaskRequest, ClaimResetResponse,
-    DismissTaskResponse, DispatchRequest, DispatchResponse, EmitEventRequest, FocusTaskResponse,
-    HandoffReceipt, HoldAccountRequest, HostSummary, ImportAccountsResponse, Lease, LeaseToken,
-    PluginInfo, PoolEvent, PoolSnapshot, ProjectInfo, RemoveAccountConflict, RemoveAccountResponse,
-    TaskRecord, TaskState,
+    AccountId, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest, AttachTaskRequest,
+    ClaimResetResponse, DismissTaskResponse, DispatchRequest, DispatchResponse, EmitEventRequest,
+    FocusTaskResponse, HandoffReceipt, HoldAccountRequest, HostSummary, ImportAccountsResponse,
+    Lease, LeaseToken, PluginInfo, PoolEvent, PoolSnapshot, ProjectInfo, RemoveAccountConflict,
+    RemoveAccountResponse, TaskRecord, TaskState,
 };
 
 pub use crate::state::RoutingStatus;
@@ -104,6 +104,7 @@ pub fn router_with_auth(state: DaemonState, auth_token: Option<String>) -> Route
         .route("/v1/tasks", get(list_tasks))
         .route("/v1/tasks/{id}", get(get_task).delete(dismiss_task))
         .route("/v1/tasks/{id}/attach", post(attach_task))
+        .route("/v1/sessions/adopt", post(adopt_session))
         .route("/v1/tasks/{id}/focus", post(focus_task))
         .route("/v1/projects", get(list_projects))
         .route("/v1/hosts", get(list_hosts))
@@ -474,6 +475,17 @@ async fn attach_task(
         Some(task) => Ok(Json(task)),
         None => Err((StatusCode::NOT_FOUND, format!("task '{id}' not found"))),
     }
+}
+
+async fn adopt_session(
+    State(state): State<DaemonState>,
+    Json(req): Json<AdoptSessionRequest>,
+) -> Result<Json<TaskRecord>, (StatusCode, String)> {
+    state
+        .adopt_session(req)
+        .await
+        .map(Json)
+        .map_err(internal_error)
 }
 
 async fn focus_task(

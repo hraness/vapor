@@ -6,7 +6,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use vapor_proto::{
-    AttachTaskRequest, ModelTier, PoolEvent, SessionActivity, TaskRecord, TaskState,
+    AdoptSessionRequest, AttachTaskRequest, HostId, ModelTier, PoolEvent, SessionActivity,
+    SessionId, TaskOrigin, TaskRecord, TaskState,
 };
 
 /// Maximum number of recent tasks retained in memory and persisted to `tasks.json`.
@@ -99,6 +100,96 @@ impl TaskStore {
         task.headline = format!("Running on {}", req.account_id.0);
         task.updated_at_secs = now_secs;
         Some(task.clone())
+    }
+
+    /// Registers (or refreshes) the task for a session a person started in their own
+    /// terminal. Idempotent per session: an account switch re-adopts the same task.
+    pub fn adopt(
+        &mut self,
+        req: &AdoptSessionRequest,
+        host_id: Option<HostId>,
+        tier: Option<ModelTier>,
+        now_secs: u64,
+    ) -> TaskRecord {
+        let clean = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        if let Some(task) = self
+            .tasks
+            .values_mut()
+            .find(|t| t.session_id.as_ref() == Some(&req.session_id))
+        {
+            task.pid = Some(req.pid);
+            task.account_id = Some(req.account_id.clone());
+            task.provider = req.provider;
+            if tier.is_some() {
+                task.tier = tier;
+            }
+            if let Some(block) = clean(&req.rex_block) {
+                task.rex_block = Some(block);
+            }
+            task.updated_at_secs = now_secs;
+            return task.clone();
+        }
+
+        let folder = Path::new(req.cwd.trim_end_matches('/'))
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| req.cwd.clone());
+        let task = TaskRecord {
+            id: format!("session-{}", req.session_id.0),
+            prompt: String::new(),
+            title: folder.clone(),
+            provider: req.provider,
+            cwd: req.cwd.clone(),
+            project: folder,
+            rex_session: clean(&req.rex_session).unwrap_or_default(),
+            rex_window: None,
+            rex_block: clean(&req.rex_block),
+            account_id: Some(req.account_id.clone()),
+            session_id: Some(req.session_id.clone()),
+            pid: Some(req.pid),
+            state: TaskState::Working,
+            headline: format!("Running on {}", req.account_id.0),
+            created_at_secs: now_secs,
+            updated_at_secs: now_secs,
+            host_id,
+            tier,
+            model: None,
+            attention: None,
+            origin: TaskOrigin::Terminal,
+        };
+        self.upsert(task.clone());
+        task
+    }
+
+    /// Settles the task of a session whose wrapper vanished without reporting an exit
+    /// (its lease expired). A terminal session is forgotten; a dispatched task is marked
+    /// failed so it does not show as working forever. Returns the affected task.
+    pub fn session_lost(&mut self, session_id: &SessionId, now_secs: u64) -> Option<TaskRecord> {
+        let id = self
+            .tasks
+            .values()
+            .find(|t| {
+                t.session_id.as_ref() == Some(session_id)
+                    && !matches!(t.state, TaskState::Exited | TaskState::Failed)
+            })
+            .map(|t| t.id.clone())?;
+        let task = self.tasks.get_mut(&id)?;
+        task.state = TaskState::Failed;
+        task.attention = None;
+        task.headline = "Session ended unexpectedly".to_string();
+        task.updated_at_secs = now_secs;
+        let task = task.clone();
+        if task.origin == TaskOrigin::Terminal {
+            self.tasks.remove(&id);
+        }
+        Some(task)
     }
 
     /// Removes a task by ID, returning `true` if it existed.
@@ -203,6 +294,10 @@ impl TaskStore {
                 task.provider = receipt.to_provider;
                 task.state = TaskState::Working;
                 task.attention = None;
+                // Wrappers before 0.4 reported the provider child's pid, which an account
+                // switch replaces; forget it so the liveness check cannot misfire. Current
+                // wrappers report their own pid again right after the switch.
+                task.pid = None;
                 task.headline = format!("Continued on {}", receipt.to_account.0);
                 task.updated_at_secs = receipt.committed_at_secs.max(now_secs);
                 Some(task.clone())
@@ -341,6 +436,7 @@ mod tests {
             tier: None,
             model: None,
             attention: None,
+            origin: TaskOrigin::Dispatch,
         }
     }
 
@@ -418,6 +514,88 @@ mod tests {
             )
             .expect("ended");
         assert_eq!(ended.state, TaskState::Exited);
+    }
+
+    fn adopt_request(session: &str, account: &str) -> AdoptSessionRequest {
+        AdoptSessionRequest {
+            pid: 4321,
+            session_id: SessionId(session.into()),
+            account_id: AccountId(account.into()),
+            provider: ProviderKind::Claude,
+            cwd: "/work/acme-api/".into(),
+            rex_session: Some("  ".into()),
+            rex_block: Some("blk-7".into()),
+        }
+    }
+
+    #[test]
+    fn adopting_a_terminal_session_creates_one_task_and_tracks_needs_you() {
+        let mut store = TaskStore::new();
+        let task = store.adopt(&adopt_request("sess-1", "claude:a"), None, None, 100);
+        assert_eq!(task.id, "session-sess-1");
+        assert_eq!(task.title, "acme-api");
+        assert_eq!(task.project, "acme-api");
+        assert_eq!(task.rex_session, "", "blank Rex ids are dropped");
+        assert_eq!(task.rex_block.as_deref(), Some("blk-7"));
+        assert_eq!(task.origin, TaskOrigin::Terminal);
+        assert_eq!(task.state, TaskState::Working);
+
+        // An account switch re-adopts the same session: still one task, new account.
+        let again = store.adopt(
+            &adopt_request("sess-1", "claude:b"),
+            None,
+            Some(ModelTier::Frontier),
+            110,
+        );
+        assert_eq!(again.id, task.id);
+        assert_eq!(again.account_id, Some(AccountId("claude:b".into())));
+        assert_eq!(store.list().len(), 1);
+
+        let asked = store
+            .apply_pool_event(
+                &status(
+                    SessionActivity::NeedsYou,
+                    Some((AttentionKind::Permission, "trust this folder")),
+                    None,
+                ),
+                120,
+            )
+            .expect("needs you");
+        assert_eq!(asked.state, TaskState::Waiting);
+        assert_eq!(asked.origin, TaskOrigin::Terminal);
+    }
+
+    #[test]
+    fn a_lost_session_forgets_terminal_tasks_and_fails_dispatched_ones() {
+        let mut store = TaskStore::new();
+        store.adopt(&adopt_request("sess-1", "claude:a"), None, None, 100);
+        let lost = store
+            .session_lost(&SessionId("sess-1".into()), 200)
+            .expect("lost");
+        assert_eq!(lost.origin, TaskOrigin::Terminal);
+        assert!(
+            store.list().is_empty(),
+            "terminal sessions leave no history"
+        );
+        assert!(
+            store
+                .session_lost(&SessionId("sess-1".into()), 201)
+                .is_none()
+        );
+
+        let mut store = attached_store();
+        let lost = store
+            .session_lost(&SessionId("sess-1".into()), 200)
+            .expect("lost");
+        assert_eq!(lost.state, TaskState::Failed);
+        assert_eq!(lost.headline, "Session ended unexpectedly");
+        assert_eq!(store.get("task-1").unwrap().state, TaskState::Failed);
+        assert!(
+            store
+                .session_lost(&SessionId("sess-1".into()), 201)
+                .is_none(),
+            "a finished task is not reported lost twice"
+        );
     }
 
     fn attached_store() -> TaskStore {

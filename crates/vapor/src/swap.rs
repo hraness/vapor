@@ -444,7 +444,8 @@ impl<T: PoolTransport> PtySessionRunner<T> {
         self
     }
 
-    /// Attaches a callback invoked right after the initial child PTY spawns.
+    /// Attaches a callback invoked right after the initial child PTY spawns, and again after
+    /// each account switch, with the wrapper's pid, the session and the active account.
     pub fn with_spawn_callback<F>(mut self, f: F) -> Self
     where
         F: Fn(u32, &SessionId, &AccountId) + Send + Sync + 'static,
@@ -554,9 +555,14 @@ impl<T: PoolTransport> PtySessionRunner<T> {
             });
         }
 
+        // Report the wrapper's own pid: it lives for the whole session, while the provider
+        // child is replaced on every account switch.
         if let Some(cb) = &self.on_spawn {
-            let pid = active.child.process_id().unwrap_or_else(std::process::id);
-            cb(pid, &self.config.session_id, &active.account.id);
+            cb(
+                std::process::id(),
+                &self.config.session_id,
+                &active.account.id,
+            );
         }
 
         let started_at_secs = now_secs();
@@ -1012,6 +1018,13 @@ impl<T: PoolTransport> PtySessionRunner<T> {
                         .ok_or_else(|| "missing replacement PTY during commit".to_string())?;
                     *active = replacement;
                     router.retarget(Arc::clone(&active.writer));
+                    if let Some(cb) = &self.on_spawn {
+                        cb(
+                            std::process::id(),
+                            &self.config.session_id,
+                            &active.account.id,
+                        );
+                    }
 
                     let banner_line =
                         format!("\r\n── Continued on {} ──\r\n", active.account.label);

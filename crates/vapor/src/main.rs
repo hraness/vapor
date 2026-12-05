@@ -14,8 +14,8 @@ use vapor::doctor::{collect_doctor_report, format_doctor_report};
 use vapor::rex::{RexEnv, open_url_via_rex, rex_status_summary};
 use vapor::swap::{PtySessionRunner, RunnerConfig};
 use vapor_proto::{
-    AccountId, AccountReadiness, AccountRecord, AttachTaskRequest, ClaimResetStatus,
-    DispatchRequest, HostId, PluginInfo, ProviderKind, TaskState,
+    AccountId, AccountReadiness, AccountRecord, AdoptSessionRequest, AttachTaskRequest,
+    ClaimResetStatus, DispatchRequest, HostId, PluginInfo, ProviderKind, TaskState,
 };
 use vapor_tui::{TuiAction, TuiConfig, run_tui};
 
@@ -1033,9 +1033,13 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             let cwd = env::current_dir()
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_else(|_| ".".to_string());
-            let mut config = RunnerConfig::new(provider, cwd);
+            let rex_env = RexEnv::detect();
+            let mut config = RunnerConfig::new(provider, cwd.clone());
             config.extra_args = extra_args;
             config.initial_prompt = initial_prompt;
+            // Rex answers the provider's status-protocol query itself; elsewhere vapor does,
+            // so the provider still reports working / blocked / idle.
+            config.answer_status_query = !rex_env.is_inside_rex();
 
             let event_client = client.clone();
             let event_handle = handle.clone();
@@ -1068,6 +1072,21 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         {
                             eprintln!("vapor: warning: failed to attach task `{tid}`: {err}");
                         }
+                    });
+                } else {
+                    // Started by hand: register the session so the menu bar can show when
+                    // it needs the person. Best effort; the session runs either way.
+                    runner = runner.with_spawn_callback(move |pid, session_id, account_id| {
+                        let req = AdoptSessionRequest {
+                            pid,
+                            session_id: session_id.clone(),
+                            account_id: account_id.clone(),
+                            provider,
+                            cwd: cwd.clone(),
+                            rex_session: rex_env.session.clone(),
+                            rex_block: rex_env.block.clone(),
+                        };
+                        let _ = attach_handle.block_on(attach_client.adopt_session(&req));
                     });
                 }
                 runner.run_interactive()
