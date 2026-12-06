@@ -1057,6 +1057,38 @@ impl VaporStore {
         )
     }
 
+    /// Store a media document in the local search index, including its actual model vector, atomically.
+    /// The source pixels and audio never enter SQLite or the sync outbox.
+    pub fn index_local_media(
+        &self,
+        id: &str,
+        kind: &str,
+        project: &str,
+        title: &str,
+        vector: &[i8; 256],
+        bits: &[u8; 32],
+    ) -> Result<(), String> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let id = format!("media:{id}");
+        forum_mutation(&mut guard, |inner| {
+            index_doc_locked(
+                &inner.conn,
+                inner.fts5_enabled,
+                &id,
+                kind,
+                project,
+                title,
+                "",
+                false,
+            )?;
+            inner.conn.execute(
+                "UPDATE _vapor_vec_index SET model_id = 'embeddinggemma-2', vec_int8 = ?1, vec_bits = ?2 WHERE doc_id = ?3",
+                &[SqlVal::from(vector.iter().map(|&v| v as u8).collect::<Vec<_>>()), SqlVal::from(bits.to_vec()), SqlVal::from(id.as_str())],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Runs Two-Pass Hybrid Search using caller-supplied `256d int8` + `256-bit` query embeddings.
     pub fn hybrid_search_with_embedding(
         &self,
@@ -2928,6 +2960,27 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use vapor_proto::{ProviderKind, TaskOrigin, TaskState};
+
+    #[test]
+    fn imported_media_stays_local_and_is_found_using_its_model_vector() {
+        let db = VaporStore::open_in_memory("device").unwrap();
+        let vector = [17; 256];
+        let bits = [255; 32];
+        for title in ["initial.png", "renamed.png"] {
+            db.index_local_media("sample", "image", "design", title, &vector, &bits)
+                .unwrap();
+        }
+        let hits = db
+            .hybrid_search_with_embedding(Some("design"), "map of the coast", &vector, &bits, 8)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(
+            (&*hits[0].doc_id, &*hits[0].title),
+            ("media:sample", "renamed.png")
+        );
+        assert!(db.pending_embeddings(None, 8).unwrap().is_empty());
+        assert_eq!(db.outbox_len().unwrap(), 0);
+    }
 
     fn sample_task(id: &str, title: &str, updated_at: u64) -> TaskRecord {
         TaskRecord {

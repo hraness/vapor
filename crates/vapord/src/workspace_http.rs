@@ -22,6 +22,10 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .route("/v1/forum/snapshot", get(snapshot))
         .route("/v1/forum/threads", get(threads))
         .route("/v1/forum/search", get(search))
+        .route(
+            "/v1/search/media",
+            post(index_media).layer(axum::extract::DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
         .route("/v1/forum/posts", post(create_post))
         .route("/v1/forum/questions/{id}/answer", post(answer))
         .route("/v1/blobs/{sha}", get(blob))
@@ -337,21 +341,18 @@ struct Search {
     limit: Option<usize>,
 }
 
-#[cfg(unix)]
 async fn embed_texts(inputs: &[String], purpose: &str) -> Option<Vec<([i8; 256], [u8; 32])>> {
-    #[derive(Deserialize)]
-    struct Embeddings {
-        model_id: String,
-        dimensions: usize,
-        embeddings: Vec<Item>,
-    }
-    #[derive(Deserialize)]
-    struct Item {
-        vec_int8: Vec<i8>,
-        vec_bits_hex: String,
-    }
     let request = serde_json::json!({"inputs":inputs,"dimensions":256,"purpose":purpose});
-    let res = local_ml("embed", serde_json::to_vec(&request).ok()?.into())
+    local_embeddings(&request, inputs.len(), &[]).await
+}
+
+#[cfg(unix)]
+async fn local_embeddings(
+    request: &serde_json::Value,
+    count: usize,
+    attachments: &[usize],
+) -> Option<Vec<([i8; 256], [u8; 32])>> {
+    let res = local_ml("embed", serde_json::to_vec(request).ok()?.into())
         .await
         .ok()?;
     if !res.status().is_success() {
@@ -360,10 +361,33 @@ async fn embed_texts(inputs: &[String], purpose: &str) -> Option<Vec<([i8; 256],
     let bytes = axum::body::to_bytes(res.into_body(), 256 * 1024)
         .await
         .ok()?;
-    let reply: Embeddings = serde_json::from_slice(&bytes).ok()?;
+    decode_embeddings(&bytes, count, attachments)
+}
+
+#[cfg(any(unix, test))]
+fn decode_embeddings(
+    bytes: &[u8],
+    count: usize,
+    attachments: &[usize],
+) -> Option<Vec<([i8; 256], [u8; 32])>> {
+    #[derive(Deserialize)]
+    struct Embeddings {
+        model_id: String,
+        dimensions: usize,
+        embeddings: Vec<Item>,
+        #[serde(default)]
+        embedded_attachment_indices: Vec<usize>,
+    }
+    #[derive(Deserialize)]
+    struct Item {
+        vec_int8: Vec<i8>,
+        vec_bits_hex: String,
+    }
+    let reply: Embeddings = serde_json::from_slice(bytes).ok()?;
     if reply.model_id != "embeddinggemma-2"
         || reply.dimensions != 256
-        || inputs.len() != reply.embeddings.len()
+        || count != reply.embeddings.len()
+        || reply.embedded_attachment_indices != attachments
     {
         return None;
     }
@@ -389,8 +413,83 @@ async fn embed_texts(inputs: &[String], purpose: &str) -> Option<Vec<([i8; 256],
 }
 
 #[cfg(not(unix))]
-async fn embed_texts(_: &[String], _: &str) -> Option<Vec<([i8; 256], [u8; 32])>> {
+async fn local_embeddings(
+    _: &serde_json::Value,
+    _: usize,
+    _: &[usize],
+) -> Option<Vec<([i8; 256], [u8; 32])>> {
     None
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MediaDocument {
+    title: String,
+    #[serde(default)]
+    project: String,
+    format: String,
+}
+
+async fn index_media(
+    State(state): State<DaemonState>,
+    Query(doc): Query<MediaDocument>,
+    body: Bytes,
+) -> Result<Json<serde_json::Value>, Error> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    if doc.title.trim().is_empty()
+        || doc.title.len() > 256
+        || doc.project.len() > 256
+        || doc
+            .title
+            .chars()
+            .chain(doc.project.chars())
+            .any(char::is_control)
+    {
+        return Err((StatusCode::BAD_REQUEST, "Invalid title or project".into()));
+    }
+    let kind = match doc.format.as_str() {
+        "image"
+            if body.starts_with(b"\x89PNG\r\n\x1a\n") || body.starts_with(&[0xff, 0xd8, 0xff]) =>
+        {
+            "image"
+        }
+        "pcm_s16le_mono_16000"
+            if (3200..=960000).contains(&body.len()) && body.len().is_multiple_of(2) =>
+        {
+            "audio"
+        }
+        _ => {
+            return Err((
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Expected PNG, JPEG, or 16 kHz mono PCM".into(),
+            ));
+        }
+    };
+    let mut hash = Sha256::new();
+    hash.update(doc.project.as_bytes());
+    hash.update([0]);
+    hash.update(kind.as_bytes());
+    hash.update([0]);
+    hash.update(&body);
+    let id = format!("{:x}", hash.finalize());
+    let request = serde_json::json!({"inputs":[""], "dimensions":256, "purpose":"document",
+        "attachments":[{"input_index":0,"format":doc.format, "data":base64::engine::general_purpose::STANDARD.encode(&body)}]});
+    let (vector, bits) = local_embeddings(&request, 1, &[0])
+        .await
+        .and_then(|mut values| values.pop())
+        .ok_or_else(|| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Local media embedding unavailable".into(),
+            )
+        })?;
+    let response = serde_json::json!({"doc_id":format!("media:{id}"), "kind":kind, "model_id":"embeddinggemma-2"});
+    stored(state, &Scope::default(), move |db| {
+        db.index_local_media(&id, kind, &doc.project, &doc.title, &vector, &bits)
+    })
+    .await?;
+    Ok(Json(response))
 }
 
 async fn search(
@@ -605,6 +704,17 @@ mod tests {
     use serde_json::{Value, json};
     use tower::ServiceExt;
     use vapor_core::RoutingPolicy;
+
+    #[test]
+    fn media_requires_the_service_to_acknowledge_that_it_encoded_the_attachment() {
+        let mut reply = json!({"model_id":"embeddinggemma-2","dimensions":256,
+            "embeddings":[{"vec_int8":vec![1;256],"vec_bits_hex":"ff".repeat(32)}]});
+        let text_only = serde_json::to_vec(&reply).unwrap();
+        assert!(decode_embeddings(&text_only, 1, &[]).is_some());
+        assert!(decode_embeddings(&text_only, 1, &[0]).is_none());
+        reply["embedded_attachment_indices"] = json!([0]);
+        assert!(decode_embeddings(&serde_json::to_vec(&reply).unwrap(), 1, &[0]).is_some());
+    }
 
     async fn call(app: &Router, path: &str, input: Option<Value>) -> (StatusCode, Bytes) {
         let mut request = Request::builder()
