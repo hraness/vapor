@@ -15,6 +15,7 @@ use vapor_store::VaporStore;
 
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
+        .route("/v1/ui/session-slots", post(session_slots))
         .route("/v1/ui/session-visuals", post(session_visuals))
         .route("/v1/forum", get(page))
         .route("/v1/forum/snapshot", get(snapshot))
@@ -98,6 +99,49 @@ async fn page(
             serde_json::to_value(db.forum_snapshot(&project)?).map_err(|e| e.to_string())?;
         state["focused_thread_id"] = thread.into();
         crate::plugin_host::plugin_page(&db, "forum", state)
+    })
+    .await
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlotBatch {
+    ids: Vec<String>,
+    slots: Vec<String>,
+}
+
+async fn session_slots(
+    State(state): State<DaemonState>,
+    Query(scope): Query<Scope>,
+    Json(mut batch): Json<SlotBatch>,
+) -> Result<Json<serde_json::Value>, Error> {
+    use vapor_proto::UiSlotId;
+    if batch.ids.len() > 128
+        || batch.slots.len() > UiSlotId::SESSION_SLOTS.len()
+        || batch.ids.iter().any(|s| s.is_empty() || s.len() > 256)
+        || batch
+            .slots
+            .iter()
+            .any(|s| !UiSlotId::SESSION_SLOTS.contains(&s.as_str()))
+    {
+        return Err((StatusCode::BAD_REQUEST, "Invalid session slot batch".into()));
+    }
+    batch.ids.sort();
+    batch.ids.dedup();
+    batch.slots.sort();
+    batch.slots.dedup();
+    stored(state, &scope, move |db| {
+        let mut rows = Vec::new();
+        for id in batch.ids {
+            if let Some(task) = db.get_task(&id)? {
+                rows.push((id, serde_json::to_value(task).map_err(|e| e.to_string())?));
+            }
+        }
+        if batch.slots.iter().any(|s| s.starts_with("composer.")) {
+            rows.push((String::new(), serde_json::json!({"new_draft":true})));
+        }
+        crate::plugin_host::session_slots(&db, batch.slots, rows)
     })
     .await
     .map(Json)

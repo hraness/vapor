@@ -137,3 +137,44 @@ fn dictate_then_review() {
         Some(TuiAction::Dispatch(preserved))
     );
 }
+
+#[test]
+fn review_a_scoped_session_lens() {
+    use vapor_proto::{UiSlotId as S, ViewNode};
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    state.update_tasks(vec![task("a", "Review", "working")]);
+    state.handle_key(KeyCode::Char('1'));
+    let badge = ViewNode::BadgePill {
+        label: "Build passed".into(),
+        accent_hex: "#ff9900".into(),
+    };
+    let action = ViewNode::ActionButton {
+        id: "session.open".into(),
+        label: "Inspect result".into(),
+        shortcut: None,
+        accent_hex: None,
+    };
+    state.slots.insert(
+        "a".into(),
+        [
+            (S::SESSION_ROW_BADGES.into(), badge),
+            (S::SESSION_ROW_CONTEXT_MENU.into(), action),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    assert!(checkpoint(&state, 72, "lens-row.svg").contains("Build passed"));
+    state.handle_key(KeyCode::Char('.'));
+    assert!(checkpoint(&state, 72, "lens-menu.svg").contains("Inspect result"));
+    state.handle_key(KeyCode::Enter);
+    assert!(checkpoint(&state, 72, "lens-detail.svg").contains("Session detail"));
+    state.handle_key(KeyCode::Esc);
+    state.slots.clear();
+    let fallback = checkpoint(&state, 72, "lens-default.svg");
+    assert!(fallback.contains("Review") && !fallback.contains("Build passed"));
+}

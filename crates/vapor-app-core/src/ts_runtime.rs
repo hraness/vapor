@@ -112,11 +112,17 @@ fn substitute_default_slot(
 struct Plugin {
     id: String,
     js: String,
+    slots: Vec<String>,
     limits: TsSandboxLimits,
     permissions: Option<vapor_proto::PluginPermissions>,
 }
 
 impl Plugin {
+    fn permits(&self, slot: &str) -> bool {
+        self.permissions
+            .as_ref()
+            .is_none_or(|p| p.ui_slots.iter().any(|s| s == "*" || s == slot))
+    }
     fn input<'a>(&self, raw: &'a Value) -> std::borrow::Cow<'a, Value> {
         let Some(scopes) = &self.permissions else {
             return std::borrow::Cow::Borrowed(raw);
@@ -267,13 +273,22 @@ impl TsPluginEngine {
         limits: TsSandboxLimits,
     ) -> Result<(), String> {
         let js = strip_typescript(src)?;
-        let declared = run(limits, Some(&js), "__plugin.id", &Value::Null, "")?;
-        if declared.as_str() != Some(id) {
+        let descriptor = run(
+            limits,
+            Some(&js),
+            "[__plugin.id,Object.keys(__plugin.slots ?? {})]",
+            &Value::Null,
+            "",
+        )?;
+        let (declared, slots): (String, Vec<String>) =
+            serde_json::from_value(descriptor).map_err(|e| e.to_string())?;
+        if declared != id {
             return Err("plugin identity mismatch".into());
         }
         let p = Plugin {
             id: id.into(),
             js,
+            slots,
             limits,
             permissions: None,
         };
@@ -304,7 +319,7 @@ impl TsPluginEngine {
         run(limits, None, &strip_typescript(src)?, &Value::Null, "")
     }
     pub fn evaluate_name_task(&self, arg: &Value) -> Result<Option<NameTaskOutput>, String> {
-        for p in self.plugins.iter().rev() {
+        for p in self.plugins.iter().rev().filter(|p| p.permits("name_task")) {
             let Ok(out) = run(
                 p.limits,
                 Some(&p.js),
@@ -344,7 +359,11 @@ impl TsPluginEngine {
         arg: &Value,
         mut node: ViewNode,
     ) -> Result<ViewNode, String> {
-        for p in &self.plugins {
+        for p in self
+            .plugins
+            .iter()
+            .filter(|p| p.permits(id) && p.slots.iter().any(|s| s == id))
+        {
             let Ok(out) = run(
                 p.limits,
                 Some(&p.js),
@@ -361,7 +380,12 @@ impl TsPluginEngine {
         Ok(node)
     }
     pub fn evaluate_page(&self, id: &str, arg: &Value) -> Result<ViewNode, String> {
-        for p in self.plugins.iter().rev() {
+        for p in self
+            .plugins
+            .iter()
+            .rev()
+            .filter(|p| p.permits("workspace.pages"))
+        {
             let Ok(value) = run(
                 p.limits,
                 Some(&p.js),

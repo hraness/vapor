@@ -158,12 +158,18 @@ where
             on_tick_or_action(None, &mut state);
             let size = terminal.size()?;
             let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
-            let ids = workspace::visible_rows(&state, area)
+            let mut ids = workspace::visible_rows(&state, area)
                 .into_iter()
                 .take(128)
                 .map(|(_, _, r)| r.task.id.clone())
                 .collect::<Vec<_>>();
-            if !ids.is_empty() {
+            if state.workspace == vapor_app_core::WorkspaceTab::Sessions {
+                if let Some(selected) = state.selected_task()
+                    && !ids.contains(&selected.id)
+                {
+                    ids.truncate(127);
+                    ids.push(selected.id.clone());
+                }
                 on_tick_or_action(Some(TuiAction::LoadVisuals(ids)), &mut state);
             }
             let icons = state.missing_icons(area);

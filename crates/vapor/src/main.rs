@@ -952,9 +952,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         }
                     },
                     Some(TuiAction::LoadVisuals(ids)) => {
-                        state.visuals = handle
-                            .block_on(client.session_visuals(&ids))
-                            .unwrap_or_default();
+                        if let Ok(slots) = handle.block_on(client.session_slots(&ids)) {
+                            state.slots = slots;
+                        }
                     }
                     Some(TuiAction::LoadIcons(shas)) => {
                         for sha in shas {

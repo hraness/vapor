@@ -1214,17 +1214,20 @@ impl VaporClient {
         serde_json::from_slice(&body).map_err(|err| format!("Invalid Forum page: {err}"))
     }
 
-    pub async fn session_visuals(
+    pub async fn session_slots(
         &self,
         ids: &[String],
-    ) -> Result<BTreeMap<String, vapor_proto::ViewNode>, String> {
+    ) -> Result<BTreeMap<String, BTreeMap<String, vapor_proto::ViewNode>>, String> {
         let ep = self
             .endpoint
             .as_ref()
             .ok_or("vapord daemon not configured")?;
-        let body = serde_json::to_vec(ids).map_err(|e| e.to_string())?;
+        let body = serde_json::to_vec(
+            &serde_json::json!({"ids":ids,"slots":vapor_proto::UiSlotId::SESSION_SLOTS}),
+        )
+        .map_err(|e| e.to_string())?;
         let resp = self
-            .req_async(ep, "POST", "/v1/ui/session-visuals", Some(&body))
+            .req_async(ep, "POST", "/v1/ui/session-slots", Some(&body))
             .await?;
         if resp.status != 200 {
             return Err(format!("Session visuals returned HTTP {}", resp.status));

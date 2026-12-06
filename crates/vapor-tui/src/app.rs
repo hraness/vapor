@@ -52,7 +52,8 @@ pub struct TuiState {
     browser: SessionBrowser,
     pub sessions: SessionPresentation,
     editing_task: Option<String>,
-    pub visuals: std::collections::BTreeMap<String, ViewNode>,
+    pub slots: std::collections::BTreeMap<String, std::collections::BTreeMap<String, ViewNode>>,
+    pub(crate) menu_selection: usize,
     pub(crate) icons: std::collections::HashMap<String, String>,
     pub active_pane: ActivePane,
     pub selected_account: usize,
@@ -87,7 +88,8 @@ impl TuiState {
             sessions: SessionBrowser::new().present(&[], ViewportClass::Regular),
             editing_task: None,
             icons: Default::default(),
-            visuals: Default::default(),
+            slots: Default::default(),
+            menu_selection: 0,
             active_pane: ActivePane::Pool,
             selected_account: 0,
             selected_session: 0,
@@ -257,9 +259,37 @@ impl TuiState {
                             title: self.draft.trim().to_owned(),
                         });
                     }
-                    InputMode::ContextMenu => self.begin_rename(),
+                    InputMode::ContextMenu => {
+                        match crate::workspace::menu_items(self)
+                            .get(self.menu_selection)
+                            .map(|(id, _)| id.as_str())
+                        {
+                            Some("session.open") => {
+                                self.editor = InputMode::Normal;
+                                self.detail_open = true;
+                            }
+                            Some("session.rename") => self.begin_rename(),
+                            Some("composer.open") => {
+                                self.editor = InputMode::Composer;
+                                self.draft.clear();
+                            }
+                            _ => {}
+                        }
+                    }
                     _ => {}
                 },
+                KeyIntent::SelectNext | KeyIntent::SelectPrev
+                    if self.editor == InputMode::ContextMenu =>
+                {
+                    let count = crate::workspace::menu_items(self).len();
+                    if count > 0 {
+                        self.menu_selection = if intent == KeyIntent::SelectNext {
+                            (self.menu_selection + 1) % count
+                        } else {
+                            (self.menu_selection + count - 1) % count
+                        };
+                    }
+                }
                 KeyIntent::SelectNext | KeyIntent::SelectPrev
                     if self.editor == InputMode::Search =>
                 {
@@ -359,6 +389,7 @@ impl TuiState {
                     if self.workspace == WorkspaceTab::Sessions
                         && self.selected_task().is_some() =>
                 {
+                    self.menu_selection = 0;
                     self.editor = InputMode::ContextMenu
                 }
                 KeyIntent::ToggleGraphics => self.toggle_graphics(),

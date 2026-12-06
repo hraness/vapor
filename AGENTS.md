@@ -58,3 +58,5 @@ checkpoints for regular, compact, empty-search and recovery states in the walk d
 
 Replay terminal voice review and microphone recovery with the same pinned command and
 `ra walk dictate-prompt`. The recorder events are synthetic and require no microphone.
+
+Use the pinned `ra walk session-lens` to replay a custom badge, menu action and recovery after disabling the lens.
