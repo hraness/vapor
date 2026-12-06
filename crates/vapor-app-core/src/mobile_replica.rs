@@ -26,6 +26,7 @@ pub struct ReplicaStatus {
 #[derive(uniffi::Object)]
 pub struct SurfaceReplica {
     db: VaporStore,
+    access_generation: std::sync::Mutex<u64>,
     #[cfg(any(test, feature = "native-session"))]
     syncing: std::sync::atomic::AtomicBool,
 }
@@ -43,6 +44,7 @@ impl SurfaceReplica {
         Ok(Arc::new(Self {
             #[cfg(any(test, feature = "native-session"))]
             syncing: false.into(),
+            access_generation: Default::default(),
             db: VaporStore::open(Path::new(&path), &device_id).map_err(invalid)?,
         }))
     }
@@ -172,6 +174,11 @@ impl SurfaceReplica {
     }
 
     pub fn suspend_access(&self) -> Result<(), SurfaceError> {
+        let mut generation = self
+            .access_generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *generation = generation.wrapping_add(1);
         self.db.confirm_paired_sync(0).map_err(invalid)
     }
 
@@ -226,6 +233,10 @@ impl SurfaceReplica {
             });
         }
         let _reset = Reset(&self.syncing);
+        let start = *self
+            .access_generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         #[derive(serde::Deserialize)]
         struct Identity {
             device: Id,
@@ -261,6 +272,13 @@ impl SurfaceReplica {
         )
         .await
         .map_err(invalid)?;
+        let generation = self
+            .access_generation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if *generation != start {
+            return Err(invalid("Paired access changed during sync"));
+        }
         self.db
             .apply_remote_changes(&page.changes, now_secs().saturating_mul(1000))
             .map_err(invalid)?;
@@ -462,6 +480,7 @@ mod tests {
         };
         let replica = SurfaceReplica {
             db: VaporStore::open_in_memory("phone").unwrap(),
+            access_generation: Default::default(),
             syncing: false.into(),
         };
         let origin = "https://vapor.town";
