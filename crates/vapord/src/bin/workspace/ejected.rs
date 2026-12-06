@@ -146,6 +146,7 @@ fn publish_one(
             ui_slots: vec!["name_task".into()],
             facets_read: vec!["session-art".into()],
             facets_write: vec!["session-art".into()],
+            ml: vec!["llm.local".into(), "image.icon".into()],
             ..Default::default()
         },
         _ => return Err("unknown ejected source".into()),
@@ -257,6 +258,7 @@ mod tests {
         right.apply_remote_changes(&[change], 1).unwrap();
         assert!(right.list_registered_plugins().unwrap().is_empty());
         let offer = right.pending_plugin_offers().unwrap().remove(0);
+        assert_eq!(offer.package.permissions.ml, ["llm.local", "image.icon"]);
         let bytes = right
             .plugin_offer_bytes(&offer.package.id, &offer.sha256)
             .unwrap()
