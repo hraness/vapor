@@ -74,7 +74,7 @@ pub async fn run(
             if !reply.changes.is_empty() {
                 let state = state.clone();
                 let db = db.clone();
-                tokio::task::spawn_blocking(move || state.merge_remote_tasks(&db, &reply.changes))
+                crate::blocking::run(move || state.merge_remote_tasks(&db, &reply.changes))
                     .await
                     .map_err(|e| e.to_string())??;
             }

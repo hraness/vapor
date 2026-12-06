@@ -1,5 +1,6 @@
 //! Pool coordinator library for `vapord`.
 
+mod blocking;
 pub mod http;
 pub mod plugin_host;
 pub mod plugins;

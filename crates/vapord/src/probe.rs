@@ -191,7 +191,7 @@ async fn probe_claude_usage_native(
 ) -> Option<UsageSnapshot> {
     let bin = claude_bin.to_string();
     let cfg = config_dir.map(PathBuf::from);
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::run(move || {
         probe_claude_usage_sync(&bin, cfg.as_deref(), now_secs, NATIVE_PROBE_TIMEOUT)
     })
     .await
@@ -207,7 +207,7 @@ async fn probe_codex_usage_native(
 ) -> Option<UsageSnapshot> {
     let bin = codex_bin.to_string();
     let cfg = config_dir.map(PathBuf::from);
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::run(move || {
         probe_codex_usage_sync(&bin, cfg.as_deref(), now_secs, NATIVE_PROBE_TIMEOUT)
     })
     .await
