@@ -48,6 +48,12 @@ def launch_codex(binary, home, env):
 
 def verify(bins, home, fixture):
     fixture["setup"](home)
+    # Current installations only have the OH authority. Exercise the Rust
+    # discovery guard and the manager's path choice through the public CLI.
+    canonical = home / ".config/oh/config.json"
+    canonical.parent.mkdir()
+    (home / ".config/diocles/config.json").rename(canonical)
+    (home / ".local/bin/diocles").rename(home / ".local/bin/oh")
     plugins = home / "plugins"
     plugins.mkdir()
     sock = home / "v.sock"
