@@ -237,6 +237,27 @@ impl DaemonEndpoint {
         }
     }
 
+    pub(crate) fn surface_target(&self) -> io::Result<(String, bool)> {
+        match self {
+            Self::Tcp { tls, base_path, .. } => {
+                let scheme = if *tls { "https" } else { "http" };
+                Ok((
+                    format!("{scheme}://{}{base_path}", self.host_header()),
+                    base_path == "/api/relay",
+                ))
+            }
+            #[cfg(unix)]
+            Self::Unix { path, .. } => Ok((
+                format!(
+                    "unix://{}",
+                    path.to_str()
+                        .ok_or_else(|| io::Error::other("invalid Unix socket path"))?
+                ),
+                false,
+            )),
+        }
+    }
+
     fn full_path(&self, path: &str) -> String {
         let base = match self {
             Self::Tcp { base_path, .. } => base_path.as_str(),
@@ -614,6 +635,51 @@ impl VaporClient {
         self.endpoint.as_ref()
     }
 
+    pub async fn surface_feed(&self) -> Option<crate::surface_session::SurfaceFeed> {
+        crate::surface_session::SurfaceFeed::open(self.endpoint.as_ref()?, self.bearer_token())
+            .await
+            .ok()
+    }
+
+    pub fn allows_standalone_view(&self) -> bool {
+        match self.endpoint.as_ref() {
+            #[cfg(unix)]
+            Some(DaemonEndpoint::Unix { .. }) | None => true,
+            #[cfg(not(unix))]
+            None => true,
+            Some(DaemonEndpoint::Tcp {
+                host, base_path, ..
+            }) => {
+                base_path.is_empty()
+                    && (host.eq_ignore_ascii_case("localhost")
+                        || host
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| ip.is_loopback()))
+            }
+        }
+    }
+
+    pub fn standalone_snapshot(&self) -> Option<PoolSnapshot> {
+        self.fallback
+            .as_ref()
+            .and_then(|store| store.snapshot().ok())
+    }
+
+    async fn surface_read(
+        &self,
+        ep: &DaemonEndpoint,
+        resource: &str,
+    ) -> Result<HttpResponse, crate::surface_session::ReadFailure> {
+        if let Some(response) =
+            crate::surface_session::fetch(ep, self.bearer_token(), resource).await?
+        {
+            return Ok(response);
+        }
+        self.req_async(ep, "GET", &format!("/v1/{resource}"), None)
+            .await
+            .map_err(crate::surface_session::ReadFailure::Unavailable)
+    }
+
     async fn req_async(
         &self,
         ep: &DaemonEndpoint,
@@ -671,7 +737,7 @@ impl VaporClient {
     /// Fetches the current `PoolSnapshot` (`GET /v1/snapshot`), falling back locally if configured.
     pub async fn snapshot(&self) -> Result<PoolSnapshot, String> {
         if let Some(ep) = &self.endpoint {
-            match self.req_async(ep, "GET", "/v1/snapshot", None).await {
+            match self.surface_read(ep, "snapshot").await {
                 Ok(resp) if (200..300).contains(&resp.status) => {
                     return serde_json::from_slice(&resp.body)
                         .map_err(|e| format!("invalid snapshot JSON from vapord: {e}"));
@@ -679,8 +745,11 @@ impl VaporClient {
                 Ok(resp) => {
                     return Err(format!("vapord /v1/snapshot returned HTTP {}", resp.status));
                 }
-                Err(err) => {
-                    if let Some(fb) = &self.fallback {
+                Err(crate::surface_session::ReadFailure::Invalid(error)) => return Err(error),
+                Err(crate::surface_session::ReadFailure::Unavailable(err)) => {
+                    if self.allows_standalone_view()
+                        && let Some(fb) = &self.fallback
+                    {
                         return fb.snapshot();
                     }
                     return Err(err);
@@ -1163,7 +1232,10 @@ impl VaporClient {
             .endpoint
             .as_ref()
             .ok_or_else(|| "vapord daemon not configured".to_string())?;
-        let resp = self.req_async(ep, "GET", "/v1/tasks", None).await?;
+        let resp = self
+            .surface_read(ep, "tasks")
+            .await
+            .map_err(crate::surface_session::ReadFailure::message)?;
         if !(200..300).contains(&resp.status) {
             return Err(format!("vapord /v1/tasks returned HTTP {}", resp.status));
         }
@@ -1463,11 +1535,29 @@ impl VaporClient {
     /// Pins `title` as a task's name, or with `None` returns it to its automatic name
     /// (`POST /v1/tasks/{id}/rename`).
     pub async fn rename_task(&self, id: &str, title: Option<&str>) -> Result<TaskRecord, String> {
+        self.rename_task_on_host(id, title, None).await
+    }
+
+    pub async fn rename_task_on_host(
+        &self,
+        id: &str,
+        title: Option<&str>,
+        host: Option<&str>,
+    ) -> Result<TaskRecord, String> {
         let ep = self
             .endpoint
             .as_ref()
             .ok_or_else(|| "vapord daemon not configured".to_string())?;
-        let path = format!("/v1/tasks/{}/rename", encode_path_segment(id));
+        let mut path = format!("/v1/tasks/{}/rename", encode_path_segment(id));
+        if let Some(host) = host.filter(
+            |_| matches!(ep, DaemonEndpoint::Tcp { base_path, .. } if base_path == "/api/relay"),
+        ) {
+            if host.is_empty() || host.len() > 256 || host.chars().any(char::is_control) {
+                return Err("Invalid host ID".into());
+            }
+            path.push_str("?host_id=");
+            path.push_str(&encode_path_segment(host));
+        }
         let body = serde_json::to_vec(&vapor_proto::RenameTaskRequest {
             title: title.map(ToString::to_string),
         })
@@ -1475,6 +1565,9 @@ impl VaporClient {
         let resp = self.req_async(ep, "POST", &path, Some(&body)).await?;
         if resp.status == 404 {
             return Err(format!("task `{id}` not found"));
+        }
+        if resp.status == 409 {
+            return Err("More than one host advertises this task. Set VAPOR_HOST_ID and run vapor tasks rename.".into());
         }
         if !(200..300).contains(&resp.status) {
             return Err(format!("vapord {path} returned HTTP {}", resp.status));
@@ -1858,12 +1951,8 @@ async fn exchange_https(
     connect_timeout: Duration,
     io_timeout: Duration,
 ) -> Result<HttpResponse, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let mut dir = exe.parent().ok_or("invalid installation directory")?;
-    if cfg!(debug_assertions) && dir.ends_with("deps") {
-        dir = dir.parent().ok_or("invalid test directory")?;
-    }
-    let mut child = tokio::process::Command::new(dir.join("vapor-plugin-host"))
+    let helper = crate::surface_session::installed_helper().map_err(|e| e.to_string())?;
+    let mut child = tokio::process::Command::new(helper)
         .arg("--relay-stream")
         .env_clear()
         .kill_on_drop(true)
@@ -2209,6 +2298,24 @@ mod tests {
     use vapor_proto::{
         AccountId, AccountReadiness, HostId, ModelTier, ProviderKind, SessionId, SwapEpoch,
     };
+
+    #[test]
+    fn standalone_projection_only_admitted_for_direct_local_daemons() {
+        for (target, expected) in [
+            ("http://127.0.0.1:7845", true),
+            ("http://localhost:8432/api/relay", false),
+            ("https://vapor.town/api/relay", false),
+            ("http://127.0.0.1:8432/custom-workspace", false),
+        ] {
+            assert_eq!(
+                VaporClient::new(target, None)
+                    .unwrap()
+                    .allows_standalone_view(),
+                expected,
+                "{target}"
+            );
+        }
+    }
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 

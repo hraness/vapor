@@ -9,6 +9,7 @@ pub mod host_tty;
 mod media;
 pub mod plugin_scaffold;
 pub mod rex;
+pub mod surface_session;
 pub mod swap;
 pub mod title;
 pub mod trail;

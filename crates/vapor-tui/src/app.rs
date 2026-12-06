@@ -31,6 +31,7 @@ pub enum TuiAction {
     Dispatch(String),
     Rename {
         id: String,
+        host: Option<String>,
         title: String,
     },
     /// Open the earned-reset claim URL for the selected account.
@@ -61,7 +62,7 @@ pub struct TuiState {
     pub(crate) tasks: Vec<TaskRecord>,
     browser: SessionBrowser,
     pub sessions: SessionPresentation,
-    editing_task: Option<String>,
+    editing_task: Option<(String, Option<String>)>,
     pub slots: std::collections::BTreeMap<String, std::collections::BTreeMap<String, ViewNode>>,
     pub(crate) menu_selection: usize,
     pub(crate) icons: std::collections::HashMap<String, String>,
@@ -166,7 +167,7 @@ impl TuiState {
         self.present();
     }
 
-    fn present(&mut self) {
+    pub(crate) fn present(&mut self) {
         self.sessions = self.browser.present(&self.tasks, ViewportClass::Regular);
     }
 
@@ -250,7 +251,8 @@ impl TuiState {
 
     pub fn accept_task(&mut self, task: TaskRecord) {
         self.browser.select_task_id(Some(task.id.clone()));
-        self.tasks.retain(|row| row.id != task.id);
+        self.tasks
+            .retain(|row| row.id != task.id || row.host_id != task.host_id);
         self.tasks.push(task);
         self.editor = InputMode::Normal;
         self.draft.clear();
@@ -342,8 +344,10 @@ impl TuiState {
                         return Some(TuiAction::Dispatch(self.draft.trim().to_owned()));
                     }
                     InputMode::Rename => {
+                        let (id, host) = self.editing_task.clone()?;
                         return Some(TuiAction::Rename {
-                            id: self.editing_task.clone()?,
+                            id,
+                            host,
                             title: self.draft.trim().to_owned(),
                         });
                     }
@@ -549,8 +553,12 @@ impl TuiState {
 
     fn begin_rename(&mut self) {
         if let Some(task) = self.selected_task() {
-            let (id, title) = (task.id.clone(), task.title.clone());
-            self.editing_task = Some(id);
+            if self.tasks.iter().filter(|row| row.id == task.id).count() != 1 {
+                self.status_message = Some("Multiple hosts advertise this task. Use VAPOR_HOST_ID with vapor tasks rename.".into());
+                return;
+            }
+            let title = task.title.clone();
+            self.editing_task = Some((task.id.clone(), task.host_id.as_ref().map(|h| h.0.clone())));
             self.draft = title;
             self.editor = InputMode::Rename;
         }
