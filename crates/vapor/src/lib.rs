@@ -6,6 +6,7 @@ pub mod cloud;
 pub mod daemon;
 pub mod doctor;
 pub mod host_tty;
+mod media;
 pub mod plugin_scaffold;
 pub mod rex;
 pub mod swap;
