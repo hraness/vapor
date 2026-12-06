@@ -7,6 +7,13 @@ pub mod bindings;
 pub mod builtin_plugins;
 pub mod ffi;
 pub mod icons;
+#[cfg(feature = "native-session")]
+pub mod network_session;
+#[cfg(feature = "native-session")]
+pub use network_session::{
+    SurfaceHttpReply, SurfaceRequestOptions, SurfaceSession, surface_request,
+    surface_request_with_options,
+};
 mod pool_projection;
 mod presentation_limits;
 pub mod presenter;
