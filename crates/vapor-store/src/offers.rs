@@ -26,6 +26,11 @@ pub struct SignedPluginOffer {
 
 impl SignedPackage {
     pub fn verify(&self, publisher: &str) -> Result<(), String> {
+        if personal_lens_parent(&self.id)
+            .is_some_and(|(owner, _)| !owner.eq_ignore_ascii_case(publisher))
+        {
+            return Err("ejected lens publisher mismatch".into());
+        }
         verify_plugin_bundle_ed25519(
             publisher,
             &self.signature,
@@ -38,6 +43,57 @@ impl SignedPackage {
 }
 
 impl VaporStore {
+    pub fn last_ejected_version(&self, name: &str) -> Result<Option<String>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(guard
+            .conn
+            .query(
+                "SELECT value FROM _vapor_meta WHERE key=?1",
+                &[SqlVal::from(format!("ejected_source:{name}"))],
+            )?
+            .first()
+            .map(|row| row.get_string(0)))
+    }
+
+    /// The editor already runs the local file. Only its signed offer travels.
+    pub fn publish_ejected_package(
+        &self,
+        package: &SignedPackage,
+        publisher: &str,
+        now: u64,
+    ) -> Result<(), String> {
+        let (owner, parent) =
+            personal_lens_parent(&package.id).ok_or("invalid local lens identity")?;
+        if owner != publisher {
+            return Err("ejected lens publisher mismatch".into());
+        }
+        let name = parent.strip_prefix("@vapor/").ok_or("unknown parent")?;
+        let raw = serde_json::to_vec(package).map_err(|e| e.to_string())?;
+        if raw.len() > MAX_PACKAGE_BYTES {
+            return Err("bundle too large".into());
+        }
+        package.verify(publisher)?;
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.conn.with_tx(|conn| {
+            conn.execute(
+                "INSERT INTO _vapor_meta(key,value) VALUES('plugin_author',?1)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value!=excluded.value",
+                &[SqlVal::from(publisher)],
+            )?;
+            let stamp = guard.stamp(now.saturating_mul(1000))?;
+            queue(conn, package, publisher, &raw, stamp.as_str())?;
+            conn.execute(
+                "INSERT INTO _vapor_meta(key,value) VALUES(?1,?2)
+                 ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                &[
+                    SqlVal::from(format!("ejected_source:{name}")),
+                    SqlVal::from(package.version.as_str()),
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Preserves the exact reviewed artifact bytes, including JSON whitespace. A local install
     /// and its outgoing offer commit together. Source containing private material stays local.
     pub fn install_signed_package(
@@ -60,7 +116,7 @@ impl VaporStore {
         let rows=guard.conn.query(
             "SELECT o.publisher,o.sha256,o.bundle FROM _vapor_plugin_offers o
              LEFT JOIN _vapor_plugins p ON p.plugin_id = o.id
-             WHERE o.bundle IS NOT NULL AND (p.signature_hex IS NULL OR (p.signer_pubkey_hex = o.publisher AND p.signature_hex != o.signature))
+             WHERE o.bundle IS NOT NULL AND o.publisher != COALESCE((SELECT value FROM _vapor_meta WHERE key='plugin_author'),'') AND (p.signature_hex IS NULL OR (p.signer_pubkey_hex = o.publisher AND p.signature_hex != o.signature))
              ORDER BY o.id", &[])?;
         rows.into_iter()
             .map(|row| {

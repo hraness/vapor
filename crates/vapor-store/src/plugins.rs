@@ -72,6 +72,29 @@ pub fn generate_ed25519_keypair() -> Result<(Vec<u8>, String), String> {
     ))
 }
 
+pub fn publisher_from_key(private_key: &[u8]) -> Result<String, String> {
+    Ed25519KeyPair::from_pkcs8(private_key)
+        .map(|key| hex_encode(key.public_key().as_ref()))
+        .map_err(|_| "invalid local plugin author key".into())
+}
+
+/// The signed identity of an ejected built-in is owned by its editing device.
+pub fn personal_lens_parent(id: &str) -> Option<(&str, &'static str)> {
+    let (publisher, name) = id.strip_prefix("local/")?.split_once('-')?;
+    if publisher.len() != 64
+        || !publisher
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    match name {
+        "bonsai-namer" => Some((publisher, "@vapor/bonsai-namer")),
+        "forum" => Some((publisher, "@vapor/forum")),
+        _ => None,
+    }
+}
+
 /// Signs canonical plugin bundle bytes (`plugin_id\0version\0payload`) using an Ed25519 PKCS#8 key.
 pub fn sign_plugin_bundle(
     pkcs8_key: &[u8],

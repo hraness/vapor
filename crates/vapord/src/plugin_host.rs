@@ -9,6 +9,10 @@ use vapor_store::{RegisteredPluginRecord, VaporStore};
 
 static LOCAL_SOURCES: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 
+pub(crate) fn local_directory() -> Option<&'static std::path::PathBuf> {
+    LOCAL_SOURCES.get()
+}
+
 pub fn set_local_directory(path: std::path::PathBuf) {
     let _ = LOCAL_SOURCES.set(path);
 }

@@ -34,7 +34,8 @@ use vapor_proto::{
 pub use hlc::{HlcClock, normalize_device_hex16};
 pub use plugins::{
     PermissionDiff, RegisteredPluginRecord, diff_plugin_permissions, generate_ed25519_keypair,
-    hex_decode, hex_encode, sign_plugin_bundle, verify_plugin_bundle_ed25519,
+    hex_decode, hex_encode, personal_lens_parent, publisher_from_key, sign_plugin_bundle,
+    verify_plugin_bundle_ed25519,
 };
 pub use scrub::{scrub_secrets, scrub_text_secrets};
 use sqlite_ffi::{SqlVal, SqliteConn};
