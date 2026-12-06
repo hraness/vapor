@@ -33,6 +33,8 @@ flowchart TD
 
 ### Design invariants
 1. **Single client core (`vapor-app-core`):**
+   - `SurfaceSession` connects through a local Unix socket or a configured HTTP origin. A paired client sends its bearer credential over verified TLS or loopback.
+   - WebSocket events and HTTP reads share a sequence. Each read carries its starting sequence and refresh generation so consumers can preserve newer edits. A relay access denial closes the session.
    - Owns `PoolReducer`, `TaskPresentation` (`Needs you`, `Working`, `Ready`, and `Recent`), `SessionBrowser` multi-word search and selection stability, `ProjectCatalog` Git-worktree folding, modal and chord `KeyIntent` resolution, local SQLite sync outbox, and plugin slot evaluation.
    - Linked directly into `vapor-tui` in Rust and exposed via **UniFFI** to macOS and iOS.
 2. **Shared design tokens and immediate TUI layout:**

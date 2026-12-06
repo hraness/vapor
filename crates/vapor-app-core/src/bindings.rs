@@ -7,6 +7,8 @@ use vapor_proto::ViewportClass;
 pub enum SurfaceError {
     #[error("{message}")]
     Invalid { message: String },
+    #[error("{message}")]
+    Unavailable { message: String },
 }
 
 #[derive(uniffi::Object)]
@@ -426,4 +428,41 @@ mod native_projection_tests {
         assert_eq!(groups[2].primary.path, "/b/repo");
         assert_eq!(groups[2].worktrees[0].name, "fix");
     }
+}
+
+/// Batched project palette ranking, preserving native grapheme boundaries.
+#[uniffi::export]
+pub fn project_fuzzy_scores_json(
+    query: String,
+    candidates_json: String,
+) -> Result<String, SurfaceError> {
+    use unicode_normalization::UnicodeNormalization;
+    use unicode_segmentation::UnicodeSegmentation;
+    let needle: String = query.to_lowercase().nfc().collect();
+    let candidates: Vec<String> =
+        serde_json::from_str(&candidates_json).map_err(|e| invalid(e.to_string()))?;
+    let scores: Vec<Option<usize>> = candidates
+        .iter()
+        .map(|candidate| {
+            let text: String = candidate.to_lowercase().nfc().collect();
+            if needle.is_empty() {
+                return Some(0);
+            }
+            if text == needle {
+                return Some(1000);
+            }
+            if text.starts_with(&needle) {
+                return Some(850);
+            }
+            if let Some(offset) = text.find(&needle) {
+                return Some(700 - text[..offset].graphemes(true).count().min(100));
+            }
+            let mut chars = text.graphemes(true);
+            needle
+                .graphemes(true)
+                .all(|item| chars.by_ref().any(|s| s == item))
+                .then_some(100)
+        })
+        .collect();
+    serde_json::to_string(&scores).map_err(|e| invalid(e.to_string()))
 }

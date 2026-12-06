@@ -7,7 +7,19 @@ license.workspace = true
 [lib]
 crate-type = ["rlib", "staticlib"]
 
+[features]
+native-session = ["dep:futures-util", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:rustls", "dep:tokio", "dep:tokio-rustls", "dep:tokio-tungstenite", "dep:webpki-roots"]
+
 [dependencies]
+futures-util = { workspace = true, optional = true }
+http-body-util = { workspace = true, optional = true }
+hyper = { version = "1", features = ["client", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+rustls = { workspace = true, optional = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "sync", "time"], optional = true }
+tokio-rustls = { workspace = true, optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
+webpki-roots = { workspace = true, optional = true }
 vapor-proto = { workspace = true }
 vapor-core = { workspace = true }
 vapor-store = { workspace = true }
@@ -16,6 +28,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 base64 = { workspace = true }
 tiny-skia = { workspace = true }
+unicode-segmentation = "1"
 
 rquickjs = "0.15"
 wasmi = { version = "0.46", default-features = false, features = ["std"] }
@@ -27,6 +40,7 @@ oxc_span = "0.150"
 oxc_semantic = "0.150"
 oxc_codegen = "0.150"
 oxc_transformer = "0.150"
+unicode-normalization = "0.1"
 
 # QuickJS ships generated headers for desktop targets. Generate bindings against
 # the selected Xcode SDK for both physical iPhones and the iOS Simulator.
@@ -34,4 +48,6 @@ oxc_transformer = "0.150"
 rquickjs = { version = "0.15", features = ["bindgen"] }
 
 [dev-dependencies]
+axum = { workspace = true }
+tempfile = "3"
 proptest = { workspace = true }

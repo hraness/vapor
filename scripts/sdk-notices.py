@@ -20,7 +20,7 @@ def dependencies():
     packages = {}
     for target in TARGETS:
         metadata = json.loads(subprocess.check_output(
-            ["cargo", "metadata", "--locked", "--format-version", "1", "--filter-platform", target], cwd=ROOT))
+            ["cargo", "metadata", "--locked", "--format-version", "1", "--features", "vapor-app-core/native-session", "--filter-platform", target], cwd=ROOT))
         index = {p["id"]: p for p in metadata["packages"]}
         graph = {n["id"]: n for n in metadata["resolve"]["nodes"]}
         pending = [next(key for key, p in index.items() if p["name"] == "vapor-app-core")]

@@ -22,7 +22,7 @@ module CVaporAppCore {
 MODULE
 
 build_slice() {
-    rustup run "$toolchain" cargo build --locked --release -p vapor-app-core --target "$1"
+    rustup run "$toolchain" cargo build --locked --release -p vapor-app-core --features native-session --target "$1"
     test -s "$CARGO_TARGET_DIR/$1/release/libvapor_app_core.a"
 }
 targets=(aarch64-apple-darwin x86_64-apple-darwin aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios)
