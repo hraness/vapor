@@ -2,13 +2,13 @@
 #[cfg(unix)]
 #[path = "workspace/ejected.rs"]
 mod ejected;
-
-#[path = "workspace/registry.rs"]
-mod registry;
 #[path = "workspace/relay_stream.rs"]
 mod relay_stream;
 #[path = "workspace/sync.rs"]
 mod sync_worker;
+
+#[path = "workspace/registry.rs"]
+mod registry;
 use std::io::{self, Read};
 use vapor_app_core::TsPluginEngine;
 use vapord::plugin_host::{RenderAction, RenderRequest};

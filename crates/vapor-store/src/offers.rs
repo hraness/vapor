@@ -24,16 +24,19 @@ pub struct SignedPluginOffer {
     pub bytes: usize,
 }
 
+pub fn verify_package_publisher(id: &str, publisher: &str) -> Result<(), String> {
+    if personal_lens_parent(id).is_some_and(|(owner, _)| !owner.eq_ignore_ascii_case(publisher)) {
+        return Err("ejected lens publisher mismatch".into());
+    }
+    if id.starts_with("@vapor/") && publisher != FIRST_PARTY_PUBLISHER.trim() {
+        return Err("reserved first-party publisher".into());
+    }
+    Ok(())
+}
+
 impl SignedPackage {
     pub fn verify(&self, publisher: &str) -> Result<(), String> {
-        if personal_lens_parent(&self.id)
-            .is_some_and(|(owner, _)| !owner.eq_ignore_ascii_case(publisher))
-        {
-            return Err("ejected lens publisher mismatch".into());
-        }
-        if self.id.starts_with("@vapor/") && publisher != FIRST_PARTY_PUBLISHER.trim() {
-            return Err("reserved first-party publisher".into());
-        }
+        verify_package_publisher(&self.id, publisher)?;
         verify_plugin_bundle_ed25519(
             publisher,
             &self.signature,

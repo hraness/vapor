@@ -110,7 +110,7 @@ fn substitute_default_slot(
     }
 }
 
-type PageLabels = Vec<(String,String)>;
+type PageLabels = Vec<(String, String)>;
 
 #[derive(Debug)]
 struct Plugin {
@@ -345,11 +345,7 @@ impl TsPluginEngine {
             .source_ts
             .as_deref()
             .ok_or("missing installed plugin code")?;
-        if p.plugin_id.starts_with("@vapor/")
-            && p.signer_pubkey_hex != vapor_store::FIRST_PARTY_PUBLISHER.trim()
-        {
-            return Err("reserved first-party publisher".into());
-        }
+        vapor_store::verify_package_publisher(&p.plugin_id, &p.signer_pubkey_hex)?;
         vapor_store::verify_plugin_bundle_ed25519(
             &p.signer_pubkey_hex,
             &p.signature_hex,
@@ -455,8 +451,19 @@ impl TsPluginEngine {
             .filter(|p| p.permits("workspace.pages"))
         {
             for (id, title) in &plugin.pages {
-                if pages.len() == 256 {
-                    return pages;
+                // Only the trusted Forum package receives the private Forum snapshot. Reserve
+                // capacity for it even when many ordinary workspace pages are installed.
+                if id == "forum" {
+                    let personal_forum = vapor_store::personal_lens_parent(&plugin.id)
+                        .is_some_and(|(_, parent)| parent == "@vapor/forum")
+                        && plugin.permissions.as_ref().is_some_and(|grants| {
+                            grants.facets_read.iter().any(|name| name == "@vapor/forum")
+                        });
+                    if plugin.id != "@vapor/forum" && !personal_forum {
+                        continue;
+                    }
+                } else if pages.len() >= 255 {
+                    continue;
                 }
                 pages.entry(id.as_str()).or_insert((plugin, title.as_str()));
             }
@@ -514,14 +521,12 @@ mod page_directory_tests {
     #[test]
     fn pages_render_only_from_the_advertised_owner() {
         let mut engine = TsPluginEngine::new();
-        engine
-            .register_ts_plugin("@vapor/forum", crate::FORUM_PLUGIN_TS)
-            .unwrap();
-        let broken = r#"export default definePlugin({id:"local/broken",pages:{forum:{title:"My Forum",render(){throw Error("page unavailable")}}}})"#;
+        engine.register_ts_plugin("local/reports",r#"export default definePlugin({id:"local/reports",pages:{reports:{render(){return {kind:"default_slot"}}}}})"#).unwrap();
+        let broken = r#"export default definePlugin({id:"local/broken",pages:{reports:{title:"My reports",render(){throw Error("page unavailable")}}}})"#;
         engine.register_ts_plugin("local/broken", broken).unwrap();
         assert_eq!(engine.workspace_pages()[0].plugin_id, "local/broken");
-        assert!(engine.evaluate_page("forum", &json!({})).is_err());
-        let overflow = r#"const pages={}; for(let i=0;i<64;i++){pages["page"+i]={render(){return {kind:"default_slot"}}}} pages.forum={render(){return {kind:"default_slot"}}}; export default definePlugin({id:"local/overflow",pages})"#;
+        assert!(engine.evaluate_page("reports", &json!({})).is_err());
+        let overflow = r#"const pages={}; for(let i=0;i<64;i++){pages["page"+i]={render(){return {kind:"default_slot"}}}} pages.reports={render(){return {kind:"default_slot"}}}; export default definePlugin({id:"local/overflow",pages})"#;
         engine
             .register_ts_plugin("local/overflow", overflow)
             .unwrap();
@@ -529,12 +534,12 @@ mod page_directory_tests {
             engine
                 .workspace_pages()
                 .iter()
-                .find(|p| p.id == "forum")
+                .find(|p| p.id == "reports")
                 .unwrap()
                 .plugin_id,
             "local/broken"
         );
-        assert!(engine.evaluate_page("forum", &json!({})).is_err());
+        assert!(engine.evaluate_page("reports", &json!({})).is_err());
     }
 
     #[test]
@@ -556,7 +561,7 @@ mod page_directory_tests {
                 .map(|p| (p.id.as_str(), p.title.as_str(), p.plugin_id.as_str()))
                 .collect::<Vec<_>>(),
             [
-                ("forum", "Our forum", "local/amend"),
+                ("forum", "Forum", "@vapor/forum"),
                 ("review", "Review", "local/amend")
             ]
         );
