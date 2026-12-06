@@ -568,6 +568,8 @@ pub async fn execute_rpc(
             | ["", "v1", "history", "tasks"],
         ) => true,
         ("GET", ["", "v1", "forum"] | ["", "v1", "forum", "snapshot" | "threads"]) => true,
+        ("GET", ["", "v1", "ui", "pages"]) => true,
+        ("GET", ["", "v1", "ui", "pages", id]) => vapor_proto::valid_workspace_page_id(id),
         ("POST", ["", "v1", "ui", "session-visuals" | "session-slots"]) => true,
         ("POST", ["", "v1", "forum", "posts"]) => true,
         ("GET", ["", "v1", "registry", "blobs", file]) => file
@@ -818,7 +820,12 @@ mod tests {
 
     #[tokio::test]
     async fn relay_sends_host_hello_forwards_pool_events_and_handles_rpc_requests() {
+        let home = tempfile::tempdir().unwrap();
         let state = DaemonState::new(RoutingPolicy::default(), None, None)
+            .with_home_dir(home.path().to_owned())
+            .with_rex_client(std::sync::Arc::new(crate::CliRexClient::with_binary(
+                home.path().join("not-installed-rex"),
+            )))
             .with_host_id(HostId("mac-relay-test".to_string()));
         state
             .upsert_account(AccountRecord {
@@ -931,6 +938,7 @@ mod tests {
         assert_eq!(hello["type"], "host_hello");
         assert_eq!(hello["hostId"], "mac-relay-test");
         assert_eq!(hello["hostName"], "MacBook-Test");
+        assert_eq!(hello["projects"], serde_json::json!([]));
         assert_eq!(hello["version"], VERSION);
         assert_eq!(hello["accounts"].as_array().unwrap().len(), 1);
         assert_eq!(hello["accounts"][0]["id"], "claude:work");

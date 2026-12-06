@@ -1008,13 +1008,55 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                             }
                         }
                     }
-                    Some(TuiAction::LoadPlugins) => match handle.block_on(client.list_plugins()) {
-                        Ok(plugins) => {
-                            state.plugins = plugins;
-                            state.status_message = None;
+                    Some(TuiAction::LoadPlugins) => {
+                        // Bind this catalog and all subsequent page opens to one daemon identity.
+                        state.page_host = std::env::var("VAPOR_HOST_ID")
+                            .ok()
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| {
+                                state
+                                    .selected_task()
+                                    .and_then(|task| task.host_id.as_ref().map(|h| h.0.clone()))
+                            });
+                        let (pages, hooks) = handle.block_on(async {
+                            tokio::join!(
+                                client.workspace_pages(state.page_host.as_deref()),
+                                client.list_plugins()
+                            )
+                        });
+                        state.plugins = hooks.unwrap_or_default();
+                        match pages {
+                            Ok(pages) => {
+                                state.workspace_pages = pages;
+                                state.page_selection = state
+                                    .page_selection
+                                    .min(state.workspace_pages.len().saturating_sub(1));
+                                state.status_message = None;
+                            }
+                            Err(error) => {
+                                state.workspace_pages.clear();
+                                state.page_selection = 0;
+                                state.status_message = Some(error);
+                            }
                         }
-                        Err(error) => state.status_message = Some(error),
-                    },
+                    }
+                    Some(TuiAction::OpenWorkspacePage(page)) => {
+                        match handle
+                            .block_on(client.workspace_page(&page, state.page_host.as_deref()))
+                        {
+                            Ok(node) => {
+                                state.page_link =
+                                    client.native_page_link(&page, state.page_host.as_deref());
+                                state.workspace_page = Some((page, node));
+                                state.page_scroll.set(0);
+                                state.status_message = None;
+                            }
+                            Err(error) => {
+                                state.workspace_page = None;
+                                state.status_message = Some(error);
+                            }
+                        }
+                    }
                     Some(TuiAction::Dispatch(prompt)) => {
                         let req = DispatchRequest {
                             prompt,

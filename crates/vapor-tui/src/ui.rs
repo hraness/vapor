@@ -39,9 +39,47 @@ const PILL_AGY: Color = color(surface::ANTIGRAVITY);
 const KITTY_HEADER_GAUGE_ID: u32 = 1;
 const KITTY_GAUGE_COLS: u16 = 20;
 
+const PAGE_LINK_LABEL: &str = "Open in Vapor";
+
+fn workspace_web_surface(node: &vapor_proto::ViewNode) -> bool {
+    use vapor_proto::ViewNode;
+    match node {
+        ViewNode::IsolatedWebSurface { .. } => true,
+        ViewNode::Stack { children, .. } => children.iter().any(workspace_web_surface),
+        ViewNode::IconTile {
+            child: Some(child), ..
+        } => workspace_web_surface(child),
+        _ => false,
+    }
+}
+
+/// Coordinates refer to exactly the visible label painted by the footer.
+pub(crate) fn page_hyperlink(state: &TuiState, area: Rect) -> Option<(u16, u16, &str)> {
+    if state.workspace != vapor_app_core::WorkspaceTab::Plugins
+        || !state.terminal_links
+        || state.status_message.is_some()
+        || state.editor != vapor_app_core::InputMode::Normal
+        || area.width < PAGE_LINK_LABEL.len() as u16
+        || area.height < 11
+    {
+        return None;
+    }
+    let (_, node) = state.workspace_page.as_ref()?;
+    if !workspace_web_surface(node) {
+        return None;
+    }
+    let uri = state.page_link.as_deref()?;
+    Some((area.x, area.bottom() - 2, uri))
+}
+
+pub(crate) fn page_link_label() -> &'static str {
+    PAGE_LINK_LABEL
+}
+
 /// Renders a complete Ratatui frame for the current [`TuiState`].
 pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
     state.canvas.borrow_mut().clear_placement();
+    state.frame.borrow_mut().clear();
     let area = frame.area();
     frame.render_widget(
         Block::default().style(Style::default().bg(BG_SURFACE)),
@@ -446,12 +484,35 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
                 "/ search · n dispatch · r rename · Enter detail · Esc back"
             }
             vapor_app_core::WorkspaceTab::Forum => "j/k select thread · Enter open · Esc back",
+            vapor_app_core::WorkspaceTab::Plugins if state.workspace_page.is_some() => {
+                "j/k scroll · Esc pages"
+            }
+            vapor_app_core::WorkspaceTab::Plugins => "j/k select page · Enter open",
             _ => "1 Sessions · 2 Pool · 3 Forum · 4 Plugins",
         };
         frame.render_widget(
-            Paragraph::new(state.status_message.as_deref().unwrap_or(help)),
+            Paragraph::new(if page_hyperlink(state, frame.area()).is_some() {
+                PAGE_LINK_LABEL
+            } else {
+                state.status_message.as_deref().unwrap_or(help)
+            }),
             rows[0],
         );
+        for (label, x, key) in [
+            ("1 Sessions", 0, '1'),
+            ("2 Pool", 13, '2'),
+            ("3 Forum", 22, '3'),
+            ("4 Plugins", 32, '4'),
+        ] {
+            let tab = Rect::new(
+                rows[1].x.saturating_add(x),
+                rows[1].y,
+                label.len() as u16,
+                1,
+            )
+            .intersection(rows[1]);
+            state.record(tab, crate::pointer::WidgetId::Tab(key));
+        }
         frame.render_widget(
             Paragraph::new("1 Sessions   2 Pool   3 Forum   4 Plugins   q Quit")
                 .style(Style::default().fg(ACCENT)),
@@ -591,5 +652,45 @@ fn format_ttl(secs: u64) -> String {
         format!("{}m{:02}s", secs / 60, secs % 60)
     } else {
         format!("{}h{:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
+#[cfg(test)]
+mod native_page_links {
+    use super::*;
+    use vapor_proto::{PoolSnapshot, ViewNode, WorkspacePage};
+
+    #[test]
+    fn only_confirmed_page_owns_the_terminal_link() {
+        let mut state = TuiState::new(
+            PoolSnapshot::default(),
+            GraphicsMode::UnicodeTruecolor,
+            "Rex",
+            "Relay",
+        );
+        let page = WorkspacePage {
+            id: "chart".into(),
+            title: "Chart".into(),
+            plugin_id: "example/data".into(),
+        };
+        let node = ViewNode::IsolatedWebSurface {
+            plugin_id: "untrusted/label".into(),
+            title: "View chart".into(),
+            html: "<a href='https://untrusted.invalid'>x</a>".into(),
+            height_pt: 64,
+        };
+        let area = Rect::new(0, 0, 64, 20);
+        state.workspace = vapor_app_core::WorkspaceTab::Plugins;
+        state.workspace_page = Some((page, node));
+        state.terminal_links = true;
+        assert!(page_hyperlink(&state, area).is_none());
+        let url = "vapor://workspace/page?id=chart&plugin_id=example%2Fdata&host_id=host-1";
+        state.page_link = Some(url.into());
+        assert_eq!(page_hyperlink(&state, area), Some((0, 18, url)));
+        state.status_message = Some("Disconnected".into());
+        assert!(page_hyperlink(&state, area).is_none());
+        state.status_message = None;
+        state.terminal_links = false;
+        assert!(page_hyperlink(&state, area).is_none());
     }
 }

@@ -283,3 +283,154 @@ fn plugin_canvas_raster_is_visible_and_cleared_when_leaving_detail() {
     assert!(!checkpoint(&state, 72, "lens-chart-back.svg").contains('▀'));
     assert!(ui::render_kitty_overlay(&state, screen).is_none());
 }
+
+#[test]
+fn discover_workspace_page_and_recover_after_removal() {
+    let mut state = TuiState::new(
+        PoolSnapshot::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    state.workspace_pages = vec![vapor_proto::WorkspacePage {
+        id: "review".into(),
+        title: "Release notes".into(),
+        plugin_id: "example/review".into(),
+    }];
+    assert!(matches!(
+        state.handle_key(KeyCode::Char('4')),
+        Some(TuiAction::LoadPlugins)
+    ));
+    assert!(checkpoint(&state, 64, "pages.svg").contains("Release notes"));
+    let Some(TuiAction::OpenWorkspacePage(selected)) = state.handle_key(KeyCode::Enter) else {
+        panic!("selectable page");
+    };
+    state.workspace_page = Some((
+        selected,
+        serde_json::from_value(serde_json::json!({
+            "kind":"key_value_card", "title":"Review", "rows":[["Status","Ready"]]
+        }))
+        .unwrap(),
+    ));
+    assert!(checkpoint(&state, 64, "page.svg").contains("Status Ready"));
+    let (selected, node) = state.workspace_page.as_mut().unwrap();
+    *node = vapor_proto::ViewNode::IsolatedWebSurface {
+        plugin_id: selected.plugin_id.clone(),
+        title: "Release chart".into(),
+        html: "<p>Private HTML fixture</p>".into(),
+        height_pt: 96,
+    };
+    state.terminal_links = true;
+    state.page_link =
+        Some("vapor://workspace/page?id=review&plugin_id=example%2Freview&host_id=fixture".into());
+    let web = checkpoint(&state, 64, "web-page.svg");
+    assert!(web.contains("Release chart") && web.contains("Open in Vapor"));
+    assert!(!web.contains("Private HTML fixture"));
+    state.terminal_links = false;
+    let plain = checkpoint(&state, 48, "plain-web-page.svg");
+    assert!(plain.contains("Release chart") && !plain.contains("Open in Vapor"));
+    assert!(matches!(
+        state.handle_key(KeyCode::Esc),
+        Some(TuiAction::LoadPlugins)
+    ));
+    state.workspace_pages.clear();
+    assert!(checkpoint(&state, 48, "page-removed.svg").contains("No workspace pages available"));
+    assert!(state.handle_key(KeyCode::Enter).is_none());
+}
+
+#[test]
+fn choose_with_pointer_and_recover_in_a_compact_terminal() {
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind as M};
+    use vapor_app_core::InputMode;
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    state.update_tasks(vec![
+        task("a", "First fixture", "working"),
+        task("b", "Second fixture", "waiting"),
+    ]);
+    state.handle_key(KeyCode::Char('1'));
+    let mouse = |kind, column, row| MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    let screen = checkpoint(&state, 54, "pointer-list.svg");
+    let row = |snapshot: &str, find: &str| {
+        snapshot
+            .lines()
+            .position(|line| line.contains(find))
+            .unwrap() as u16
+    };
+    let first = row(&screen, "First fixture");
+    let second = row(&screen, "Second fixture");
+    state.handle_key(KeyCode::Up);
+    let starting_id = state.selected_task().unwrap().id.clone();
+    state.handle_mouse(mouse(M::ScrollDown, 5, second));
+    assert_ne!(state.selected_task().unwrap().id, starting_id);
+    state.handle_mouse(mouse(M::Down(MouseButton::Left), 5, second));
+    assert_eq!(state.selected_task().unwrap().id, "b");
+    assert!(state.detail_open);
+    let detail = checkpoint(&state, 54, "pointer-detail.svg");
+    state.handle_mouse(mouse(
+        M::Down(MouseButton::Left),
+        3,
+        row(&detail, "‹ Sessions"),
+    ));
+    assert!(!state.detail_open);
+    checkpoint(&state, 54, "pointer-back.svg");
+    state.handle_mouse(mouse(M::Down(MouseButton::Right), 5, first));
+    assert_eq!(state.selected_task().unwrap().id, "a");
+    assert_eq!(state.editor, InputMode::ContextMenu);
+    let menu = checkpoint(&state, 54, "pointer-menu.svg");
+    state.handle_mouse(mouse(
+        M::Down(MouseButton::Left),
+        5,
+        row(&menu, "Rename session"),
+    ));
+    assert_eq!(state.editor, InputMode::Rename);
+    state.handle_key(KeyCode::Esc);
+    state.handle_key(KeyCode::Char('n'));
+    state.paste_draft("Build\r\nReview \x1bchanges");
+    assert_eq!(state.draft, "Build\nReview changes");
+    assert!(checkpoint(&state, 54, "pointer-draft.svg").contains("Review changes"));
+    state.handle_key(KeyCode::Esc);
+    state.workspace_pages = vec![vapor_proto::WorkspacePage {
+        id: "notes".into(),
+        title: "Release notes".into(),
+        plugin_id: "example/notes".into(),
+    }];
+    checkpoint(&state, 54, "pointer-session-return.svg");
+    assert_eq!(
+        state.handle_mouse(mouse(M::Down(MouseButton::Left), 35, 21)),
+        Some(TuiAction::LoadPlugins)
+    );
+    let pages = checkpoint(&state, 54, "pointer-pages.svg");
+    let action = state.handle_mouse(mouse(
+        M::Down(MouseButton::Left),
+        5,
+        row(&pages, "Release notes"),
+    ));
+    let Some(TuiAction::OpenWorkspacePage(page)) = action else {
+        panic!("expected page")
+    };
+    state.workspace_page = Some((
+        page,
+        vapor_proto::ViewNode::StatusBanner {
+            message: (1..50).map(|n| format!("Line {n}\n")).collect(),
+            tone: "info".into(),
+        },
+    ));
+    let page = checkpoint(&state, 54, "pointer-open.svg");
+    state.handle_mouse(mouse(M::ScrollDown, 5, 7));
+    assert_eq!(state.page_scroll.get(), 1);
+    assert_eq!(
+        state.handle_mouse(mouse(M::Down(MouseButton::Left), 3, row(&page, "‹ Pages"))),
+        Some(TuiAction::LoadPlugins)
+    );
+    assert!(state.workspace_page.is_none());
+}
