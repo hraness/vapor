@@ -1,8 +1,8 @@
 # Extensions
 
-A plugin is a folder with a manifest and a program. Vapor runs the program when something happens (an **event**), or asks it a question and uses the answer (a **capability**). There is nothing to compile and no API to link against: the program reads one line of JSON on stdin, or just its environment, and can be a ten-line shell script.
+A plugin is a directory containing a manifest and an executable. Vapor invokes the plugin on stdin when a lifecycle event occurs (an **event**), or queries it synchronously and applies the response (a **capability**). No SDK or compilation step is required: the executable reads one JSON line from stdin (or reads its environment variables) and can be a short shell script.
 
-```
+```text
 ~/.config/vapor/plugins/
   notify/
     plugin.toml     what the plugin is and when to run it
@@ -19,7 +19,7 @@ vapor plugin test notify                 # run it once with a sample event
 vapor plugin reload                      # reread the folder now
 ```
 
-Vapor rereads the plugins folder when a plugin folder or a manifest in it changes, within a second or two, so adding or editing a plugin needs no restart. The program is started fresh for every run, so an edit to your script applies the next time it runs.
+Vapor watches `~/.config/vapor/plugins/` and reloads manifests within 1 to 2 seconds whenever a plugin directory or manifest changes, with no daemon restart. Each invocation spawns a fresh process, so edits to your script take effect on the next run.
 
 ## The manifest
 
@@ -28,7 +28,7 @@ Vapor rereads the plugins folder when a plugin folder or a manifest in it change
 ```toml
 name = "notify"
 command = ["./run.sh"]            # ./ is this plugin's folder; a bare name is found on PATH
-mode = "hook"                     # hook (default), worker, or mcp
+mode = "hook"                     # hook (default; worker and mcp are reserved metadata modes, not spawned by vapord)
 events = ["task_lifecycle"]       # run for these events
 capabilities = []                 # answer these questions
 timeout_secs = 60                 # stop a run that takes longer
@@ -40,15 +40,9 @@ Only `name` and `command` are required.
 
 ### Confining a native helper
 
-Set `sandbox = "read-only"` for a single-process helper that reads its package, system executables
-and runtime libraries. Set `sandbox = "private-data"` to also allow writes inside the package's
-`data/` directory. Vapor passes the event over stdin and exposes the documented request variables
-and a system PATH. Both policies block network access and spawning child processes. The daemon
-continues to enforce the configured timeout and output limit.
+Set `sandbox = "read-only"` for a single-process helper that reads its package, system executables, and runtime libraries. Set `sandbox = "private-data"` to also allow writes inside the package's `data/` directory. Vapor passes the event over stdin and exposes the documented request variables and a system `PATH`. Both policies block network access and spawning child processes while enforcing the configured timeout and output limit.
 
-macOS applies a Seatbelt profile. Linux x86-64 and arm64 require Landlock ABI 3 or newer and
-seccomp filters. An unavailable policy fails the invocation before executing the plugin.
-Existing manifests can opt in by adding the field.
+macOS applies a Seatbelt profile; Linux x86_64 and ARM64 require Landlock ABI 3 or newer and seccomp filters. An unavailable policy fails the invocation before executing the plugin. Manifests opt in by adding the `sandbox` field.
 
 ## How a plugin runs
 
@@ -62,22 +56,22 @@ Existing manifests can opt in by adding the field.
 | `VAPOR_PLUGIN_DIR` | The plugin's folder |
 | `VAPOR_PLUGIN_NAME` | The plugin's name |
 | `VAPOR_DAEMON_URL` | Where the Vapor service listens. The `vapor` CLI reads it too, so `vapor tasks rename "$VAPOR_TASK_ID" ...` inside a plugin talks to the right service. |
-| `VAPOR_TASK_ID`, `VAPOR_TASK_TITLE`, `VAPOR_TASK_PROMPT`, `VAPOR_TASK_CWD`, `VAPOR_TASK_STATE`, `VAPOR_TASK_PROJECT`, `VAPOR_TASK_PROVIDER`, `VAPOR_TASK_HEADLINE` | The task, for runs about one (`task_updated`, `task_lifecycle`, `name_task`). `VAPOR_TASK_STATE` is `launching`, `working`, `waiting`, `idle`, `exited` or `failed`. |
+| `VAPOR_TASK_ID`, `VAPOR_TASK_TITLE`, `VAPOR_TASK_PROMPT`, `VAPOR_TASK_CWD`, `VAPOR_TASK_STATE`, `VAPOR_TASK_PROJECT`, `VAPOR_TASK_PROVIDER`, `VAPOR_TASK_HEADLINE` | The task, for runs about one (`task_updated`, `task_lifecycle`, `name_task`). `VAPOR_TASK_STATE` is `launching`, `working`, `waiting`, `idle`, `exited`, or `failed`. |
 | `VAPOR_TRANSITION` | For `task_lifecycle`: what changed (below) |
 | `VAPOR_TERMINAL_TITLE` | For `task_lifecycle` and `name_task`: the window title the client last set, without its status glyph |
-| `VAPOR_NAME_REASON` | For `name_task`: `created`, `terminal_title`, `idle` or `unpinned` |
+| `VAPOR_NAME_REASON` | For `name_task`: `created`, `terminal_title`, `idle`, or `unpinned` |
 
 A value longer than 4096 bytes (a long prompt) is cut in the environment; stdin has it whole.
 
-A plugin is your own program running as you. It is handed prompts, folders and account names, so do not print them where they should not go. Output is limited to 1 MiB per stream, and a run that outlives its deadline is stopped along with anything it started.
+A plugin is your own program running as you. It is handed prompts, folders, and account names, so do not print them where they should not go. Output is limited to 1 MiB per stream, and a run that outlives its deadline is stopped along with anything it started.
 
 ## Events
 
-Nothing waits on an event plugin, and its output is ignored. If it exits non-zero or times out, the failure is recorded and shown by `vapor plugin ls`; Vapor carries on.
+Event plugins run asynchronously and their stdout is ignored. If an invocation exits non-zero or exceeds its timeout, `vapord` records the error in `vapor plugin ls` and continues normal operation.
 
 | Event | When |
 | --- | --- |
-| `task_lifecycle` | A task changed in a way worth acting on. One run per change, with `transition` (and `VAPOR_TRANSITION`) set to `created`, `state_changed`, `needs_you` (it is waiting on a person), `idle` (a turn finished), `exited` or `renamed`. The payload is `{"event":"task_lifecycle","transition":...,"task":{...},"previous_state":...,"previous_title":...,"terminal_title":...}`. |
+| `task_lifecycle` | A task changed in a way worth acting on. One run per change, with `transition` (and `VAPOR_TRANSITION`) set to `created`, `state_changed`, `needs_you` (it is waiting on a person), `idle` (a turn finished), `exited`, or `renamed`. The payload is `{"event":"task_lifecycle","transition":...,"task":{...},"previous_state":...,"previous_title":...,"terminal_title":...}`. |
 | `task_updated`, `task_removed` | Every change to a task record, and its removal. Chattier than `task_lifecycle`. |
 | `session_started`, `session_ended` | An agent session began or ended. |
 | `limit_hit`, `handoff_committed` | An account hit its limit; the session moved to another account. |
@@ -87,24 +81,24 @@ Nothing waits on an event plugin, and its output is ignored. If it exits non-zer
 
 ## Capabilities
 
-A capability plugin is asked a question and its answer is used. Each has a deadline; a plugin that fails, answers nonsense or is too slow is skipped and Vapor does what it would have done without it. The first enabled plugin that declares a capability gets it.
+A capability plugin receives a JSON request on stdin and returns one response line on stdout within its deadline. If a plugin exits non-zero, returns invalid JSON, or times out, `vapord` skips it and falls back to the built-in behavior. The first enabled plugin declaring a capability handles it.
 
 | Capability | Question | Answer | Deadline |
 | --- | --- | --- | --- |
-| `name_task` | What should this session be called? | `{"title": "..."}`, or plain text (the first non-empty line). `{}` or nothing keeps the current name. | 10 s |
+| `name_task` | What should this session be called? | `{"title": "..."}`, or raw text (the first non-empty line). `{}` or empty output keeps the current name. | 10 s |
 | `route_dispatch` | Where should this dispatched task go? | See [programmable routing](programmable-routing.md). | 1.5 s |
 | `select_account` | Which account should this session get? | See [programmable routing](programmable-routing.md). | 1 s |
 | `claim_reset:<provider>` | Claim this account's free reset. | A claim result. | The manifest's timeout |
 
 ### Naming sessions
 
-A session's name follows its work. In order:
+Session titles resolve in priority order:
 
-1. **A name you set.** `vapor tasks rename <id> My name`, or rename in the Mac app. It is pinned: nothing automatic replaces it. `vapor tasks rename <id> --auto` unpins it.
-2. **The namer.** Asked when a session appears, when the client changes its window title, when a turn finishes, and when a name is unpinned. The built-in namer, listed as `builtin:session-namer`, uses the client's own window title, with the status glyph, the app's name and the folder cleaned off.
-3. **The prompt's first words**, or the folder for a session you started yourself, until the namer has something better.
+1. **Pinned name.** Run `vapor tasks rename <id> "My name"`, or press `⌘R` in `Vapor.app`. Automatic naming skips pinned sessions until you run `vapor tasks rename <id> --auto`.
+2. **Capability namer (`name_task`).** Invoked when a session starts, updates its terminal window title, finishes a turn, or unpins its name. The built-in namer (`builtin:session-namer`) strips status glyphs, client names, and directory prefixes from the terminal title.
+3. **Initial fallback.** Uses the opening words of the prompt (or the working directory name for interactive sessions) until `name_task` returns a title.
 
-Automatic renames happen at most once every few seconds per session, and the session's Rex pane is relabelled to match.
+Automatic renames throttle to once every few seconds per session and update the matching Rex pane label.
 
 `name_task` gets `{"action":"name_task","reason":...,"task":{...},"signals":{"terminal_title":...,"prompt":...,"cwd":...,"headline":...,"state":...}}` on stdin.
 
@@ -131,67 +125,37 @@ A namer in four lines:
 [ -n "$VAPOR_TERMINAL_TITLE" ] && printf '%s: %s\n' "$VAPOR_TASK_PROJECT" "$VAPOR_TERMINAL_TITLE"
 ```
 
-## Over HTTP
+## Over HTTP, UI slots, and signed packages
 
 `GET /v1/plugins` lists plugins and built-ins (`builtin`, `enabled`, `last_error`, `last_run_secs`). `POST /v1/plugins/reload` rereads the folder. `POST /v1/plugins/{name}/test` runs one with a sample event. These three are local only: they are not reachable through Cloud Relay.
 
-A lens granted `session.detail.footer` can add a summary beneath the selected session.
-A lens granted `composer.text_transforms` can offer `ActionButton` nodes with IDs
-`composer.trim`, `composer.quote`, or `composer.bullets`. Select an action to edit the draft
-in place. The terminal shows its F3, F4, or F5 shortcut alongside the supplied label.
-The host edits the text locally. Sending still requires the ordinary composer action.
+A lens granted `session.detail.footer` can add a summary beneath the selected session. A lens granted `composer.text_transforms` can offer `ActionButton` nodes with IDs `composer.trim`, `composer.quote`, or `composer.bullets`. Select an action to edit the draft in place; the terminal displays its `F3`, `F4`, or `F5` shortcut alongside the label, and sending uses the standard composer action.
 
-A page can return `{kind:"isolated_web_surface", title, html, height_pt}` after the device
-grants both its page or slot and the additional `web.surface` UI permission. The runtime
-binds the document to its actual publisher. Titles accept up to 160 UTF-8 bytes and HTML
-up to 32 KiB. Heights range from 64 to 600 points. Apple clients serve the document from
-an ephemeral custom scheme with network access disabled. The terminal displays its title.
+A page can return `{kind:"isolated_web_surface", title, html, height_pt}` once the device grants both its page or slot and the `web.surface` UI permission. The runtime binds the document to its publisher, capping titles at 160 UTF-8 bytes, HTML at 32 KiB, and heights between 64 and 600 points. Apple clients serve the document from an ephemeral custom scheme with network access disabled, while the terminal displays its title.
 
-### Account, project and Forum post facets
+### Account, project, and Forum post facets
 
-Daemon snapshots expose an optional `facets` map on accounts, projects and Forum posts. Read one entry with
-`GET /v1/facets/{kind}/{id}?namespace=example%2Fcolor`. Replace that entry with a PATCH to the same URL
-and a JSON body of `{"value":{"color":"purple"}}`. A null value removes the entry. Missing entries return
-404 and successful writes return 204. These authenticated host routes accept an optional `host_id`.
-Use `account` with the account ID, `forum_post` with the post ID, or `project` with the opaque
-`facet_id` returned by `/v1/projects`. A project under the home directory retains its identity across
-machines with the same relative checkout path, including machines with different home directories.
+Daemon snapshots expose an optional `facets` map on accounts, projects, and Forum posts. Read one entry with `GET /v1/facets/{kind}/{id}?namespace=example%2Fcolor`, or replace it with `PATCH` to the same URL and body `{"value":{"color":"purple"}}` (`null` removes the entry; missing entries return `404` and writes return `204`). Authenticated host routes accept an optional `host_id`. Use `account` with the account ID, `forum_post` with the post ID, or `project` with the opaque `facet_id` returned by `/v1/projects` (projects under `$HOME` keep their identity across machines sharing the same relative checkout path).
 
-Each namespace has a separate durable last-write clock and outbox entry. Forum post text stays
-append-only. A facet update transports its entity key, namespace and value only. Provider profiles,
-account configuration and project paths stay on the host. The sync worker binds the SQLite database
-to its verified relay account before uploading or applying any changes.
+Each namespace tracks its own durable last-write clock and outbox entry while keeping Forum post bodies append-only. Facet updates sync only the entity key, namespace, and value; provider profiles, account configuration, and filesystem paths stay on the host, and the sync worker verifies the relay account binding before uploading or applying deltas.
 
 ### Install a signed workspace package
 
-List published packages with `vapor plugin registry list`. The version, publisher and SHA-256 identify an immutable package. Preview it before installing.
+List published packages with `vapor plugin registry list` (each version, publisher, and SHA-256 identifies an immutable bundle), then preview and install:
 
 ```sh
 vapor plugin registry preview <id> <version> <sha256>
 vapor plugin registry install <id> <version> <sha256> <approval-token> --approve
 ```
 
-The preview shows the requested capabilities and the permissions the package would gain on this device. An installation uses the token from that preview. A changed local grant or installed revision requires a fresh preview. The official index is published at `https://registry.vapor.town/index.json`. Clients verify the digest, signed source, declared permissions and pinned first-party publisher before installation.
+`preview` displays the requested capabilities and permissions on this device and issues an approval token bound to the current grant state. Clients verify the SHA-256 digest, Ed25519-signed source, declared permissions, and pinned first-party publisher from `https://registry.vapor.town/index.json` before installation.
 
-When account sync is enabled, other devices can discover a signed package as an offer. Each device approves its own copy. A paired client can obtain the original verified bytes from its selected host at `GET /v1/registry/blobs/<sha256>.vpkg`. That endpoint returns the publisher, SHA-256, byte count and Base64-encoded package data. The public registry serves immutable package files directly.
-
-The published package also has a detached signature at `blobs/<sha256>.vpkg.minisig`. Pin `registry/publisher.minisign.pub` from the verified Vapor release source and run `minisign -V -H -p publisher.minisign.pub -m <sha256>.vpkg` with both files in the same directory.
+When account sync is enabled, other paired devices see installed packages as offers, approve their own copy independently, and can fetch verified bytes from `GET /v1/registry/blobs/<sha256>.vpkg` or directly from the public registry. Published bundles also carry a detached signature at `blobs/<sha256>.vpkg.minisig`; verify offline with `minisign -V -H -p publisher.minisign.pub -m <sha256>.vpkg` using `registry/publisher.minisign.pub`.
 
 ### Open an approved workspace page
 
-In the terminal, press **4** for Plugins. Select a page with **j/k**, open it with **Enter**,
-and return to the catalog with **Esc**. A catalog refresh discards removed pages. When using
-a paired relay, select a host session first or supply its exact `VAPOR_HOST_ID`. The catalog
-and opened page use the same host. Lifecycle hook plugins remain visible below workspace pages.
+In `vapor tui`, press **4** for Plugins, select a page with **j/k**, open it with **Enter**, and return to the catalog with **Esc**. Refreshing the catalog removes uninstalled pages, while lifecycle hook plugins stay listed below workspace pages. On a paired relay, select a host session first or set `VAPOR_HOST_ID` so the catalog and opened page target the same host.
 
-Native clients read `GET /v1/ui/pages` and `GET /v1/ui/pages/{id}`. The paired relay exposes
-these routes under `/api/relay` and requires `host_id`. Discovery returns `id`, `title`, and
-`plugin_id` for pages with a local `workspace.pages` grant. A generic page render receives
-`{ "page_id": "<id>" }` and returns a ViewNode. The reserved `forum` page can render a
-private Forum snapshot when its current publisher is pinned. The runtime admits only the
-bundled Forum or a signed personal Forum fork with the local `@vapor/forum` read grant.
+Native clients read `GET /v1/ui/pages` and `GET /v1/ui/pages/{id}` (exposed under `/api/relay` with `host_id` on Cloud Relay). Discovery returns `id`, `title`, and `plugin_id` for pages holding a local `workspace.pages` grant; rendering sends `{"page_id":"<id>"}` and returns a `ViewNode`. The reserved `forum` page renders a private Forum snapshot only for the bundled Forum or a signed personal Forum fork holding the local `@vapor/forum` read grant.
 
-Mouse users can select a session or page, scroll with the wheel, open a session menu
-with right-click, and return from a compact detail using the back control. The terminal
-shows an Open in Vapor link for web surfaces on a verified Mac loopback or selected
-paired host. Its destination comes from the signed page catalog.
+Mouse input selects sessions or pages, scrolls with the wheel, opens session menus on right-click, and navigates back from compact detail views. On a verified Mac loopback or selected paired host, the terminal displays an **Open in Vapor** link for `isolated_web_surface` pages using the destination from the signed page catalog.
