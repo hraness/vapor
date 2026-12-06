@@ -15,6 +15,8 @@ use vapor_store::VaporStore;
 
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
+        .route("/v1/ui/pages", get(workspace_pages))
+        .route("/v1/ui/pages/{id}", get(workspace_page))
         .route("/v1/ui/session-slots", post(session_slots))
         .route("/v1/facets/{kind}/{id}", get(get_facet).patch(patch_facet))
         .route("/v1/ui/session-visuals", post(session_visuals))
@@ -39,20 +41,41 @@ struct Scope {
     #[serde(default)]
     project: String,
     thread: Option<String>,
+    plugin_id: Option<String>,
     #[serde(alias = "host")]
     host_id: Option<String>,
 }
+
+// Keep Tokio's blocking task and join/error machinery shared across the workspace routes.
+// Each caller supplies and recovers the same concrete result type at this private boundary.
+type StoredResult = Box<dyn std::any::Any + Send>;
+type StoredOperation = Box<dyn FnOnce(VaporStore) -> Result<StoredResult, String> + Send>;
 
 async fn stored<T: Send + 'static>(
     state: DaemonState,
     scope: &Scope,
     f: impl FnOnce(VaporStore) -> Result<T, String> + Send + 'static,
 ) -> Result<T, Error> {
-    if scope
-        .host_id
-        .as_deref()
-        .is_some_and(|id| id != state.host_id().0)
-    {
+    let value = stored_work(
+        state,
+        scope.host_id.as_deref(),
+        Box::new(move |db| f(db).map(|value| Box::new(value) as StoredResult)),
+    )
+    .await?;
+    value.downcast::<T>().map(|value| *value).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Workspace worker failed".into(),
+        )
+    })
+}
+
+async fn stored_work(
+    state: DaemonState,
+    host_id: Option<&str>,
+    f: StoredOperation,
+) -> Result<StoredResult, Error> {
+    if host_id.is_some_and(|id| id != state.host_id().0) {
         return Err((StatusCode::NOT_FOUND, "Unknown host".into()));
     }
     tokio::task::spawn_blocking(move || {
@@ -134,6 +157,42 @@ async fn patch_facet(
     .await?;
     state.sync_wake().notify_one();
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn workspace_pages(
+    State(state): State<DaemonState>,
+    Query(scope): Query<Scope>,
+) -> Result<Json<Vec<vapor_proto::WorkspacePage>>, Error> {
+    stored(state, &scope, |db| crate::plugin_host::workspace_pages(&db))
+        .await
+        .map(Json)
+}
+
+async fn workspace_page(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+    Query(scope): Query<Scope>,
+) -> Result<Json<ViewNode>, Error> {
+    if !vapor_proto::valid_workspace_page_id(&id) {
+        return Err((StatusCode::NOT_FOUND, "Unknown workspace page".into()));
+    }
+    use crate::plugin_host::WorkspacePageLookup;
+    let owner = scope.plugin_id.clone();
+    let project = scope.project.clone();
+    match stored(state, &scope, move |db| {
+        crate::plugin_host::workspace_page(&db, id, owner, &project)
+    })
+    .await?
+    {
+        WorkspacePageLookup::Missing => {
+            Err((StatusCode::NOT_FOUND, "Unknown workspace page".into()))
+        }
+        WorkspacePageLookup::OwnerChanged => Err((
+            StatusCode::CONFLICT,
+            "Page owner changed; reload the catalog".into(),
+        )),
+        WorkspacePageLookup::Found(node) => Ok(Json(node)),
+    }
 }
 
 async fn snapshot(

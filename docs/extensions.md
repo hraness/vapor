@@ -176,3 +176,22 @@ The preview shows the requested capabilities and the permissions the package wou
 When account sync is enabled, other devices can discover a signed package as an offer. Each device approves its own copy. A paired client can obtain the original verified bytes from its selected host at `GET /v1/registry/blobs/<sha256>.vpkg`. That endpoint returns the publisher, SHA-256, byte count and Base64-encoded package data. The public registry serves immutable package files directly.
 
 The published package also has a detached signature at `blobs/<sha256>.vpkg.minisig`. Pin `registry/publisher.minisign.pub` from the verified Vapor release source and run `minisign -V -H -p publisher.minisign.pub -m <sha256>.vpkg` with both files in the same directory.
+
+### Open an approved workspace page
+
+In the terminal, press **4** for Plugins. Select a page with **j/k**, open it with **Enter**,
+and return to the catalog with **Esc**. A catalog refresh discards removed pages. When using
+a paired relay, select a host session first or supply its exact `VAPOR_HOST_ID`. The catalog
+and opened page use the same host. Lifecycle hook plugins remain visible below workspace pages.
+
+Native clients read `GET /v1/ui/pages` and `GET /v1/ui/pages/{id}`. The paired relay exposes
+these routes under `/api/relay` and requires `host_id`. Discovery returns `id`, `title`, and
+`plugin_id` for pages with a local `workspace.pages` grant. A generic page render receives
+`{ "page_id": "<id>" }` and returns a ViewNode. The reserved `forum` page can render a
+private Forum snapshot when its current publisher is pinned. The runtime admits only the
+bundled Forum or a signed personal Forum fork with the local `@vapor/forum` read grant.
+
+Mouse users can select a session or page, scroll with the wheel, open a session menu
+with right-click, and return from a compact detail using the back control. The terminal
+shows an Open in Vapor link for web surfaces on a verified Mac loopback or selected
+paired host. Its destination comes from the signed page catalog.

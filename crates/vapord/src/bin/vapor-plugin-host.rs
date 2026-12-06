@@ -71,6 +71,32 @@ fn main() -> Result<(), String> {
     }
     let out = match request.action {
         RenderAction::Icon { .. } => unreachable!(),
+        RenderAction::WorkspacePages => serde_json::to_value(engine.workspace_pages()),
+        RenderAction::WorkspacePage { id, owner, forum } => {
+            use vapord::plugin_host::WorkspacePageLookup;
+            let pages = engine.workspace_pages();
+            let result = match pages.iter().find(|p| p.id == id) {
+                None => WorkspacePageLookup::Missing,
+                Some(current)
+                    if owner
+                        .as_ref()
+                        .is_some_and(|expected| expected != &current.plugin_id) =>
+                {
+                    WorkspacePageLookup::OwnerChanged
+                }
+                Some(current) => {
+                    // The core catalog reserves `forum` for the bundled publisher or a signed
+                    // personal Forum fork with this device's explicit @vapor/forum read grant.
+                    let input = if id == "forum" && owner.as_ref() == Some(&current.plugin_id) {
+                        serde_json::to_value(forum).map_err(|error| error.to_string())?
+                    } else {
+                        serde_json::json!({"page_id":id})
+                    };
+                    WorkspacePageLookup::Found(engine.evaluate_page(&id, &input)?)
+                }
+            };
+            serde_json::to_value(result)
+        }
         RenderAction::Name { context } => {
             serde_json::to_value(engine.evaluate_name_task(&context)?)
         }

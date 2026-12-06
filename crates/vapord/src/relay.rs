@@ -564,6 +564,8 @@ pub async fn execute_rpc(
     let allowed = match (parsed_method.as_str(), segments.as_slice()) {
         ("GET", ["", "v1", "health" | "snapshot" | "tasks" | "projects"]) => true,
         ("GET", ["", "v1", "forum"] | ["", "v1", "forum", "snapshot" | "threads"]) => true,
+        ("GET", ["", "v1", "ui", "pages"]) => true,
+        ("GET", ["", "v1", "ui", "pages", id]) => vapor_proto::valid_workspace_page_id(id),
         ("POST", ["", "v1", "ui", "session-visuals" | "session-slots"]) => true,
         ("POST", ["", "v1", "forum", "posts"]) => true,
         ("GET", ["", "v1", "registry", "blobs", file]) => file

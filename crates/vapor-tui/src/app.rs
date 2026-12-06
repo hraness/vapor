@@ -27,6 +27,7 @@ pub enum TuiAction {
     LoadIcons(Vec<String>),
     LoadVisuals(Vec<String>),
     LoadPlugins,
+    OpenWorkspacePage(vapor_proto::WorkspacePage),
     Dispatch(String),
     Rename {
         id: String,
@@ -48,6 +49,15 @@ pub struct TuiState {
     pub forum_thread: Option<String>,
     pub forum_selection: usize,
     pub plugins: Vec<PluginInfo>,
+    pub workspace_pages: Vec<vapor_proto::WorkspacePage>,
+    pub workspace_page: Option<(vapor_proto::WorkspacePage, ViewNode)>,
+    pub page_host: Option<String>,
+    pub page_link: Option<String>,
+    pub terminal_links: bool,
+    pub(crate) frame: std::cell::RefCell<crate::pointer::FrameCtx>,
+    pub(crate) hover: Option<crate::pointer::WidgetId>,
+    pub page_selection: usize,
+    pub page_scroll: std::cell::Cell<u16>,
     pub(crate) tasks: Vec<TaskRecord>,
     browser: SessionBrowser,
     pub sessions: SessionPresentation,
@@ -84,6 +94,15 @@ impl TuiState {
             forum_thread: None,
             forum_selection: 0,
             plugins: Vec::new(),
+            workspace_pages: Vec::new(),
+            workspace_page: None,
+            page_host: None,
+            page_link: None,
+            terminal_links: false,
+            frame: Default::default(),
+            hover: None,
+            page_selection: 0,
+            page_scroll: std::cell::Cell::new(0),
             tasks: Vec::new(),
             browser: SessionBrowser::new(),
             sessions: SessionBrowser::new().present(&[], ViewportClass::Regular),
@@ -190,6 +209,37 @@ impl TuiState {
             .take(8)
             .map(str::to_owned)
             .collect()
+    }
+
+    /// Bracketed paste edits the draft. Only explicit confirmation can dispatch it.
+    pub fn paste_draft(&mut self, text: &str) {
+        if self.editor != InputMode::Composer {
+            return;
+        }
+        let mut chars = text.chars().peekable();
+        while let Some(mut ch) = chars.next() {
+            if ch == '\r' {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                ch = '\n';
+            }
+            if ch == '\t' {
+                ch = ' ';
+            }
+            if ch.is_control() && ch != '\n' {
+                continue;
+            }
+            if self.draft.len().saturating_add(ch.len_utf8()) > 64 * 1024 {
+                break;
+            }
+            self.draft.push(ch);
+        }
+    }
+
+    pub(crate) fn select_session(&mut self, id: &str) {
+        self.browser.select_task_id(Some(id.to_owned()));
+        self.present();
     }
 
     pub fn selected_task(&self) -> Option<&TaskRecord> {
@@ -356,6 +406,8 @@ impl TuiState {
         match intent {
             KeyIntent::SwitchTab(tab) => {
                 self.workspace = tab;
+                self.workspace_page = None;
+                self.page_scroll.set(0);
                 return match tab {
                     WorkspaceTab::Forum => Some(TuiAction::LoadForum),
                     WorkspaceTab::Plugins => Some(TuiAction::LoadPlugins),
@@ -389,12 +441,38 @@ impl TuiState {
                     if self.workspace == WorkspaceTab::Sessions {
                         self.browser.move_selection(&self.tasks, delta);
                         self.present();
+                    } else if self.workspace == WorkspaceTab::Plugins {
+                        if self.workspace_page.is_some() {
+                            self.page_scroll
+                                .set(self.page_scroll.get().saturating_add_signed(delta as i16));
+                        } else {
+                            self.page_selection = self
+                                .page_selection
+                                .saturating_add_signed(delta)
+                                .min(self.workspace_pages.len().saturating_sub(1));
+                        }
                     } else if self.workspace == WorkspaceTab::Forum {
                         self.forum_selection = self
                             .forum_selection
                             .saturating_add_signed(delta)
                             .min(self.forum_threads().len().saturating_sub(1));
                     }
+                }
+                KeyIntent::Confirm
+                    if self.workspace == WorkspaceTab::Plugins && self.workspace_page.is_none() =>
+                {
+                    return self
+                        .workspace_pages
+                        .get(self.page_selection)
+                        .cloned()
+                        .map(TuiAction::OpenWorkspacePage);
+                }
+                KeyIntent::Dismiss
+                    if self.workspace == WorkspaceTab::Plugins && self.workspace_page.is_some() =>
+                {
+                    self.workspace_page = None;
+                    self.page_scroll.set(0);
+                    return Some(TuiAction::LoadPlugins);
                 }
                 KeyIntent::Confirm if self.workspace == WorkspaceTab::Forum => {
                     self.forum_thread =
