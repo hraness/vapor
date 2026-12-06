@@ -2690,6 +2690,33 @@ async fn a_finished_task_gives_up_its_pane_before_another_group_opens() {
 #[cfg(unix)]
 #[tokio::test]
 async fn dispatch_persists_model_title_and_content_addressed_icon() {
+    // Run with the same sibling helper layout as a released daemon. Cargo's generated test
+    // executable may live in deps/ or build/<crate>/<hash>/out, depending on the toolchain.
+    let executable = std::env::current_exe().unwrap();
+    if executable.file_name().and_then(|n| n.to_str()) != Some("vapord") {
+        let install = unique_temp_dir("namer-install");
+        let test_bin = install.join("vapord");
+        let helper = std::path::Path::new(env!("CARGO_BIN_EXE_vapor-plugin-host"));
+        for (from, to) in [
+            (executable.as_path(), test_bin.clone()),
+            (helper, install.join("vapor-plugin-host")),
+        ] {
+            if std::fs::hard_link(from, &to).is_err() {
+                std::fs::copy(from, to).unwrap();
+            }
+        }
+        let status = std::process::Command::new(test_bin)
+            .args([
+                "--exact",
+                "dispatch_persists_model_title_and_content_addressed_icon",
+                "--nocapture",
+            ])
+            .status()
+            .unwrap();
+        std::fs::remove_dir_all(install).unwrap();
+        assert!(status.success(), "installed daemon naming fixture failed");
+        return;
+    }
     use axum::{Json, Router, routing::post};
     use base64::Engine;
     let root = std::path::Path::new("/tmp").join(format!("vapor-name-{}", std::process::id()));
