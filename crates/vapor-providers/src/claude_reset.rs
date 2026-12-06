@@ -397,7 +397,7 @@ fn check_claude_reset_with_transport<T: BrowserTransport>(
     expected_email: Option<&str>,
     timeout: Duration,
 ) -> ClaudeResetCheckOutcome {
-    let deadline = Instant::now() + timeout;
+    let deadline = client.now() + timeout;
 
     let profiles = match client.list_connected_profiles(deadline) {
         Ok(p) => p,
@@ -461,7 +461,7 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
     observed_at_secs: u64,
     timeout: Duration,
 ) -> ClaudeResetClaimOutcome {
-    let deadline = Instant::now() + timeout;
+    let deadline = client.now() + timeout;
     let claim_url = Some(DEFAULT_CLAUDE_USAGE_URL.to_string());
 
     let _lock = match JournalLockGuard::acquire(journal_path, deadline) {
@@ -580,10 +580,10 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
     }
 
     // Handle optional confirmation modal if one appears.
-    let confirm_deadline = deadline.min(Instant::now() + CONFIRM_WAIT);
-    while Instant::now() < confirm_deadline {
-        let remaining = confirm_deadline.saturating_duration_since(Instant::now());
-        thread::sleep(CONFIRM_POLL.min(remaining));
+    let confirm_deadline = deadline.min(client.now() + CONFIRM_WAIT);
+    while client.now() < confirm_deadline {
+        let remaining = confirm_deadline.saturating_duration_since(client.now());
+        client.sleep(CONFIRM_POLL.min(remaining));
         if let Ok(val) = client.eval_js(&tab_id, CONFIRM_DIALOG_INSPECTION_JS, confirm_deadline)
             && let Some(raw) = val.as_str()
             && let Ok(candidates) = serde_json::from_str::<Vec<CandidateControl>>(raw)
@@ -594,9 +594,9 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
         }
     }
 
-    let flush_wait = POST_CLICK_FLUSH.min(deadline.saturating_duration_since(Instant::now()));
+    let flush_wait = POST_CLICK_FLUSH.min(deadline.saturating_duration_since(client.now()));
     if !flush_wait.is_zero() {
-        thread::sleep(flush_wait);
+        client.sleep(flush_wait);
     }
 
     ClaudeResetClaimOutcome {
@@ -622,7 +622,7 @@ fn poll_for_decision<T: BrowserTransport>(
         reason: "Timed out waiting for Claude usage page".to_string(),
     };
 
-    while Instant::now() < deadline {
+    while client.now() < deadline {
         if let Ok(val) = client.eval_js(tab_id, USAGE_PAGE_INSPECTION_JS, deadline)
             && let Some(raw) = val.as_str()
             && let Ok(obs) = serde_json::from_str::<PageObservation>(raw)
@@ -644,8 +644,8 @@ fn poll_for_decision<T: BrowserTransport>(
                 }
                 InspectionDecision::NotOffered { .. } => {
                     if obs.hydrated {
-                        let start = *first_hydrated_at.get_or_insert_with(Instant::now);
-                        if start.elapsed() >= SETTLED_GRACE {
+                        let start = *first_hydrated_at.get_or_insert_with(|| client.now());
+                        if client.now().saturating_duration_since(start) >= SETTLED_GRACE {
                             return decision;
                         }
                     }
@@ -653,17 +653,24 @@ fn poll_for_decision<T: BrowserTransport>(
             }
         }
 
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.saturating_duration_since(client.now());
         if remaining.is_zero() {
             break;
         }
-        thread::sleep(POLL_INTERVAL.min(remaining));
+        client.sleep(POLL_INTERVAL.min(remaining));
     }
 
     last_decision
 }
 
 trait BrowserTransport {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn sleep(&self, duration: Duration) {
+        thread::sleep(duration);
+    }
+
     fn list_connected_profiles(&self, deadline: Instant) -> Result<Vec<String>, String>;
     fn open_tab(&self, url: &str, profile: &str, deadline: Instant) -> Result<String, String>;
     fn eval_js(&self, tab_id: &str, expression: &str, deadline: Instant) -> Result<Value, String>;
@@ -1166,6 +1173,7 @@ mod tests {
     use std::sync::Mutex;
 
     struct MockBrowser {
+        now: Mutex<Instant>,
         profiles: Vec<String>,
         observation: Value,
         opened: Mutex<usize>,
@@ -1176,6 +1184,7 @@ mod tests {
     impl MockBrowser {
         fn new(profiles: Vec<&str>, observation: Value) -> Self {
             Self {
+                now: Mutex::new(Instant::now()),
                 profiles: profiles.into_iter().map(str::to_string).collect(),
                 observation,
                 opened: Mutex::new(0),
@@ -1186,6 +1195,13 @@ mod tests {
     }
 
     impl BrowserTransport for MockBrowser {
+        fn now(&self) -> Instant {
+            *self.now.lock().unwrap()
+        }
+        fn sleep(&self, duration: Duration) {
+            *self.now.lock().unwrap() += duration;
+        }
+
         fn list_connected_profiles(&self, _deadline: Instant) -> Result<Vec<String>, String> {
             Ok(self.profiles.clone())
         }
@@ -1343,6 +1359,7 @@ mod tests {
         let journal = dir.join("claude-resets.json");
         let _ = fs::remove_file(&journal);
 
+        let started = mock.now();
         let first = claim_claude_reset_with_transport(
             &mock,
             "claude:benzguo",
@@ -1353,6 +1370,10 @@ mod tests {
             Duration::from_secs(10),
         );
         assert_eq!(first.status, ClaimResetStatus::Submitted);
+        assert_eq!(
+            mock.now().duration_since(started),
+            CONFIRM_WAIT + POST_CLICK_FLUSH
+        );
         assert_eq!(*mock.clicks.lock().unwrap(), 1);
         assert_eq!(*mock.closed.lock().unwrap(), 1);
 
