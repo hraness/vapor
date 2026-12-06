@@ -203,26 +203,24 @@ async fn workspace_page(
     State(state): State<DaemonState>,
     Path(id): Path<String>,
     Query(scope): Query<Scope>,
-) -> Result<Json<ViewNode>, Error> {
+) -> Result<Json<serde_json::Value>, Error> {
     if !vapor_proto::valid_workspace_page_id(&id) {
         return Err((StatusCode::NOT_FOUND, "Unknown workspace page".into()));
     }
-    use crate::plugin_host::WorkspacePageLookup;
+    use crate::plugin_host::ProjectedPage;
     let owner = scope.plugin_id.clone();
     let project = scope.project.clone();
     match stored(state, &scope, move |db| {
-        crate::plugin_host::workspace_page(&db, id, owner, &project)
+        crate::plugin_host::workspace_page_result(&db, id, owner, &project)
     })
     .await?
     {
-        WorkspacePageLookup::Missing => {
-            Err((StatusCode::NOT_FOUND, "Unknown workspace page".into()))
-        }
-        WorkspacePageLookup::OwnerChanged => Err((
+        ProjectedPage::Missing => Err((StatusCode::NOT_FOUND, "Unknown workspace page".into())),
+        ProjectedPage::OwnerChanged => Err((
             StatusCode::CONFLICT,
             "Page owner changed; reload the catalog".into(),
         )),
-        WorkspacePageLookup::Found(node) => Ok(Json(node)),
+        ProjectedPage::Found(node) => Ok(Json(node)),
     }
 }
 
@@ -246,14 +244,14 @@ async fn threads(
 async fn page(
     State(state): State<DaemonState>,
     Query(scope): Query<Scope>,
-) -> Result<Json<ViewNode>, Error> {
+) -> Result<Json<serde_json::Value>, Error> {
     let project = scope.project.clone();
     let thread = scope.thread.clone();
     stored(state, &scope, move |db| {
         let mut state =
             serde_json::to_value(db.forum_snapshot(&project)?).map_err(|e| e.to_string())?;
         state["focused_thread_id"] = thread.into();
-        crate::plugin_host::plugin_page(&db, "forum", state)
+        crate::plugin_host::plugin_page_json(&db, "forum", state)
     })
     .await
     .map(Json)
@@ -305,7 +303,7 @@ async fn session_slots(
 async fn session_visuals(
     State(state): State<DaemonState>,
     Json(ids): Json<Vec<String>>,
-) -> Result<Json<BTreeMap<String, ViewNode>>, Error> {
+) -> Result<Json<BTreeMap<String, serde_json::Value>>, Error> {
     if ids.len() > 128 {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -324,7 +322,7 @@ async fn session_visuals(
                 ));
             }
         }
-        let nodes = crate::plugin_host::plugin_slots(
+        let nodes = crate::plugin_host::plugin_slot_values(
             &db,
             vapor_proto::UiSlotId::SESSION_ROW_LEADING_VISUAL,
             rows,

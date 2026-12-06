@@ -69,12 +69,30 @@ pub enum WorkspacePageLookup {
     Found(ViewNode),
 }
 
+// The host evaluates plugins into typed nodes before writing JSON. HTTP callers
+// need the lookup envelope but can forward its already validated node directly.
+#[derive(Deserialize)]
+pub(crate) enum ProjectedPage {
+    Missing,
+    OwnerChanged,
+    Found(Value),
+}
+
 pub fn workspace_page(
     db: &VaporStore,
     id: String,
     owner: Option<String>,
     project: &str,
 ) -> Result<WorkspacePageLookup, String> {
+    workspace_page_result(db, id, owner, project)
+}
+
+pub(crate) fn workspace_page_result<T: serde::de::DeserializeOwned>(
+    db: &VaporStore,
+    id: String,
+    owner: Option<String>,
+    project: &str,
+) -> Result<T, String> {
     let forum = if id == "forum" && owner.is_some() {
         Some(Box::new(db.forum_snapshot(project)?))
     } else {
@@ -88,21 +106,36 @@ pub fn workspace_page(
 }
 
 pub fn plugin_page(db: &VaporStore, page: &str, state: Value) -> Result<ViewNode, String> {
-    let value = invoke(
+    serde_json::from_value(plugin_page_json(db, page, state)?).map_err(|e| e.to_string())
+}
+
+pub(crate) fn plugin_page_json(db: &VaporStore, page: &str, state: Value) -> Result<Value, String> {
+    invoke(
         db,
         RenderAction::Page {
             page: page.into(),
             state,
         },
-    )?;
-    serde_json::from_value(value).map_err(|e| e.to_string())
+    )
 }
 pub fn plugin_slots(
     db: &VaporStore,
     slot: &str,
     rows: Vec<(Value, ViewNode)>,
 ) -> Result<Vec<ViewNode>, String> {
-    if rows.len() > 128 {
+    plugin_slot_values(db, slot, rows)?
+        .into_iter()
+        .map(|node| serde_json::from_value(node).map_err(|e| e.to_string()))
+        .collect()
+}
+
+pub(crate) fn plugin_slot_values(
+    db: &VaporStore,
+    slot: &str,
+    rows: Vec<(Value, ViewNode)>,
+) -> Result<Vec<Value>, String> {
+    let count = rows.len();
+    if count > 128 {
         return Err("maximum 128 rows per projection".into());
     }
     let value = invoke(
@@ -112,7 +145,10 @@ pub fn plugin_slots(
             rows,
         },
     )?;
-    serde_json::from_value(value).map_err(|e| e.to_string())
+    match value {
+        Value::Array(nodes) if nodes.len() == count => Ok(nodes),
+        _ => Err("plugin host returned an invalid slot batch".into()),
+    }
 }
 pub fn plugin_name(
     db: &VaporStore,
