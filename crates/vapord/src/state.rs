@@ -1158,7 +1158,7 @@ impl DaemonState {
         }
         if let Some((allow_model, generation)) = generation {
             let state = self.clone();
-            crate::spawn_background(async move {
+            tokio::spawn(async move {
                 state.update_art(task, allow_model, generation).await;
             });
         }
@@ -2077,7 +2077,7 @@ impl DaemonState {
             }
             if tokio::runtime::Handle::try_current().is_ok() {
                 let state = self.clone();
-                crate::spawn_background(async move {
+                tokio::spawn(async move {
                     if let Err(err) = state.probe_local_usage().await {
                         eprintln!("vapord: background probe after account import failed: {err}");
                     }
@@ -2349,7 +2349,7 @@ impl DaemonState {
                 Ok((resolved_name, resp)) => {
                     if resp.status == ClaimResetStatus::Submitted {
                         let state = self.clone();
-                        crate::spawn_background(async move {
+                        tokio::spawn(async move {
                             if let Err(err) = state.probe_local_usage().await {
                                 eprintln!(
                                     "vapord: follow-up probe after claim_reset failed: {err}"
@@ -2594,7 +2594,7 @@ impl DaemonState {
     /// Spawns the background lease reaper task that periodically expires stale leases.
     pub fn spawn_reaper(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
         let state = self.clone();
-        crate::spawn_background(async move {
+        tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip immediate first tick at t=0.
@@ -2614,7 +2614,7 @@ impl DaemonState {
     /// Spawns the background usage prober task that periodically probes local accounts.
     pub fn spawn_prober(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
         let state = self.clone();
-        crate::spawn_background(async move {
+        tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip immediate first tick at t=0.

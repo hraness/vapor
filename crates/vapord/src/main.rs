@@ -375,7 +375,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         .unwrap_or(DEFAULT_PROBE_INTERVAL_SECS);
     if probe_interval_secs > 0 {
         let initial_probe_state = state.clone();
-        vapord::spawn_background(async move {
+        tokio::spawn(async move {
             if let Err(err) = initial_probe_state.probe_local_usage().await {
                 eprintln!("vapord: initial background usage probe failed: {err}");
             }
@@ -385,7 +385,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         .then(|| state.spawn_prober(Duration::from_secs(probe_interval_secs)));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     #[cfg(target_os = "macos")]
-    let embedding_index = vapord::spawn_background(vapord::index_local_embeddings(
+    let embedding_index = tokio::spawn(vapord::index_local_embeddings(
         state.clone(),
         shutdown_rx.clone(),
     ));
@@ -398,7 +398,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         let state_clone = state.clone();
         let token_clone = auth_token.clone();
         let mut rx = shutdown_rx.clone();
-        server_handles.push(vapord::spawn_background(async move {
+        server_handles.push(tokio::spawn(async move {
             serve_tcp_with_auth_and_shutdown(listener, state_clone, token_clone, async move {
                 let _ = rx.changed().await;
             })
@@ -416,7 +416,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         let state_clone = state.clone();
         let token_clone = auth_token.clone();
         let mut rx = shutdown_rx.clone();
-        server_handles.push(vapord::spawn_background(async move {
+        server_handles.push(tokio::spawn(async move {
             serve_unix_with_auth_and_shutdown(listener, state_clone, token_clone, async move {
                 let _ = rx.changed().await;
             })
@@ -428,7 +428,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     };
 
     let sync_handle = if cfg.sync {
-        Some(vapord::spawn_background(vapord::sync::run(
+        Some(tokio::spawn(vapord::sync::run(
             relay_config.clone().ok_or("sync requires a linked relay")?,
             state.clone(),
             shutdown_rx.clone(),
@@ -440,7 +440,7 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     let relay_handle = relay_config.map(|relay_cfg| {
         let state_clone = state.clone();
         let rx = shutdown_rx.clone();
-        vapord::spawn_background(async move {
+        tokio::spawn(async move {
             run_relay_agent(relay_cfg, state_clone, rx).await;
         })
     });
