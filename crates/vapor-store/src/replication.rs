@@ -211,49 +211,6 @@ pub async fn exchange(
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-    #[test]
-    fn pack_actual_bytes_and_externalize_large_fields() {
-        let db = VaporStore::open_in_memory("pack").unwrap();
-        // Populate ordinary SQLite/outbox rows, then exercise the byte packer with synthetic
-        // transport-sized envelopes. Full-text indexing is covered by the store suite.
-        for i in 0..20 {
-            db.forum_post("p", None, "topic", "author", &i.to_string(), 1)
-                .unwrap();
-        }
-        let mut ops = db.pending_outbox_ops(40).unwrap();
-        assert_eq!(ops.len(), 40);
-        let part = json!("x".repeat(7800));
-        for op in &mut ops {
-            for field in ["project", "body", "summary", "title"] {
-                op.envelope[field] = part.clone();
-                op.changed_cols.insert(field.into(), part.clone());
-            }
-        }
-        let req = pack_push(&db, "test", 0, ops).unwrap();
-        assert!(serde_json::to_vec(&req).unwrap().len() <= MAX_PUSH);
-        assert!(!req.ops.is_empty() && req.ops.len() < 40);
-        db.ack_pushed_ops(req.ops.last().unwrap().local_seq)
-            .unwrap();
-        assert!(db.outbox_len().unwrap() > 0);
-        let tiny = VaporStore::open_in_memory("blob").unwrap();
-        let body = "large JSON ".repeat(2000);
-        tiny.forum_post("p", None, "topic", "author", &body, 1)
-            .unwrap();
-        let req = make_push(&tiny, "device", 0).unwrap();
-        let post = req.ops.iter().find(|op| op.table == "posts").unwrap();
-        let reference = crate::sync_blobs::JsonBlob::from_value(&post.envelope["body"])
-            .unwrap()
-            .unwrap();
-        let blob = tiny.get_blob(&reference.sha256).unwrap().unwrap();
-        assert_eq!(serde_json::from_slice::<String>(&blob.data).unwrap(), body);
-        assert_eq!(post.changed_cols["body"], post.envelope["body"]);
-    }
-}
-
 impl VaporStore {
     /// Last successful authenticated sync and local pending edits, including deferred writes.
     pub fn paired_replica_status(&self) -> Result<(u64, usize), String> {
@@ -318,4 +275,47 @@ fn read_generation(conn: &crate::SqliteConn) -> Result<i64, String> {
     })
     .transpose()
     .map(|value| value.unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn pack_actual_bytes_and_externalize_large_fields() {
+        let db = VaporStore::open_in_memory("pack").unwrap();
+        // Populate ordinary SQLite/outbox rows, then exercise the byte packer with synthetic
+        // transport-sized envelopes. Full-text indexing is covered by the store suite.
+        for i in 0..20 {
+            db.forum_post("p", None, "topic", "author", &i.to_string(), 1)
+                .unwrap();
+        }
+        let mut ops = db.pending_outbox_ops(40).unwrap();
+        assert_eq!(ops.len(), 40);
+        let part = json!("x".repeat(7800));
+        for op in &mut ops {
+            for field in ["project", "body", "summary", "title"] {
+                op.envelope[field] = part.clone();
+                op.changed_cols.insert(field.into(), part.clone());
+            }
+        }
+        let req = pack_push(&db, "test", 0, ops).unwrap();
+        assert!(serde_json::to_vec(&req).unwrap().len() <= MAX_PUSH);
+        assert!(!req.ops.is_empty() && req.ops.len() < 40);
+        db.ack_pushed_ops(req.ops.last().unwrap().local_seq)
+            .unwrap();
+        assert!(db.outbox_len().unwrap() > 0);
+        let tiny = VaporStore::open_in_memory("blob").unwrap();
+        let body = "large JSON ".repeat(2000);
+        tiny.forum_post("p", None, "topic", "author", &body, 1)
+            .unwrap();
+        let req = make_push(&tiny, "device", 0).unwrap();
+        let post = req.ops.iter().find(|op| op.table == "posts").unwrap();
+        let reference = crate::sync_blobs::JsonBlob::from_value(&post.envelope["body"])
+            .unwrap()
+            .unwrap();
+        let blob = tiny.get_blob(&reference.sha256).unwrap().unwrap();
+        assert_eq!(serde_json::from_slice::<String>(&blob.data).unwrap(), body);
+        assert_eq!(post.changed_cols["body"], post.envelope["body"]);
+    }
 }
