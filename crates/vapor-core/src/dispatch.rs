@@ -125,6 +125,18 @@ pub struct RouteIntent {
 }
 
 impl RouteIntent {
+    fn into_plan(self, sessions: &[RexSessionInfo], cap: usize) -> RoutePlan {
+        compute_route_plan(
+            self.project,
+            self.cwd,
+            self.session_label,
+            self.window_label,
+            self.pane_label,
+            sessions,
+            cap,
+        )
+    }
+
     /// Base window bucket label before any numbered spill suffix (`-2`, `-3`, ...).
     pub fn window_label(&self) -> &str {
         &self.window_label
@@ -191,7 +203,7 @@ pub fn route_dispatch_with_config(
     max_panes_per_window: usize,
     config: &RoutingConfig,
 ) -> RoutePlan {
-    resolve_dispatch_with_config(
+    let (intent, _, cap) = resolve_route_intent(
         prompt,
         explicit_project,
         explicit_cwd,
@@ -201,8 +213,8 @@ pub fn route_dispatch_with_config(
         default_cwd,
         max_panes_per_window,
         config,
-    )
-    .plan
+    );
+    intent.into_plan(rex_sessions, cap)
 }
 
 /// Like [`route_dispatch_with_config`], also returning the effective provider override
@@ -219,6 +231,37 @@ pub fn resolve_dispatch_with_config(
     max_panes_per_window: usize,
     config: &RoutingConfig,
 ) -> ResolvedDispatch {
+    let (intent, provider, cap) = resolve_route_intent(
+        prompt,
+        explicit_project,
+        explicit_cwd,
+        provider,
+        known_projects,
+        rex_sessions,
+        default_cwd,
+        max_panes_per_window,
+        config,
+    );
+    ResolvedDispatch {
+        plan: intent.clone().into_plan(rex_sessions, cap),
+        intent,
+        provider,
+        max_panes_per_window: cap,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_route_intent(
+    prompt: &str,
+    explicit_project: Option<&str>,
+    explicit_cwd: Option<&str>,
+    provider: Option<ProviderKind>,
+    known_projects: &[ProjectInfo],
+    rex_sessions: &[RexSessionInfo],
+    default_cwd: &str,
+    max_panes_per_window: usize,
+    config: &RoutingConfig,
+) -> (RouteIntent, ProviderKind, usize) {
     let mut cap = config
         .max_panes_per_window
         .unwrap_or(max_panes_per_window)
@@ -240,28 +283,22 @@ pub fn resolve_dispatch_with_config(
     // Apply policy to the requested bucket before computing live placement; a
     // spill suffix in one session must not become the bucket in another session.
     let mut intent = RouteIntent {
-        project: project.clone(),
-        cwd: cwd.clone(),
         session_label: project.clone(),
+        project,
+        cwd,
         window_label: base_window,
         pane_label,
     };
     let mut provider = provider
         .or(config.default_provider)
         .unwrap_or(ProviderKind::Claude);
-    if let Some(rule) = config.matching_rule(&project, &cwd, prompt, Some(provider)) {
+    if let Some(rule) = config.matching_rule(&intent.project, &intent.cwd, prompt, Some(provider)) {
         let overrides = rule.to_route_override();
         provider = overrides.provider.unwrap_or(provider);
         cap = overrides.max_panes_per_window.unwrap_or(cap).max(1);
         intent = override_route_intent(intent, &overrides);
     }
-    let plan = apply_route_override(intent.clone(), &RouteOverride::default(), rex_sessions, cap);
-    ResolvedDispatch {
-        plan,
-        intent,
-        provider,
-        max_panes_per_window: cap,
-    }
+    (intent, provider, cap)
 }
 
 /// Applies sanitized [`RouteOverride`] fields on top of `base` and recalculates
@@ -277,16 +314,7 @@ pub fn apply_route_override(
         .unwrap_or(max_panes)
         .max(1);
 
-    let intent = override_route_intent(base, override_fields);
-    compute_route_plan(
-        intent.project,
-        intent.cwd,
-        intent.session_label,
-        intent.window_label,
-        intent.pane_label,
-        rex_sessions,
-        cap,
-    )
+    override_route_intent(base, override_fields).into_plan(rex_sessions, cap)
 }
 
 fn override_route_intent(base: RouteIntent, override_fields: &RouteOverride) -> RouteIntent {
@@ -578,7 +606,7 @@ fn resolve_named_project(
 /// Classifies the prompt into a Rex window bucket (`ci`, `ui`, `auth`, or `main`).
 pub fn classify_window_bucket(prompt: &str) -> &'static str {
     for tok in tokenize_alnum(prompt) {
-        match tok.as_str() {
+        match tok.as_ref() {
             "ci" | "test" | "tests" | "build" | "release" | "lint" => return "ci",
             "ui" | "swift" | "popover" | "css" | "svg" => return "ui",
             "auth" | "login" | "account" | "reset" => return "auth",
@@ -592,7 +620,7 @@ pub fn classify_window_bucket(prompt: &str) -> &'static str {
 /// (in deterministic `BTreeMap` order) before built-in `ci`/`ui`/`auth`/`main`.
 pub fn classify_window_bucket_with_config(prompt: &str, config: &RoutingConfig) -> String {
     if !config.buckets.is_empty() {
-        let tokens = tokenize_alnum(prompt);
+        let tokens: Vec<_> = tokenize_alnum(prompt).collect();
         let prompt_lower = prompt.to_ascii_lowercase();
         for (bucket_name, keywords) in &config.buckets {
             let clean_bucket = sanitize_label(bucket_name);
@@ -620,33 +648,27 @@ pub fn classify_window_bucket_with_config(prompt: &str, config: &RoutingConfig) 
 
 /// Builds a concise 2-3 word lowercase hyphenated pane slug (max 28 chars, fallback `"task"`).
 pub fn make_pane_slug(prompt: &str) -> String {
-    let mut parts: Vec<String> = Vec::with_capacity(3);
-    for tok in tokenize_alnum(prompt) {
-        if is_stopword(&tok) {
-            continue;
+    let mut slug = String::with_capacity(MAX_PANE_SLUG_LEN);
+    for word in tokenize_alnum(prompt)
+        .filter(|word| !is_stopword(word))
+        .take(3)
+    {
+        if !slug.is_empty() {
+            slug.push('-');
         }
-        parts.push(tok);
-        if parts.len() == 3 {
+        let count = word.len().min(MAX_PANE_SLUG_LEN - slug.len());
+        slug.push_str(&word[..count]);
+        if slug.len() == MAX_PANE_SLUG_LEN {
             break;
         }
     }
-
-    if parts.is_empty() {
-        return "task".to_string();
+    if slug.ends_with('-') {
+        slug.pop();
     }
-
-    let joined = parts.join("-");
-    if joined.len() <= MAX_PANE_SLUG_LEN {
-        return joined;
+    if slug.is_empty() {
+        slug.push_str("task");
     }
-
-    // Truncate cleanly to MAX_PANE_SLUG_LEN without leaving a trailing hyphen.
-    let truncated = joined[..MAX_PANE_SLUG_LEN].trim_end_matches('-');
-    if truncated.is_empty() {
-        "task".to_string()
-    } else {
-        truncated.to_string()
-    }
+    slug
 }
 
 fn find_matching_session<'a>(
@@ -664,21 +686,22 @@ fn find_matching_session<'a>(
 
 /// The windows of one group family: `base_window` and its numbered spill windows
 /// (`<base>-2`, `<base>-3`, ...), in the order Rex lists them.
-fn matching_windows<'a>(
+fn matching_windows<'a, 'b>(
     session: &'a RexSessionInfo,
-    base_window: &str,
-) -> impl Iterator<Item = &'a RexWindowInfo> {
-    let base_lower = base_window.to_ascii_lowercase();
-    let prefix = format!("{base_lower}-");
-    session.windows.iter().filter(move |w| {
-        let Some(label) = w.label.as_deref() else {
+    base_window: &'b str,
+) -> impl Iterator<Item = &'a RexWindowInfo> + use<'a, 'b> {
+    session.windows.iter().filter(move |window| {
+        let Some(label) = window.label.as_deref().map(str::trim) else {
             return false;
         };
-        let label_lower = label.trim().to_ascii_lowercase();
-        label_lower == base_lower
-            || label_lower.strip_prefix(&prefix).is_some_and(|suffix| {
-                !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
-            })
+        if label.eq_ignore_ascii_case(base_window) {
+            return true;
+        }
+        label.rsplit_once('-').is_some_and(|(base, number)| {
+            base.eq_ignore_ascii_case(base_window)
+                && !number.is_empty()
+                && number.bytes().all(|b| b.is_ascii_digit())
+        })
     })
 }
 
@@ -783,12 +806,18 @@ fn tokenize_raw(input: &str) -> Vec<String> {
         .collect()
 }
 
-fn tokenize_alnum(input: &str) -> Vec<String> {
+fn tokenize_alnum(input: &str) -> impl Iterator<Item = std::borrow::Cow<'_, str>> {
+    use std::borrow::Cow;
     input
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_ascii_lowercase())
-        .collect()
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            if word.bytes().any(|b| b.is_ascii_uppercase()) {
+                Cow::Owned(word.to_ascii_lowercase())
+            } else {
+                Cow::Borrowed(word)
+            }
+        })
 }
 
 fn sanitize_label(input: &str) -> String {
@@ -875,6 +904,37 @@ mod tests {
             host_id: None,
             worktree_of: None,
         }
+    }
+
+    #[test]
+    fn short_routes_preserve_case_spill_and_trailing_directory_precedence() {
+        let session = RexSessionInfo {
+            id: "first".into(),
+            label: "other".into(),
+            cwd: Some(" /src/PrOjEcT/ ".into()),
+            windows: vec![RexWindowInfo {
+                id: "w".into(),
+                label: Some(" CI-02 ".into()),
+                block_ids: vec!["b".into()],
+                slots: vec![],
+            }],
+        };
+        let plan = route_dispatch(
+            "@project: PLEASE TEst—New_Build fast",
+            None,
+            None,
+            &[proj("project", "/src/project", true)],
+            &[session],
+            "/tmp",
+            4,
+        );
+        assert_eq!(plan.session_label, "other");
+        assert_eq!(plan.window_label, " CI-02 ");
+        assert_eq!(plan.pane_label, "test-new-build");
+        assert_eq!(
+            make_pane_slug("abcdefghijklmnopqrstuvwxyz12-x"),
+            "abcdefghijklmnopqrstuvwxyz12"
+        );
     }
 
     #[test]
