@@ -11,10 +11,11 @@
 //!   back to `<home_dir>/.config/vapor/usage.json` if the native probe fails.
 
 use crate::trail::Identity;
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -24,11 +25,49 @@ use vapor_proto::{AccountRecord, BasisPoints, ProviderKind, QuotaWindow, UsageSn
 use vapor_providers::antigravity::{
     FIVE_HOUR_WINDOW_SECS, WEEKLY_WINDOW_SECS, parse_agy_usage_json,
 };
-use vapor_providers::claude_usage::probe_claude_usage_sync;
+use vapor_providers::claude_reset::{
+    ClaudeResetCheckOutcome, check_claude_reset_via_browser, resolve_browser_token,
+    resolve_browser_url,
+};
+use vapor_providers::claude_usage::{is_weekly_reset_candidate, probe_claude_usage_sync};
 use vapor_providers::codex_rpc::probe_codex_usage_sync;
 
 const AGY_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
 const NATIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(8);
+const CLAUDE_BROWSER_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+const CLAUDE_RESET_CACHE_TTL_OFFER_SECS: u64 = 300;
+const CLAUDE_RESET_CACHE_TTL_NEGATIVE_SECS: u64 = 900;
+const CLAUDE_RESET_CACHE_TTL_NOT_CONNECTED_SECS: u64 = 60;
+
+#[derive(Debug, Clone)]
+struct CachedClaudeResetCheck {
+    resets_at_secs: Option<u64>,
+    offer_ready: bool,
+    checked_at_secs: u64,
+    ttl_secs: u64,
+}
+
+fn claude_reset_cache() -> &'static Mutex<HashMap<String, CachedClaudeResetCheck>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, CachedClaudeResetCheck>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Clears any cached `vapor-browser` reset-offer verification for `account_id`
+/// (e.g. immediately after a claim attempt or browser sign-in).
+pub fn invalidate_claude_reset_cache(account_id: &str) {
+    if let Ok(mut guard) = claude_reset_cache().lock() {
+        guard.remove(account_id);
+    }
+}
+
+pub(crate) fn account_email_hint(account: &AccountRecord) -> Option<&str> {
+    let trimmed = account.label.trim();
+    if trimmed.contains('@') {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
 
 /// Probes local usage for enrolled accounts and returns only the accounts whose usage
 /// snapshot was updated.
@@ -155,11 +194,14 @@ pub(crate) async fn probe_observations(
                 extract_capacity_usage(fallback.as_ref().as_ref()?, &account, now_secs)
                     .map(|u| (u, None))
             });
-            result.map(|(usage, identity)| {
-                let mut account = account;
-                account.usage = Some(usage);
-                (idx, account, identity)
-            })
+            let (mut usage, identity) = result?;
+            if account.provider == ProviderKind::Claude {
+                usage.earned_reset_available =
+                    verify_claude_reset_offer(&account, &usage, now_secs).await;
+            }
+            let mut account = account;
+            account.usage = Some(usage);
+            Some((idx, account, identity))
         });
     }
     let mut observations = Vec::new();
@@ -229,6 +271,70 @@ async fn probe_claude_usage_native(
         }
         usage
     })
+}
+
+async fn verify_claude_reset_offer(
+    account: &AccountRecord,
+    snapshot: &UsageSnapshot,
+    now_secs: u64,
+) -> bool {
+    if !is_weekly_reset_candidate(snapshot, now_secs) {
+        return false;
+    }
+
+    let resets_at = snapshot.weekly.as_ref().and_then(|w| w.resets_at_secs);
+    if let Ok(guard) = claude_reset_cache().lock()
+        && let Some(entry) = guard.get(&account.id.0)
+        && entry.resets_at_secs == resets_at
+        && now_secs.saturating_sub(entry.checked_at_secs) < entry.ttl_secs
+    {
+        return entry.offer_ready;
+    }
+
+    let browser_url = resolve_browser_url();
+    let browser_token = resolve_browser_token();
+    let profile = account.id.0.clone();
+    let expected_email = account_email_hint(account).map(str::to_string);
+
+    let outcome = tokio::task::spawn_blocking(move || {
+        check_claude_reset_via_browser(
+            &browser_url,
+            browser_token.as_deref(),
+            &profile,
+            expected_email.as_deref(),
+            CLAUDE_BROWSER_CHECK_TIMEOUT,
+        )
+    })
+    .await
+    .unwrap_or_else(|_| ClaudeResetCheckOutcome::Unavailable {
+        reason: "claude reset verification task panicked".to_string(),
+    });
+
+    let (offer_ready, ttl_secs) = match outcome {
+        ClaudeResetCheckOutcome::OfferReady { .. } => (true, CLAUDE_RESET_CACHE_TTL_OFFER_SECS),
+        ClaudeResetCheckOutcome::NotOffered { .. }
+        | ClaudeResetCheckOutcome::NeedsSignIn { .. } => {
+            (false, CLAUDE_RESET_CACHE_TTL_NEGATIVE_SECS)
+        }
+        ClaudeResetCheckOutcome::NotConnected => (false, CLAUDE_RESET_CACHE_TTL_NOT_CONNECTED_SECS),
+        ClaudeResetCheckOutcome::Unavailable { .. } => {
+            return false;
+        }
+    };
+
+    if let Ok(mut guard) = claude_reset_cache().lock() {
+        guard.insert(
+            account.id.0.clone(),
+            CachedClaudeResetCheck {
+                resets_at_secs: resets_at,
+                offer_ready,
+                checked_at_secs: now_secs,
+                ttl_secs,
+            },
+        );
+    }
+
+    offer_ready
 }
 
 async fn probe_codex_usage_native(

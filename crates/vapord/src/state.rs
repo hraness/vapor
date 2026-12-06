@@ -2480,7 +2480,20 @@ impl DaemonState {
         }
 
         let capability = format!("claim_reset:{}", account.provider.as_str());
-        if let Some(manifest) = self.inner.plugins.capability_provider(&capability) {
+        let has_runnable_plugin = self
+            .inner
+            .plugins
+            .capability_provider(&capability)
+            .is_some_and(|manifest| {
+                manifest
+                    .command
+                    .first()
+                    .is_some_and(|bin| !bin.starts_with('/') || Path::new(bin).exists())
+            });
+
+        if has_runnable_plugin
+            && let Some(manifest) = self.inner.plugins.capability_provider(&capability)
+        {
             let plugin_name = manifest.name.clone();
             let request = PluginActionRequest::ClaimReset {
                 idempotency_key: format!("claim-{}-{}", account.id.0, Self::now_secs()),
@@ -2496,6 +2509,7 @@ impl DaemonState {
             {
                 Ok((resolved_name, resp)) => {
                     if resp.status == ClaimResetStatus::Submitted {
+                        crate::probe::invalidate_claude_reset_cache(&account.id.0);
                         let state = self.clone();
                         tokio::spawn(async move {
                             if let Err(err) = state.probe_local_usage().await {
@@ -2525,6 +2539,67 @@ impl DaemonState {
                     });
                 }
             }
+        }
+
+        if account.provider == ProviderKind::Claude {
+            let browser_url = vapor_providers::claude_reset::resolve_browser_url();
+            let browser_token = vapor_providers::claude_reset::resolve_browser_token();
+            let state_dir = self
+                .inner
+                .state_path
+                .as_deref()
+                .and_then(Path::parent)
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| default_home_dir().join(".config").join("vapor"));
+            let journal_path = state_dir.join("claude-resets.json");
+            let account_id_str = account.id.0.clone();
+            let expected_email = crate::probe::account_email_hint(&account).map(str::to_string);
+            let now = Self::now_secs();
+            let window_key = account
+                .usage
+                .as_ref()
+                .and_then(|u| u.weekly.as_ref())
+                .and_then(|w| w.resets_at_secs)
+                .map(|ts| ts.to_string())
+                .unwrap_or_else(|| (now / 86_400).to_string());
+
+            let outcome = tokio::task::spawn_blocking(move || {
+                vapor_providers::claude_reset::claim_claude_reset_via_browser(
+                    &browser_url,
+                    browser_token.as_deref(),
+                    &account_id_str,
+                    expected_email.as_deref(),
+                    &window_key,
+                    &journal_path,
+                    now,
+                    Duration::from_secs(30),
+                )
+            })
+            .await
+            .map_err(io::Error::other)?;
+
+            crate::probe::invalidate_claude_reset_cache(&account.id.0);
+            if outcome.status == ClaimResetStatus::Submitted {
+                let state = self.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    if let Err(err) = state.probe_local_usage().await {
+                        eprintln!(
+                            "vapord: follow-up probe after claude browser claim_reset failed: {err}"
+                        );
+                    }
+                });
+            }
+
+            return Ok(ClaimResetResponse {
+                account_id: account.id,
+                provider: account.provider,
+                status: outcome.status,
+                reason: outcome.reason,
+                claim_url: outcome.claim_url,
+                source: "native:claude-browser".to_string(),
+            });
         }
 
         Ok(ClaimResetResponse {

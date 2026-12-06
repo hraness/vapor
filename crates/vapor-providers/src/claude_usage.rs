@@ -137,23 +137,32 @@ pub fn parse_claude_usage_json(
         return Err("no Claude usage windows found in /usage text body".to_string());
     };
 
-    let earned_reset_available = windows.weekly.as_ref().is_some_and(|weekly| {
-        weekly.used.0 >= EARNED_RESET_MIN_USED_BPS
-            && weekly.resets_at_secs.is_some_and(|ts| {
-                ts.saturating_sub(observed_at_secs) > EARNED_RESET_MIN_REMAINING_SECS
-            })
-    });
-
+    // `/usage` alone cannot confirm whether Anthropic is offering a free weekly reset
+    // on `claude.ai/settings/usage`. Never guess `earned_reset_available = true`;
+    // `vapord` verifies reset eligibility via `vapor-browser` only when
+    // `is_weekly_reset_candidate` is true.
     Ok(ClaudeUsageReport {
         snapshot: UsageSnapshot {
             observed_at_secs,
             five_hour: windows.five_hour,
             weekly: windows.weekly,
             groups: Vec::new(),
-            earned_reset_available,
+            earned_reset_available: false,
         },
         fable_weekly: windows.fable_weekly,
         five_hour_limit_reset_offered: false,
+    })
+}
+
+/// Returns `true` when a Claude usage snapshot is weekly-exhausted (>= 98% used
+/// with > 24 hours remaining), meaning it is a candidate for verifying a free
+/// reset offer on `https://claude.ai/settings/usage`.
+pub fn is_weekly_reset_candidate(snapshot: &UsageSnapshot, observed_at_secs: u64) -> bool {
+    snapshot.weekly.as_ref().is_some_and(|weekly| {
+        weekly.used.0 >= EARNED_RESET_MIN_USED_BPS
+            && weekly.resets_at_secs.is_some_and(|ts| {
+                ts.saturating_sub(observed_at_secs) > EARNED_RESET_MIN_REMAINING_SECS
+            })
     })
 }
 
@@ -1321,9 +1330,12 @@ mod tests {
                 window_secs: WEEKLY_WINDOW_SECS,
             })
         );
-        assert!(report.snapshot.earned_reset_available);
+        // `/usage` alone never guesses `earned_reset_available = true`; it only marks
+        // the snapshot as a weekly-exhausted candidate for browser verification.
+        assert!(!report.snapshot.earned_reset_available);
+        assert!(is_weekly_reset_candidate(&report.snapshot, obs));
 
-        // 98% used but < 24h left -> earned_reset_available = false.
+        // 98% used but < 24h left -> not a weekly reset candidate.
         let soon_payload = json!({
             "type": "result",
             "num_turns": 0,
@@ -1333,8 +1345,9 @@ mod tests {
         .to_string();
         let soon_report = parse_claude_usage_json(&soon_payload, obs).expect("valid soon payload");
         assert!(!soon_report.snapshot.earned_reset_available);
+        assert!(!is_weekly_reset_candidate(&soon_report.snapshot, obs));
 
-        // 97% used with > 24h left -> earned_reset_available = false.
+        // 97% used with > 24h left -> not a weekly reset candidate.
         let below_pct_payload = json!({
             "type": "result",
             "num_turns": 0,
@@ -1345,6 +1358,7 @@ mod tests {
         let below_pct_report =
             parse_claude_usage_json(&below_pct_payload, obs).expect("valid 97% payload");
         assert!(!below_pct_report.snapshot.earned_reset_available);
+        assert!(!is_weekly_reset_candidate(&below_pct_report.snapshot, obs));
     }
 
     #[test]
@@ -1438,7 +1452,8 @@ printf '%s\n' '{"type":"result","num_turns":0,"total_cost_usd":0,"duration_api_m
         .expect("probe should succeed");
 
         assert!(report.five_hour_limit_reset_offered);
-        assert!(report.snapshot.earned_reset_available);
+        assert!(!report.snapshot.earned_reset_available);
+        assert!(is_weekly_reset_candidate(&report.snapshot, obs));
         assert_eq!(
             report.snapshot.five_hour.as_ref().map(|w| w.used),
             Some(BasisPoints(2_500))

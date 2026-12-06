@@ -80,16 +80,17 @@ pub fn parse_rate_limits_response(
         .map(str::to_string);
     let email = non_empty_str(val.get("email")).map(str::to_string);
 
-    let rate_limit_reached = val
-        .get("rateLimitReachedType")
-        .and_then(Value::as_str)
-        .is_some_and(|s| s == "rate_limit_reached");
-
     let bucket = val
         .get("rateLimitsByLimitId")
         .and_then(|m| m.get("codex"))
         .filter(|v| v.is_object())
         .or_else(|| val.get("rateLimits").filter(|v| v.is_object()));
+
+    let rate_limit_reached = val
+        .get("rateLimitReachedType")
+        .or_else(|| bucket.and_then(|b| b.get("rateLimitReachedType")))
+        .and_then(Value::as_str)
+        .is_some_and(|s| s == "rate_limit_reached");
 
     let ordinary_usage_allowed = val
         .get("ordinaryUsageAllowed")
@@ -104,6 +105,8 @@ pub fn parse_rate_limits_response(
     let (five_hour, weekly) = bucket.map(parse_quota_pair).unwrap_or_default();
 
     let available_credits = parse_available_credits(val, observed_at_secs);
+    let earned_reset_available =
+        !available_credits.is_empty() && (!ordinary_usage_allowed || rate_limit_reached);
 
     let groups = val
         .get("rateLimitsByLimitId")
@@ -129,7 +132,7 @@ pub fn parse_rate_limits_response(
         five_hour,
         weekly,
         groups,
-        earned_reset_available: !available_credits.is_empty(),
+        earned_reset_available,
     };
 
     Ok(CodexRateLimitsReading {
@@ -1155,6 +1158,74 @@ mod tests {
         );
     }
 
+    #[test]
+    fn parse_rate_limits_single_weekly_primary_and_gated_earned_reset() {
+        let observed = 1_796_538_905u64;
+        // Real prolite payload shape: primary is a 7-day window (10080 mins), secondary is null,
+        // rateLimitReachedType is nested inside rateLimits.
+        let exhausted_payload = json!({
+            "ordinaryUsageAllowed": false,
+            "rateLimits": {
+                "primary": {
+                    "usedPercent": 100,
+                    "windowDurationMins": 10080,
+                    "resetsAt": 1_797_131_621u64
+                },
+                "secondary": null,
+                "rateLimitReachedType": "rate_limit_reached"
+            },
+            "rateLimitResetCredits": {
+                "availableCount": 1,
+                "credits": [
+                    {
+                        "id": "RateLimitResetCredit_abc",
+                        "resetType": "codexRateLimits",
+                        "status": "available",
+                        "expiresAt": observed + 3600
+                    }
+                ]
+            }
+        });
+
+        let reading = parse_rate_limits_response(&exhausted_payload, observed).unwrap();
+        assert!(reading.rate_limit_reached);
+        assert!(!reading.ordinary_usage_allowed);
+        assert!(reading.usage.earned_reset_available);
+        assert!(reading.usage.five_hour.is_none());
+        let weekly = reading.usage.weekly.expect("7d primary mapped to weekly");
+        assert_eq!(weekly.used, BasisPoints::FULL);
+        assert_eq!(weekly.window_secs, 604_800);
+
+        // When ordinary usage is still allowed, available credits must NOT advertise Claim Reset.
+        let open_payload = json!({
+            "ordinaryUsageAllowed": true,
+            "rateLimits": {
+                "primary": {
+                    "usedPercent": 20,
+                    "windowDurationMins": 10080,
+                    "resetsAt": 1_797_131_621u64
+                },
+                "secondary": null
+            },
+            "rateLimitResetCredits": {
+                "availableCount": 1,
+                "credits": [
+                    {
+                        "id": "RateLimitResetCredit_abc",
+                        "resetType": "codexRateLimits",
+                        "status": "available",
+                        "expiresAt": observed + 3600
+                    }
+                ]
+            }
+        });
+        let open_reading = parse_rate_limits_response(&open_payload, observed).unwrap();
+        assert!(open_reading.ordinary_usage_allowed);
+        assert!(!open_reading.rate_limit_reached);
+        assert_eq!(open_reading.available_credits.len(), 1);
+        assert!(!open_reading.usage.earned_reset_available);
+    }
+
     #[cfg(unix)]
     fn write_mock_codex(dir: &Path, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -1354,7 +1425,8 @@ for line in sys.stdin:
         assert_eq!(reading.email.as_deref(), Some("probe@example.com"));
         assert!(reading.ordinary_usage_allowed);
         assert!(!reading.rate_limit_reached);
-        assert!(reading.usage.earned_reset_available);
+        // Ordinary usage is allowed (35%/60%), so earned_reset_available stays false even though a credit exists.
+        assert!(!reading.usage.earned_reset_available);
         assert_eq!(reading.usage.five_hour.unwrap().used, BasisPoints(3_500));
         assert_eq!(reading.usage.weekly.unwrap().used, BasisPoints(6_000));
         assert_eq!(reading.available_credits.len(), 1);
@@ -1709,6 +1781,7 @@ for line in sys.stdin:
             prop_assert_eq!(
                 reading.usage.earned_reset_available,
                 !reading.available_credits.is_empty()
+                    && (!reading.ordinary_usage_allowed || reading.rate_limit_reached)
             );
             for credit in &reading.available_credits {
                 prop_assert!(!credit.credit_id.is_empty());
