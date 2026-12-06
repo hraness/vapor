@@ -85,7 +85,9 @@ main() {
     vapor_stage=""
     vapord_stage=""
     host_stage=""
+    trail_stage=""
     cleanup() {
+        if [ -n "$trail_stage" ]; then rm -f "$trail_stage"; fi
         if [ -n "$host_stage" ]; then rm -f "$host_stage"; fi
         # These are exact mktemp-owned paths; never sweep sibling stage names.
         if [ -n "$vapor_stage" ]; then rm -f "$vapor_stage"; fi
@@ -118,12 +120,29 @@ main() {
         err "release archive missing vapor or vapord binaries"
     fi
 
+    # Older Vapor releases predate the Trail bundle. A current archive must be complete.
+    trail_name=""
+    for candidate in "${extract_dir}"/vapor-trail-*.pyz; do
+        [ -f "$candidate" ] || continue
+        [ -z "$trail_name" ] || err "release archive has multiple Vapor Trail companions"
+        trail_name="${candidate##*/}"
+    done
+    if [ -z "$trail_name" ]; then
+        case "$version" in
+            v0.[0-5].*|v0.6.0|v0.6.1) ;;
+            *) err "release archive missing the versioned Vapor Trail companion" ;;
+        esac
+    fi
     mkdir -p "$INSTALL_DIR"
     for binary in vapor vapord vapor-plugin-host; do
         if [ -d "${INSTALL_DIR}/${binary}" ]; then
             err "install destination is a directory: ${INSTALL_DIR}/${binary}"
         fi
     done
+
+    if [ -n "$trail_name" ] && [ -d "${INSTALL_DIR}/${trail_name}" ]; then
+        err "install destination is a directory: ${INSTALL_DIR}/${trail_name}"
+    fi
 
     # Stage both verified binaries on the destination filesystem before publishing
     # either path. Rename keeps a running executable's original inode intact.
@@ -132,10 +151,21 @@ main() {
     cp "${extract_dir}/vapor" "$vapor_stage"
     cp "${extract_dir}/vapord" "$vapord_stage"
     chmod 755 "$vapor_stage" "$vapord_stage"
+    if [ -n "$trail_name" ]; then
+        trail_stage="$(mktemp "${INSTALL_DIR}/.vapor-trail-install.XXXXXX")"
+        cp "${extract_dir}/${trail_name}" "$trail_stage"
+        chmod 644 "$trail_stage"
+    fi
     if [ -f "${extract_dir}/vapor-plugin-host" ]; then
         host_stage="$(mktemp "${INSTALL_DIR}/.vapor-plugin-host-install.XXXXXX")"
         cp "${extract_dir}/vapor-plugin-host" "$host_stage"
         chmod 755 "$host_stage"
+    fi
+    if [ -n "$trail_stage" ]; then
+        mv -f "$trail_stage" "${INSTALL_DIR}/${trail_name}"
+        trail_stage=""
+    fi
+    if [ -n "$host_stage" ]; then
         mv -f "$host_stage" "${INSTALL_DIR}/vapor-plugin-host"
         host_stage=""
     fi

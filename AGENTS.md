@@ -75,3 +75,5 @@ The signed ejection regression runs with `cargo test -p vapord --bin vapor-plugi
 It edits a synthetic built-in source, syncs the signed bytes to a second store, approves its scopes there,
 and checks the resulting slot. A linked daemon publishes edits to `bonsai-namer/plugin.ts` or
 `forum/plugin.ts` on its next sync. The author's signing key stays in the private local state directory.
+
+Replay `ra walk trail-budget` against local debug binaries after running `cargo build -p vapor -p vapord` and `bash scripts/stage-trail.sh target/debug`. The synthetic Codex meter and private temporary daemon require a Unix socket. Each release runs the same journey against the packaged binaries.
