@@ -446,6 +446,8 @@ pub enum KeyIntent {
     Noop,
 }
 
+include!("workspace_keys.rs");
+
 /// Resolves a platform [`KeyStroke`] into a deterministic [`KeyIntent`].
 #[must_use]
 pub fn resolve_key_intent(stroke: &KeyStroke) -> KeyIntent {
@@ -456,16 +458,7 @@ pub fn resolve_key_intent(stroke: &KeyStroke) -> KeyIntent {
         return KeyIntent::ToggleVoiceDictation;
     }
     if stroke.meta {
-        return match k.to_ascii_lowercase().as_str() {
-            "k" => KeyIntent::OpenSearch,
-            "n" => KeyIntent::OpenComposer,
-            "r" => KeyIntent::RenameSelected,
-            "1" => KeyIntent::SwitchTab(WorkspaceTab::Sessions),
-            "2" => KeyIntent::SwitchTab(WorkspaceTab::Pool),
-            "3" => KeyIntent::SwitchTab(WorkspaceTab::Forum),
-            "4" => KeyIntent::SwitchTab(WorkspaceTab::Plugins),
-            _ => KeyIntent::Noop,
-        };
+        return meta_key(&k.to_ascii_lowercase());
     }
 
     match stroke.mode {
@@ -487,24 +480,6 @@ pub fn resolve_key_intent(stroke: &KeyStroke) -> KeyIntent {
             "Esc" | "Escape" | "." | "q" => KeyIntent::Dismiss,
             _ => KeyIntent::Noop,
         },
-        InputMode::Normal => match k {
-            "j" | "Down" => KeyIntent::SelectNext,
-            "k" | "Up" => KeyIntent::SelectPrev,
-            "1" => KeyIntent::SwitchTab(WorkspaceTab::Sessions),
-            "2" => KeyIntent::SwitchTab(WorkspaceTab::Pool),
-            "3" => KeyIntent::SwitchTab(WorkspaceTab::Forum),
-            "4" => KeyIntent::SwitchTab(WorkspaceTab::Plugins),
-            "Tab" => KeyIntent::CyclePane,
-            "/" => KeyIntent::OpenSearch,
-            "n" => KeyIntent::OpenComposer,
-            "r" => KeyIntent::RenameSelected,
-            "." => KeyIntent::OpenContextMenu,
-            "p" => KeyIntent::ProbePool,
-            "g" => KeyIntent::ToggleGraphics,
-            "Enter" | "Return" => KeyIntent::Confirm,
-            "Esc" | "Escape" => KeyIntent::Dismiss,
-            "q" => KeyIntent::Quit,
-            _ => KeyIntent::Noop,
-        },
+        InputMode::Normal => normal_key(k),
     }
 }

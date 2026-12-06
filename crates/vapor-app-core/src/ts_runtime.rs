@@ -123,6 +123,51 @@ impl Plugin {
             .as_ref()
             .is_none_or(|p| p.ui_slots.iter().any(|s| s == "*" || s == slot))
     }
+    /// Bind isolated documents to the reviewed package, even inside nested advice.
+    fn prepare_view(&self, node: &mut ViewNode, remaining: &mut usize, depth: usize) -> bool {
+        if depth > 24 || *remaining == 0 {
+            return false;
+        }
+        *remaining -= 1;
+        match node {
+            ViewNode::IsolatedWebSurface {
+                plugin_id,
+                title,
+                html,
+                height_pt,
+            } => {
+                if self.permissions.as_ref().is_some_and(|permissions| {
+                    !permissions
+                        .ui_slots
+                        .iter()
+                        .any(|scope| scope == "web.surface")
+                }) || title.is_empty()
+                    || title.len() > 160
+                    || html.len() > 32 * 1024
+                    || !(64..=600).contains(height_pt)
+                {
+                    return false;
+                }
+                plugin_id.clone_from(&self.id);
+                true
+            }
+            ViewNode::Stack { children, .. } => children
+                .iter_mut()
+                .all(|child| self.prepare_view(child, remaining, depth + 1)),
+            ViewNode::IconTile {
+                child: Some(child), ..
+            } => self.prepare_view(child, remaining, depth + 1),
+            ViewNode::Canvas2D {
+                width,
+                height,
+                commands,
+            } => {
+                (1..=1024).contains(width) && (1..=1024).contains(height) && commands.len() <= 2048
+            }
+            _ => true,
+        }
+    }
+
     fn input<'a>(&self, raw: &'a Value) -> std::borrow::Cow<'a, Value> {
         let Some(scopes) = &self.permissions else {
             return std::borrow::Cow::Borrowed(raw);
@@ -373,7 +418,9 @@ impl TsPluginEngine {
             ) else {
                 continue;
             };
-            if let Ok((mode, next)) = serde_json::from_value::<(SlotAdviceMode, ViewNode)>(out) {
+            if let Ok((mode, mut next)) = serde_json::from_value::<(SlotAdviceMode, ViewNode)>(out)
+                && p.prepare_view(&mut next, &mut 256, 0)
+            {
                 node = compose_slot_advice(mode, next, node)
             }
         }
@@ -396,7 +443,11 @@ impl TsPluginEngine {
                 continue;
             };
             if !value.is_null() {
-                return serde_json::from_value(value).map_err(|e| e.to_string());
+                let mut node = serde_json::from_value(value).map_err(|e| e.to_string())?;
+                if !p.prepare_view(&mut node, &mut 256, 0) {
+                    return Err("Page exceeds its presentation limits or grants".into());
+                }
+                return Ok(node);
             }
         }
         Err(format!("unknown plugin page {id}"))
@@ -414,5 +465,38 @@ impl TsPluginEngine {
         )?
         .as_u64()
         .unwrap_or(0))
+    }
+}
+
+#[cfg(test)]
+mod web_surface_tests {
+    use super::*;
+    use vapor_proto::PluginPermissions;
+
+    #[test]
+    fn web_pages_require_device_scope_and_bind_the_actual_plugin_identity() {
+        let source = r#"export default definePlugin({id:'example/page',pages:{demo:{render(){return {
+            kind:'stack',axis:'vertical',children:[{kind:'isolated_web_surface',plugin_id:'another/id',
+            title:'Weather',html:'<p>Clear</p>',height_pt:160}]}}}}})"#;
+        let mut engine = TsPluginEngine::new();
+        let mut grant = PluginPermissions {
+            ui_slots: vec!["workspace.pages".into()],
+            ..Default::default()
+        };
+        engine
+            .register_approved_plugin("example/page", source, grant.clone())
+            .unwrap();
+        assert!(engine.evaluate_page("demo", &Value::Null).is_err());
+        grant.ui_slots.push("web.surface".into());
+        engine
+            .register_approved_plugin("example/page", source, grant)
+            .unwrap();
+        let ViewNode::Stack { children, .. } = engine.evaluate_page("demo", &Value::Null).unwrap()
+        else {
+            panic!("expected page content")
+        };
+        assert!(
+            matches!(&children[0], ViewNode::IsolatedWebSurface {plugin_id, ..} if plugin_id == "example/page")
+        );
     }
 }

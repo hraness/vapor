@@ -1,0 +1,25 @@
+{
+  "layout": {
+    "regular_min_points": 620,
+    "regular_min_columns": 100,
+    "sidebar_points": 296,
+    "minimum_width_points": 360
+  },
+  "slots": {
+    "session.row": ["leading_visual", "title", "badges", "meta", "trailing_actions", "context_menu"],
+    "session.detail": ["header_visual", "attention_card", "body_cards", "footer"],
+    "composer": ["chips", "tools", "text_transforms"],
+    "workspace": ["pages"]
+  },
+  "normal_keys": {
+    "SelectNext": ["j", "Down"], "SelectPrev": ["k", "Up"],
+    "SwitchTab.Sessions": ["1"], "SwitchTab.Pool": ["2"], "SwitchTab.Forum": ["3"], "SwitchTab.Plugins": ["4"],
+    "CyclePane": ["Tab"], "OpenSearch": ["/"], "OpenComposer": ["n"], "RenameSelected": ["r"],
+    "OpenContextMenu": ["."], "ProbePool": ["p"], "ToggleGraphics": ["g"],
+    "Confirm": ["Enter", "Return"], "Dismiss": ["Esc", "Escape"], "Quit": ["q"]
+  },
+  "meta_keys": {
+    "OpenSearch": ["k"], "OpenComposer": ["n"], "RenameSelected": ["r"],
+    "SwitchTab.Sessions": ["1"], "SwitchTab.Pool": ["2"], "SwitchTab.Forum": ["3"], "SwitchTab.Plugins": ["4"]
+  }
+}

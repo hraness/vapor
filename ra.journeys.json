@@ -35,6 +35,26 @@
       ],
       "sources":["crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs","crates/vapor-tui/tests/session_journey.rs"],
       "run":["cargo","test","-p","vapor-tui","--test","session_journey","review_a_scoped_session_lens"]
+    },
+    "edit-draft-with-lens": {
+      "title":"Edit a draft with an approved composer action",
+      "start":"A paired composer lens advertises a local Quote lines action.",
+      "steps":[
+        {"action":"Open the draft.","expect":"The F4 Quote lines shortcut is visible.","image":"draft-transform.svg"},
+        {"action":"Apply it and continue typing.","expect":"The quoted draft remains editable.","image":"draft-edited.svg"}
+      ],
+      "sources":["crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs"],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","approved_transform_requires_a_keypress"]
+    },
+    "view-plugin-canvas": {
+      "title":"Read a plugin chart in a terminal session",
+      "start":"A reviewed lens provides a vector chart in session detail.",
+      "steps":[
+        {"action":"Open the session.","expect":"The terminal paints chart pixels in the detail pane.","image":"lens-chart.svg"},
+        {"action":"Return to the session list.","expect":"The chart is removed and the row remains available.","image":"lens-chart-back.svg"}
+      ],
+      "sources":["crates/vapor-tui/src/canvas.rs","crates/vapor-tui/src/workspace.rs"],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","plugin_canvas_raster_is_visible"]
     }
   }
 }

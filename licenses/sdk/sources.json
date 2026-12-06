@@ -1,0 +1,47 @@
+{
+  "DelSkayn/rquickjs": {
+    "licenses": [
+      "LICENSE"
+    ],
+    "revision": "65683b3eb73a1818287357ddf2c3fddd23d281d4"
+  },
+  "Nugine/simd": {
+    "licenses": [
+      "LICENSE"
+    ],
+    "revision": "d74c030d9dc4f3cae02146d1f497ff62726ef09a"
+  },
+  "bytecodealliance/wasm-tools": {
+    "licenses": [
+      "LICENSE-APACHE",
+      "LICENSE-Apache-2.0_WITH_LLVM-exception",
+      "LICENSE-MIT"
+    ],
+    "revision": "e66235859a6ec0502bf6f9dcc358953eda4cafcc"
+  },
+  "mozilla/uniffi-rs": {
+    "licenses": [
+      "LICENSE"
+    ],
+    "revision": "98a29231317036ab3c228a8e4c05b88e40d6e439"
+  },
+  "oxc-project/oxc": {
+    "licenses": [
+      "LICENSE"
+    ],
+    "revision": "5a6e37e5cf895143a5b34050c50109c46e2ae96a"
+  },
+  "oxc-project/oxc-browserslist": {
+    "licenses": [
+      "LICENSE"
+    ],
+    "revision": "a9b49a18042671c91811dc1074e01b9c08331327"
+  },
+  "wasmi-labs/wasmi": {
+    "licenses": [
+      "LICENSE-APACHE",
+      "LICENSE-MIT"
+    ],
+    "revision": "50ac76771d631f642e8c4c61bf44c99546024461"
+  }
+}

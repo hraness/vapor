@@ -122,3 +122,15 @@ A namer in four lines:
 ## Over HTTP
 
 `GET /v1/plugins` lists plugins and built-ins (`builtin`, `enabled`, `last_error`, `last_run_secs`). `POST /v1/plugins/reload` rereads the folder. `POST /v1/plugins/{name}/test` runs one with a sample event. These three are local only: they are not reachable through Cloud Relay.
+
+A lens granted `session.detail.footer` can add a summary beneath the selected session.
+A lens granted `composer.text_transforms` can offer `ActionButton` nodes with IDs
+`composer.trim`, `composer.quote`, or `composer.bullets`. Select an action to edit the draft
+in place. The terminal shows its F3, F4, or F5 shortcut alongside the supplied label.
+The host edits the text locally. Sending still requires the ordinary composer action.
+
+A page can return `{kind:"isolated_web_surface", title, html, height_pt}` after the device
+grants both its page or slot and the additional `web.surface` UI permission. The runtime
+binds the document to its actual publisher. Titles accept up to 160 UTF-8 bytes and HTML
+up to 32 KiB. Heights range from 64 to 600 points. Apple clients serve the document from
+an ephemeral custom scheme with network access disabled. The terminal displays its title.

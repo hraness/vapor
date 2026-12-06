@@ -178,3 +178,74 @@ fn review_a_scoped_session_lens() {
     let fallback = checkpoint(&state, 72, "lens-default.svg");
     assert!(fallback.contains("Review") && !fallback.contains("Build passed"));
 }
+
+#[test]
+fn approved_transform_requires_a_keypress_and_keeps_the_draft_editable() {
+    use vapor_app_core::InputMode;
+    use vapor_proto::{UiSlotId, ViewNode};
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    state.handle_key(KeyCode::Char('n'));
+    state.draft = "one\ntwo".into();
+    state.handle_key(KeyCode::F(4));
+    assert_eq!(state.draft, "one\ntwo");
+    let action = ViewNode::ActionButton {
+        id: "composer.quote".into(),
+        label: "Quote lines".into(),
+        shortcut: None,
+        accent_hex: None,
+    };
+    state
+        .slots
+        .entry(String::new())
+        .or_default()
+        .insert(UiSlotId::COMPOSER_TEXT_TRANSFORMS.into(), action);
+    assert!(checkpoint(&state, 72, "draft-transform.svg").contains("F4 Quote lines"));
+    assert!(state.handle_key(KeyCode::F(4)).is_none());
+    assert_eq!(state.draft, "> one\n> two");
+    assert_eq!(state.editor, InputMode::Composer);
+    state.handle_key(KeyCode::Char('!'));
+    assert_eq!(state.draft, "> one\n> two!");
+    assert!(checkpoint(&state, 72, "draft-edited.svg").contains("> two!"));
+    state.slots.clear();
+    state.handle_key(KeyCode::F(4));
+    assert_eq!(state.draft, "> one\n> two!");
+}
+
+#[test]
+fn plugin_canvas_raster_is_visible_and_cleared_when_leaving_detail() {
+    use vapor_proto::{DrawCmd, UiSlotId, ViewNode};
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::KittyGraphics,
+        "Rex",
+        "Local",
+    );
+    state.update_tasks(vec![task("a", "Weather chart", "working")]);
+    state.handle_key(KeyCode::Char('1'));
+    state.handle_key(KeyCode::Enter);
+    state.slots.entry("a".into()).or_default().insert(
+        UiSlotId::SESSION_DETAIL_BODY_CARDS.into(),
+        ViewNode::Canvas2D {
+            width: 120,
+            height: 48,
+            commands: vec![DrawCmd::Clear {
+                color_hex: "#ff0000".into(),
+            }],
+        },
+    );
+    assert!(checkpoint(&state, 72, "lens-chart.svg").contains('▀'));
+    let screen = ratatui::layout::Rect::new(0, 0, 72, 22);
+    assert!(
+        ui::render_kitty_overlay(&state, screen)
+            .unwrap()
+            .contains("f=100,i=2")
+    );
+    state.handle_key(KeyCode::Esc);
+    assert!(!checkpoint(&state, 72, "lens-chart-back.svg").contains('▀'));
+    assert!(ui::render_kitty_overlay(&state, screen).is_none());
+}

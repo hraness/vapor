@@ -15,26 +15,33 @@ use crate::{
     graphics::{GraphicsMode, encode_kitty_png, render_capacity_gauge_pixmap, usage_gradient_rgb},
 };
 
-// Sleek dark modern palette.
-const BG_SURFACE: Color = Color::Rgb(0x10, 0x10, 0x10);
-const BG_PANEL: Color = Color::Rgb(0x14, 0x14, 0x14);
-const BG_SELECTED: Color = Color::Rgb(0x24, 0x24, 0x24);
-const BORDER_DIM: Color = Color::Rgb(0x26, 0x26, 0x26);
-const ACCENT: Color = Color::Rgb(0xe8, 0x5d, 0x2a);
-const READY: Color = Color::Rgb(0x9e, 0xce, 0x6a);
-const WARN: Color = Color::Rgb(0xe0, 0xaf, 0x68);
-const LIMITED: Color = Color::Rgb(0xf7, 0x76, 0x8e);
-const TEXT_PRIMARY: Color = Color::Rgb(0xf2, 0xf2, 0xf0);
-const TEXT_MUTED: Color = Color::Rgb(0x8c, 0x8c, 0x88);
-const PILL_CLAUDE: Color = Color::Rgb(0xd9, 0x77, 0x57);
-const PILL_CODEX: Color = Color::Rgb(0x73, 0xda, 0xca);
-const PILL_AGY: Color = Color::Rgb(0xbb, 0x9a, 0xf7);
+use vapor_proto::surface;
+
+pub(crate) const fn color(token: surface::Swatch) -> Color {
+    let [r, g, b] = token.rgb;
+    Color::Rgb(r, g, b)
+}
+
+const BG_SURFACE: Color = color(surface::FOOTER);
+const BG_PANEL: Color = color(surface::PANEL);
+const BG_SELECTED: Color = color(surface::SELECTION);
+const BORDER_DIM: Color = color(surface::HAIRLINE);
+const ACCENT: Color = color(surface::ACCENT);
+const READY: Color = color(surface::OK);
+const WARN: Color = color(surface::WARN);
+const LIMITED: Color = color(surface::ERROR);
+const TEXT_PRIMARY: Color = color(surface::PAPER);
+const TEXT_MUTED: Color = color(surface::MUTED);
+const PILL_CLAUDE: Color = color(surface::CLAUDE);
+const PILL_CODEX: Color = color(surface::CODEX);
+const PILL_AGY: Color = color(surface::ANTIGRAVITY);
 
 const KITTY_HEADER_GAUGE_ID: u32 = 1;
 const KITTY_GAUGE_COLS: u16 = 20;
 
 /// Renders a complete Ratatui frame for the current [`TuiState`].
 pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
+    state.canvas.borrow_mut().clear_placement();
     let area = frame.area();
     frame.render_widget(
         Block::default().style(Style::default().bg(BG_SURFACE)),
@@ -67,7 +74,7 @@ pub fn render_kitty_overlay(state: &TuiState, area: Rect) -> Option<String> {
     }
 
     if state.workspace != vapor_app_core::WorkspaceTab::Pool {
-        let mut out = String::new();
+        let mut out = state.canvas.borrow().overlay().unwrap_or_default();
         for (col, row, sha) in crate::workspace::visible_icons(state, area) {
             if let Some(encoded) = state.icons.get(sha) {
                 use std::fmt::Write;
@@ -261,7 +268,7 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState) {
             .bg(BG_SELECTED)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().bg(Color::Rgb(0x1b, 0x1f, 0x2e))
+        Style::default().bg(BG_SELECTED)
     };
 
     let table = Table::new(rows, widths)
@@ -411,7 +418,7 @@ fn draw_sessions_table(frame: &mut Frame, area: Rect, state: &TuiState) {
             .bg(BG_SELECTED)
             .add_modifier(Modifier::BOLD)
     } else {
-        Style::default().bg(Color::Rgb(0x1b, 0x1f, 0x2e))
+        Style::default().bg(BG_SELECTED)
     };
 
     let table = Table::new(rows, widths)

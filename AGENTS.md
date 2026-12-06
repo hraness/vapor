@@ -60,3 +60,10 @@ Replay terminal voice review and microphone recovery with the same pinned comman
 `ra walk dictate-prompt`. The recorder events are synthetic and require no microphone.
 
 Use the pinned `ra walk session-lens` to replay a custom badge, menu action and recovery after disabling the lens.
+
+The workspace palette and font names live in `specs/ui/theme.toml`. Responsive dimensions,
+named extension slots and workspace shortcuts live in `specs/ui/workspace.spec.yaml`.
+Use Python 3.11+ to run `python3 scripts/generate-surface.py` after a change. The repository
+check compares all generated Rust and Swift sources with a fresh compilation. The Apple SDK
+release includes `VaporSurfaceTokens.swift` for the native client. Replay the affected
+journey when translating a surface change into the native adapters.

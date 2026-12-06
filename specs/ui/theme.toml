@@ -1,0 +1,28 @@
+# Opaque sRGB tokens shared by the terminal and Apple surfaces.
+[colors]
+panel = "#141414"
+footer = "#101010"
+field = "#1c1c1c"
+callout = "#181818"
+row_hover = "#222222"
+selection = "#252525"
+keycap = "#1d1d1d"
+menu = "#1b1b1b"
+paper = "#f2f2f0"
+muted = "#8c8c88"
+hairline = "#262626"
+accent = "#e85d2a"
+rex_blue = "#3b82f6"
+ok = "#2fa36b"
+warn = "#d49b27"
+error = "#d94b3d"
+claude = "#e57b4e"
+codex = "#38bdf8"
+antigravity = "#9482ff"
+provider_4 = "#e879d8"
+provider_5 = "#b8d84e"
+provider_6 = "#2dd4bf"
+
+[fonts]
+regular = "OpenMonoNerd-Regular"
+bold = "OpenMonoNerd-Bold"
