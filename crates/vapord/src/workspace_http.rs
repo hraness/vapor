@@ -224,6 +224,8 @@ async fn blob(
 
 #[derive(Deserialize)]
 struct Search {
+    #[serde(alias = "host")]
+    host_id: Option<String>,
     #[serde(default)]
     project: String,
     q: String,
@@ -290,6 +292,13 @@ async fn search(
     State(state): State<DaemonState>,
     Query(search): Query<Search>,
 ) -> Result<Json<serde_json::Value>, Error> {
+    if search
+        .host_id
+        .as_deref()
+        .is_some_and(|id| id != state.host_id().0)
+    {
+        return Err((StatusCode::NOT_FOUND, "Unknown host".into()));
+    }
     let query = search.q.trim().to_owned();
     let limit = search.limit.unwrap_or(20);
     if query.is_empty() || query.len() > 4096 || !(1..=100).contains(&limit) {
@@ -586,6 +595,12 @@ mod tests {
         assert_eq!(snapshot.unanswered_owner_questions, 0);
         assert_eq!(
             call(&app, "/v1/forum/snapshot?host_id=foreign-host", None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(&app, "/v1/forum/search?q=hello&host_id=foreign-host", None)
                 .await
                 .0,
             StatusCode::NOT_FOUND

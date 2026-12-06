@@ -105,3 +105,35 @@ fn find_session_then_recover_from_empty_search() {
         matches!(state.handle_key(KeyCode::Enter),Some(TuiAction::Rename{id,..}) if id == target)
     );
 }
+
+#[test]
+fn dictate_then_review() {
+    use vapor_tui::SpeechEvent;
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    state.handle_key(KeyCode::Char('1'));
+    state.handle_key(KeyCode::Char('n'));
+    for c in "Please check".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    let before = state.draft.clone();
+    assert!(!SpeechEvent::Recording(String::new()).apply(&mut state, &before));
+    assert!(!SpeechEvent::Preview("the buil".into()).apply(&mut state, &before));
+    assert!(checkpoint(&state, 72, "voice-preview.svg").contains("Please check the buil"));
+    assert!(SpeechEvent::Final("the build".into()).apply(&mut state, &before));
+    assert!(checkpoint(&state, 72, "voice-review.svg").contains("Enter to dispatch"));
+    let preserved = state.draft.clone();
+    assert!(SpeechEvent::Error("Microphone unavailable".into()).apply(&mut state, &preserved));
+    let recovery = checkpoint(&state, 72, "voice-recovery.svg");
+    assert!(
+        recovery.contains("Microphone unavailable") && recovery.contains("Please check the build")
+    );
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(TuiAction::Dispatch(preserved))
+    );
+}

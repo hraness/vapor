@@ -10,8 +10,19 @@
         {"action":"Return to the list and add a character that matches no task.","expect":"The empty search explains that no sessions match.","image":"empty.svg"},
         {"action":"Press Escape to clear the query.","expect":"Both sessions return and can be selected.","image":"recovered.svg"}
       ],
-      "run": ["cargo","test","-p","vapor-tui","--test","session_journey"],
+      "run": ["cargo","test","-p","vapor-tui","--test","session_journey","find_session_then_recover"],
       "sources": ["crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs","crates/vapor-app-core/src/presenter.rs","crates/vapor-tui/tests/session_journey.rs"]
+    },
+    "dictate-prompt": {
+      "title": "Dictate, review, and send a terminal prompt",
+      "start": "The terminal composer receives synthetic microphone events through the native recorder protocol.",
+      "steps": [
+        {"action":"Open a prompt, type an introduction, and start dictation.","expect":"A partial transcript appears in the draft.","image":"voice-preview.svg"},
+        {"action":"Release F2 and finish the transcript.","expect":"The final words replace the partial. The prompt stays editable.","image":"voice-review.svg"},
+        {"action":"Simulate a second recording whose microphone is unavailable.","expect":"The reason appears and the draft is preserved. Enter sends it once.","image":"voice-recovery.svg"}
+      ],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","dictate_then_review"],
+      "sources":["crates/vapor-tui/src/dictation.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs"]
     }
   }
 }

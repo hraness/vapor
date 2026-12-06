@@ -19,6 +19,7 @@ use ratatui::{Terminal, backend::CrosstermBackend};
 use vapor_proto::PoolSnapshot;
 
 pub use app::{ActivePane, TuiAction, TuiState};
+pub use dictation::SpeechEvent;
 pub use graphics::GraphicsMode;
 
 /// Configuration for launching the interactive Vapor TUI.
@@ -95,6 +96,7 @@ pub fn run_tui<F>(config: TuiConfig, mut on_tick_or_action: F) -> io::Result<()>
 where
     F: FnMut(Option<TuiAction>, &mut TuiState),
 {
+    let reaper = dictation::RecorderReaper::new();
     let _guard = TerminalGuard::enter()?;
     let backend = CrosstermBackend::new(io::stdout());
     let mut terminal: Terminal<CrosstermBackend<Stdout>> = Terminal::new(backend)?;
@@ -132,7 +134,7 @@ where
                         capture.finish();
                     }
                 } else if key.kind == KeyEventKind::Press {
-                    match dictation::Dictation::start(&mut state) {
+                    match dictation::Dictation::start(&mut state, &reaper) {
                         Ok(capture) => dictation = Some(capture),
                         Err(error) => state.status_message = Some(error),
                     }
