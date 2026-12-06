@@ -103,6 +103,10 @@ pub fn procedural_icon(db: &VaporStore, seed: String) -> Result<Value, String> {
 }
 
 fn invoke(db: &VaporStore, action: RenderAction) -> Result<Value, String> {
+    let background = matches!(
+        &action,
+        RenderAction::Name { .. } | RenderAction::Icon { .. }
+    );
     let scopes: Vec<&str> = match &action {
         RenderAction::Icon { .. } => vec![],
         RenderAction::Name { .. } => vec!["name_task"],
@@ -129,8 +133,16 @@ fn invoke(db: &VaporStore, action: RenderAction) -> Result<Value, String> {
     let stdout = tokio::runtime::Handle::try_current()
         .map_err(|e| e.to_string())?
         .block_on(async {
-            static HOSTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-            let _permit = HOSTS.try_acquire().map_err(|_| "plugin hosts busy")?;
+            static UI_HOSTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+            static BACKGROUND_HOSTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+            let _permit = if background {
+                tokio::time::timeout(Duration::from_secs(5), BACKGROUND_HOSTS.acquire())
+                    .await
+                    .map_err(|_| "background plugin queue busy")?
+                    .map_err(|_| "background plugin queue closed")?
+            } else {
+                UI_HOSTS.try_acquire().map_err(|_| "plugin hosts busy")?
+            };
             run_helper(None, &input, Duration::from_secs(3), LOCAL_SOURCES.get()).await
         })?;
     serde_json::from_str(&stdout).map_err(|e| e.to_string())

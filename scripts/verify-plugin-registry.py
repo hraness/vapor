@@ -11,8 +11,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 REGISTRY = ROOT / "registry"
 PLUGINS = {
-    "@vapor/bonsai-namer": ("bonsai-namer.ts", ["name_task", "session.row.leading_visual"], ["session-art"], ["session-art"]),
-    "@vapor/forum": ("forum-plugin.ts", ["workspace.pages"], [], []),
+    "@vapor/bonsai-namer": ("bonsai-namer.ts", ["name_task", "session.row.leading_visual"], ["session-art"], ["session-art"], ["llm.local", "image.icon"]),
+    "@vapor/forum": ("forum-plugin.ts", ["workspace.pages"], [], [], []),
 }
 
 def json_bytes(value):
@@ -52,7 +52,7 @@ def validate_index(registry, key):
                     "-rawin", "-in", workspace/"signed", "-sigfile", workspace/"signature")
         if {p[0] for p in seen} != set(PLUGINS): raise ValueError("missing first-party plugin")
 
-def sign_registry(registry, key, version, signing_key, source_dir):
+def sign_registry(registry, key, version, signing_key, source_dir, selected):
     if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)",version):
         raise ValueError("expected stable version")
     pub = openssl("pkey", "-in", signing_key, "-pubout", "-outform", "DER")
@@ -60,9 +60,10 @@ def sign_registry(registry, key, version, signing_key, source_dir):
     index_path = registry / "index.json"
     index = json.loads(index_path.read_text()) if index_path.exists() else {"schema":1,"packages":[]}
     with tempfile.TemporaryDirectory() as tmp:
-        for identifier, (filename, slots, reads, writes) in PLUGINS.items():
+        for identifier, (filename, slots, reads, writes, ml) in PLUGINS.items():
+            if selected and identifier != selected: continue
             bundle = {"id":identifier, "version":version,
-                      "permissions":{"storage":False,"facets_read":reads,"facets_write":writes,"ml":[],"network":[],"ui_slots":slots},
+                      "permissions":{"storage":False,"facets_read":reads,"facets_write":writes,"ml":ml,"network":[],"ui_slots":slots},
                       "source":(source_dir / filename).read_text()}
             msg = Path(tmp)/"signed"
             msg.write_bytes(message(bundle))
@@ -82,13 +83,14 @@ if __name__ == "__main__":
     parser=argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--sign", metavar="PRIVATE_KEY", type=Path)
     parser.add_argument("--version")
+    parser.add_argument("--package", choices=sorted(PLUGINS))
     parser.add_argument("--source-dir", type=Path, default=ROOT/"crates/vapor-app-core/plugins")
     parser.add_argument("--previous", type=Path, help="Previously reviewed index for immutability checks")
     args=parser.parse_args()
     key=(REGISTRY/"publisher.pub").read_text().strip()
     if args.sign:
         if not args.version: parser.error("--sign requires --version")
-        sign_registry(REGISTRY,key,args.version,args.sign,args.source_dir)
+        sign_registry(REGISTRY,key,args.version,args.sign,args.source_dir,args.package)
     validate_index(REGISTRY,key)
     if args.previous and args.previous.is_file():
         current = json.loads((REGISTRY / "index.json").read_text())["packages"]

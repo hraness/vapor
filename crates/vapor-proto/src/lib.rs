@@ -684,6 +684,12 @@ pub fn valid_workspace_page_id(id: &str) -> bool {
 /// Structured output accepted from a `name_task` capability plugin or embedded TS plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NameTaskOutput {
+    /// Requests a local text model title when the invoking device grants llm.local.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_local_title: bool,
+    /// Requests a stored 128px icon from the device's image.icon provider.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_local_icon: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
