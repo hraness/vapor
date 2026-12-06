@@ -149,6 +149,15 @@ fn icon_digest(value: &serde_json::Value) -> Option<&str> {
 const MAX_PUSH: usize = 1024 * 1024;
 
 fn make_push(db: &VaporStore, device: &str, cursor: i64) -> Result<SyncPushRequest, String> {
+    pack_push(db, device, cursor, db.pending_outbox_ops(40)?)
+}
+
+fn pack_push(
+    db: &VaporStore,
+    device: &str,
+    cursor: i64,
+    candidates: Vec<vapor_proto::SyncOp>,
+) -> Result<SyncPushRequest, String> {
     let mut request = SyncPushRequest {
         device_id: device.into(),
         watermark_seq: cursor,
@@ -157,7 +166,7 @@ fn make_push(db: &VaporStore, device: &str, cursor: i64) -> Result<SyncPushReque
     let mut bytes = serde_json::to_vec(&request)
         .map_err(|e| e.to_string())?
         .len();
-    for mut op in db.pending_outbox_ops(40)? {
+    for mut op in candidates {
         if !vapor_store::sync_blobs::externalize(db, &mut op, DaemonState::now_secs())? {
             db.defer_oversize_op(op.local_seq)?;
             continue;
@@ -364,12 +373,22 @@ mod tests {
     #[test]
     fn pack_actual_bytes_and_externalize_large_fields() {
         let db = VaporStore::open_in_memory("pack").unwrap();
-        let part = "x".repeat(7800);
-        for i in 0..40 {
-            db.forum_post(&part, None, &part, &part, &format!("{part}{i}"), 1)
+        // Populate ordinary SQLite/outbox rows, then exercise the byte packer with synthetic
+        // transport-sized envelopes. Full-text indexing is covered by the store suite.
+        for i in 0..20 {
+            db.forum_post("p", None, "topic", "author", &i.to_string(), 1)
                 .unwrap();
         }
-        let req = make_push(&db, "test", 0).unwrap();
+        let mut ops = db.pending_outbox_ops(40).unwrap();
+        assert_eq!(ops.len(), 40);
+        let part = json!("x".repeat(7800));
+        for op in &mut ops {
+            for field in ["project", "body", "summary", "title"] {
+                op.envelope[field] = part.clone();
+                op.changed_cols.insert(field.into(), part.clone());
+            }
+        }
+        let req = pack_push(&db, "test", 0, ops).unwrap();
         assert!(serde_json::to_vec(&req).unwrap().len() <= MAX_PUSH);
         assert!(!req.ops.is_empty() && req.ops.len() < 40);
         db.ack_pushed_ops(req.ops.last().unwrap().local_seq)

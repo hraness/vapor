@@ -74,9 +74,11 @@ pub fn scrub_secrets(value: &mut Value) -> usize {
             let mut count = 0;
             map.retain(|key, value| {
                 let lower = key.to_ascii_lowercase();
-                let private = SENSITIVE_FIELD_NAMES
-                    .iter()
-                    .any(|field| lower == *field || lower.ends_with(&format!("_{field}")));
+                let private = SENSITIVE_FIELD_NAMES.iter().any(|field| {
+                    lower
+                        .strip_suffix(field)
+                        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('_'))
+                });
                 if private {
                     count += 1;
                 } else {
@@ -105,6 +107,15 @@ pub fn scrub_secrets(value: &mut Value) -> usize {
 pub fn scrub_text_secrets(input: &str) -> (String, usize) {
     if input.contains("PRIVATE KEY-----") {
         return (REDACTED.into(), 1);
+    }
+    // Ordinary prose and artifact payloads take the optimized substring search path.
+    // Keep the same candidate list as the full recognizer below.
+    if !["Bearer ", "bearer ", "eyJ"]
+        .iter()
+        .chain(TOKEN_PREFIXES)
+        .any(|p| input.contains(p))
+    {
+        return (input.to_owned(), 0);
     }
     let mut out = String::with_capacity(input.len());
     let mut hits = 0usize;
@@ -157,6 +168,9 @@ pub fn scrub_text_secrets(input: &str) -> (String, usize) {
 }
 
 fn scrub_local_paths(input: &str) -> (String, usize) {
+    if !input.contains("/Users/") && !input.contains("/home/") && !input.contains(r":\Users\") {
+        return (input.to_owned(), 0);
+    }
     let mut out = String::with_capacity(input.len());
     let mut hits = 0;
     let mut i = 0;

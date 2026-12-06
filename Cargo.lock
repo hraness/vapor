@@ -2892,18 +2892,14 @@ version = "0.6.0"
 dependencies = [
  "libc",
  "portable-pty",
- "rustls",
- "rustls-pki-types",
  "serde",
  "serde_json",
  "tokio",
- "tokio-rustls",
  "vapor-core",
  "vapor-proto",
  "vapor-providers",
  "vapor-tui",
  "vapor-vt",
- "webpki-roots 0.26.11",
 ]
 
 [[package]]
