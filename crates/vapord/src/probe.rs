@@ -305,7 +305,7 @@ async fn verify_claude_reset_offer(
     let profile = account.id.0.clone();
     let expected_email = account_email_hint(account).map(str::to_string);
 
-    let outcome = tokio::task::spawn_blocking(move || {
+    let outcome = crate::blocking::run(move || {
         check_claude_reset_via_browser(
             &browser_url,
             browser_token.as_deref(),
