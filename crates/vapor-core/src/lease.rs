@@ -462,6 +462,7 @@ mod tests {
 
     fn make_account(id: &str, provider: ProviderKind) -> AccountRecord {
         AccountRecord {
+            facets: Default::default(),
             id: AccountId(id.to_string()),
             label: id.to_string(),
             provider,

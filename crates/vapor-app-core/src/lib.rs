@@ -614,6 +614,8 @@ mod tests {
         // Worktree folding
         core.set_projects(vec![
             ProjectInfo {
+                facets: Default::default(),
+                facet_id: String::new(),
                 name: "vapor".into(),
                 path: "/src/vapor".into(),
                 active_rex_session: true,
@@ -621,6 +623,8 @@ mod tests {
                 worktree_of: None,
             },
             ProjectInfo {
+                facets: Default::default(),
+                facet_id: String::new(),
                 name: "vapor-wt-1".into(),
                 path: "/work/vapor-wt-1".into(),
                 active_rex_session: false,

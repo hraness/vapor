@@ -7,6 +7,7 @@
 //! - First-party `@vapor/forum` (`plugin_forum__*`) engine & `prime(project, max_tokens)`,
 //! - `_vapor_plugins` registry with Ed25519 verification & permission-diff gating.
 
+pub mod facets;
 mod forum_merge;
 pub mod hlc;
 mod offers;
@@ -210,6 +211,15 @@ CREATE TRIGGER IF NOT EXISTS trg_sync_clear_deferred AFTER DELETE ON _vapor_outb
 BEGIN
     DELETE FROM _vapor_sync_deferred WHERE local_seq=OLD.local_seq;
 END;
+
+CREATE INDEX IF NOT EXISTS idx_legacy_record_facets_seq ON _vapor_sync_envelopes(server_seq)
+WHERE namespace='core' AND table_name='core_record_facets';
+
+CREATE TABLE IF NOT EXISTS core_record_facets (
+    kind TEXT NOT NULL, entity_id TEXT NOT NULL, namespace TEXT NOT NULL,
+    value_json TEXT, hlc TEXT NOT NULL,
+    PRIMARY KEY(kind,entity_id,namespace)
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS core_tasks (
     id TEXT PRIMARY KEY,
@@ -505,6 +515,7 @@ impl VaporStore {
     fn from_conn(conn: SqliteConn, device_id: &str) -> Result<Self, String> {
         conn.exec_batch(SCHEMA_SQL)?;
         conn.exec_batch(include_str!("forum_clocks.sql"))?;
+        facets::restore_older_client_records(&conn)?;
         let fts5_enabled = conn.exec_batch(FTS5_SQL).is_ok();
         Ok(Self {
             inner: Arc::new(Mutex::new(StoreInner {
@@ -1272,6 +1283,7 @@ impl VaporStore {
             let post_id = format!("post-{}", hlc_post.as_str());
             let (clean_body, _) = scrub_text_secrets(body);
             let post = ForumPost {
+                facets: Default::default(),
                 id: post_id,
                 thread_id: thread.id.clone(),
                 project: thread.project.clone(),
@@ -1636,9 +1648,10 @@ impl VaporStore {
                 &[SqlVal::from(project)],
             )?
         };
-        let posts: Vec<ForumPost> = post_rows
+        let mut posts: Vec<ForumPost> = post_rows
             .into_iter()
             .map(|r| ForumPost {
+                facets: Default::default(),
                 id: r.get_string(0),
                 thread_id: r.get_string(1),
                 project: r.get_string(2),
@@ -1647,6 +1660,11 @@ impl VaporStore {
                 created_at_secs: r.get_u64(5),
             })
             .collect();
+
+        let mut facets = facets::read_many(&guard.conn, "forum_post", posts.iter().map(|p| &p.id))?;
+        for post in &mut posts {
+            post.facets = facets.remove(&post.id).unwrap_or_default();
+        }
 
         let task_rows = if filter_all {
             guard.conn.query(
@@ -2221,6 +2239,9 @@ fn apply_change(
     } else {
         ch
     };
+    if ch.namespace == "core" && ch.table == "core_record_facets" {
+        return facets::apply(conn, ch, report);
+    }
     let known_forum = ch.namespace == "plugin:forum"
         && matches!(
             ch.table.as_str(),

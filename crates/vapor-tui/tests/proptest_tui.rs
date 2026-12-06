@@ -143,6 +143,7 @@ fn arb_account() -> impl Strategy<Value = AccountRecord> {
                 active_frontier_sessions,
                 supports_images,
             )| AccountRecord {
+                facets: Default::default(),
                 id: AccountId(format!("acc-{id_num}")),
                 label,
                 provider,
@@ -219,6 +220,7 @@ fn build_sized_snapshot(num_accounts: usize, num_leases: usize, reset_mask: u32)
 
     let accounts = (0..num_accounts)
         .map(|i| AccountRecord {
+            facets: Default::default(),
             id: AccountId(format!("acc-{i}")),
             label: format!("account-{i}"),
             provider: providers[i % providers.len()],

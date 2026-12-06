@@ -693,6 +693,7 @@ mod tests {
 
     fn sample_account(id: &str, label: &str, provider: ProviderKind) -> AccountRecord {
         AccountRecord {
+            facets: Default::default(),
             id: AccountId(id.to_string()),
             label: label.to_string(),
             provider,

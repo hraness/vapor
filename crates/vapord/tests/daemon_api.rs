@@ -38,6 +38,7 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 
 fn make_account(id: &str, provider: ProviderKind) -> AccountRecord {
     AccountRecord {
+        facets: Default::default(),
         id: AccountId(id.to_string()),
         label: id.to_string(),
         provider,
@@ -3203,4 +3204,124 @@ async fn slow_unpin_cannot_overwrite_a_title_pinned_while_namer_ran() {
     assert!(final_task.title_pinned);
 
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn entity_facets_routes_project_account_and_immutable_forum_posts() {
+    let home = unique_temp_dir("entity-facets");
+    std::fs::create_dir_all(home.join("src/work/.git")).unwrap();
+    let state = DaemonState::new(RoutingPolicy::default(), None, None)
+        .with_home_dir(home.clone())
+        .with_host_id(HostId("facet-host".into()))
+        .with_rex_client(Arc::new(MockRexClient::new()));
+    let mut account = make_account("test-account", ProviderKind::Codex);
+    account.config_dir = Some("/private/account/config".into());
+    // Older wire records can be enrolled and read without a facet map.
+    let legacy_account = serde_json::to_string(&account).unwrap();
+    assert!(!legacy_account.contains("facets"));
+    state
+        .upsert_account(serde_json::from_str(&legacy_account).unwrap())
+        .await
+        .unwrap();
+    let db = state.vapor_store().unwrap();
+    let (_, post) = db
+        .forum_post("work", None, "Title", "synthetic", "original", 1)
+        .unwrap();
+    let legacy_post:vapor_proto::ForumPost=serde_json::from_value(serde_json::json!({
+        "id":"old", "thread_id":"t", "project":"work", "author":"a","body":"legacy","created_at_secs":1
+    })).unwrap();
+    assert!(legacy_post.facets.is_empty());
+    let legacy_project: ProjectInfo = serde_json::from_value(serde_json::json!({
+        "name":"work","path":"/src/work","active_rex_session":false
+    }))
+    .unwrap();
+    assert!(legacy_project.facets.is_empty() && legacy_project.facet_id.is_empty());
+    let project = state.list_projects().await.remove(0);
+    let (addr, server) = spawn_test_server(state.clone()).await;
+    let url = |kind: &str, id: &str| format!("/v1/facets/{kind}/{id}?namespace=example%2Fcolor");
+    for (kind, id) in [
+        ("project", project.facet_id.as_str()),
+        ("forum_post", post.id.as_str()),
+        ("account", "test-account"),
+    ] {
+        let uri = url(kind, id);
+        assert_eq!(
+            http_request(addr, "PATCH", &uri, Some(r#"{"value":"purple"}"#))
+                .await
+                .0,
+            204
+        );
+        let (status, body) = http_request(addr, "GET", &uri, None).await;
+        assert_eq!(status, 200);
+        assert_eq!(body, "\"purple\"");
+        assert_eq!(
+            http_request(addr, "GET", &uri.replace("color", "unrelated"), None)
+                .await
+                .0,
+            404
+        );
+        assert_eq!(
+            http_request(
+                addr,
+                "PATCH",
+                &uri,
+                Some(r#"{"value":"blue","namespace":"neighbor"}"#)
+            )
+            .await
+            .0,
+            422
+        );
+    }
+    assert_eq!(
+        state.snapshot().await.accounts[0].facets["example/color"],
+        "purple"
+    );
+    assert_eq!(
+        state.list_projects().await[0].facets["example/color"],
+        "purple"
+    );
+    let visible = db.forum_snapshot("work").unwrap().posts.remove(0);
+    assert_eq!(visible.facets["example/color"], "purple");
+    assert_eq!(visible.body, "original");
+    assert!(
+        !serde_json::to_string(&db.pending_outbox_ops(10).unwrap())
+            .unwrap()
+            .contains("/private/account/config")
+    );
+    assert_eq!(
+        http_request(
+            addr,
+            "PATCH",
+            &url("account", "test-account"),
+            Some(r#"{"value":{"credentials":"private"}}"#)
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        http_request(
+            addr,
+            "PATCH",
+            &(url("account", "test-account") + "&host_id=wrong"),
+            Some(r#"{"value":null}"#)
+        )
+        .await
+        .0,
+        404
+    );
+    assert_eq!(
+        http_request(
+            addr,
+            "PATCH",
+            &url("account", "test-account"),
+            Some(r#"{"value":null}"#)
+        )
+        .await
+        .0,
+        204
+    );
+    assert!(state.snapshot().await.accounts[0].facets.is_empty());
+    server.abort();
+    std::fs::remove_dir_all(home).unwrap();
 }

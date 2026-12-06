@@ -100,6 +100,7 @@ mod unix_e2e {
 
     fn make_claude_account(id: &str, label: &str, config_dir: &Path) -> AccountRecord {
         AccountRecord {
+            facets: Default::default(),
             id: AccountId(id.to_string()),
             label: label.to_string(),
             provider: ProviderKind::Claude,
