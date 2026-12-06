@@ -2,7 +2,7 @@
 // qualification, authentication, quota and process custody. Never read native auth files.
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, realpathSync, readFileSync, statSync } from "node:fs";
+import { existsSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
 
@@ -21,8 +21,6 @@ const reasons = new Set([
   "ready",
 ]);
 const report = (value) => process.stdout.write(JSON.stringify(value));
-const configPath = join(home, ".config/diocles/config.json");
-const load = (path) => JSON.parse(readFileSync(path, "utf8"));
 const sha = (s) => typeof s === "string" && /^[a-f0-9]{64}$/.test(s);
 function trusted(entry) {
   const path = realpathSync(entry),
@@ -35,9 +33,38 @@ function trusted(entry) {
     denied("unavailable");
   return path;
 }
+const bindingFields = [
+  "id", "profileKey", "accountKey", "lockDir", "home", "sqliteHome", "controlHome",
+  "controlSqliteHome", "cwd", "executable", "version",
+];
+const sameBinding = (a, b) => bindingFields.every((field) => a[field] === b[field]);
 const noop = () => {};
 async function run() {
-  const cfg = load(configPath);
+  const bin = [
+    join(home, ".local/bin/oh"),
+    join(home, ".local/bin/diocles"),
+    "/opt/homebrew/bin/oh",
+    "/opt/homebrew/bin/diocles",
+    "/usr/local/bin/oh",
+    "/usr/local/bin/diocles",
+    "/usr/bin/oh",
+    "/usr/bin/diocles",
+  ].find(existsSync);
+  if (!bin) denied("unavailable");
+  const root = join(dirname(dirname(trusted(bin))), "src");
+  const module = (name) =>
+    import(pathToFileURL(trusted(join(root, name + ".mjs"))));
+  // Diocles chooses the current OH authority, including on hosts that still
+  // retain a separate legacy copy. Pin its choice across this admission.
+  const manager = await module("config");
+  const configPath = manager.configPath();
+  if (![join(home, ".config/oh/config.json"), join(home, ".config/diocles/config.json")].includes(configPath))
+    denied("unavailable");
+  const load = () => {
+    if (manager.configPath() !== configPath) denied("unavailable");
+    return manager.loadConfig(configPath);
+  };
+  const cfg = await load();
   if (
     cfg.localCodex?.enabled !== true ||
     cfg.device?.id !== cfg.localCodex.authorityDeviceId
@@ -45,16 +72,6 @@ async function run() {
     if (op === "inventory") return report([]);
     denied("unavailable");
   }
-  const bin = [
-    join(home, ".local/bin/diocles"),
-    "/opt/homebrew/bin/diocles",
-    "/usr/local/bin/diocles",
-    "/usr/bin/diocles",
-  ].find(existsSync);
-  if (!bin) denied("unavailable");
-  const root = join(dirname(dirname(trusted(bin))), "src");
-  const module = (name) =>
-    import(pathToFileURL(trusted(join(root, name + ".mjs"))));
   const [profiles, policy, capacity, sessions, files] = await Promise.all(
     [
       "codex-profiles",
@@ -108,6 +125,22 @@ async function run() {
   if (i < 0 || !sha(key)) denied("unavailable");
   const p = cfg.localCodex.profiles[i],
     row = records[i];
+  const loadSeat = async () => {
+    const current = await load();
+    if (current.localCodex?.enabled !== true || current.device?.id !== cfg.device.id ||
+        current.localCodex.authorityDeviceId !== cfg.device.id || current.stateDir !== cfg.stateDir ||
+        !current.localCodex.profiles.some((seat) => seat.id === p.id && seat.email === p.email))
+      denied("unavailable");
+    if (!policy.accountAllowedHere(current, "codex", p.id)) denied("other_machine");
+    return current;
+  };
+  const revision = () => {
+    const st = statSync(configPath, { bigint: true });
+    return [st.dev, st.ino, st.ctimeNs, st.size].join("/");
+  };
+  const unchanged = (version) => {
+    if (manager.configPath() !== configPath || revision() !== version) denied("unavailable");
+  };
   if (op === "qualify") {
     if (row.reason === "qualification_expired") {
       const proof = await profiles.qualifyCodexProfile({
@@ -127,6 +160,10 @@ async function run() {
   if (op === "observe") {
     const none = { reason: row.reason, usage: null, subject: null, plan: null };
     if (!row.ready && !["quota_limited", "reserve_held"].includes(row.reason)) return report(none);
+    const profile = await profiles.resolveCodexProfile({
+      config: await loadSeat(),
+      id: p.id,
+    });
     const result = await profiles.withQualifiedClient(
       { config: cfg, id: p.id },
       async (client, identity, status) => {
@@ -207,26 +244,23 @@ async function run() {
     if (result.state !== "collected")
       return report({ ...none, reason: "unavailable" });
     const { quota, ...observation } = result.result;
-    const profile = await profiles.resolveCodexProfile({
-      config: cfg,
-      id: p.id,
-    });
     await sessions.managedProfileLock(profile, async () => {
-      const latest = await profiles.resolveCodexProfile({
-        config: cfg,
-        id: p.id,
-      });
-      if (latest.accountKey !== row.identity) denied("unavailable");
+      const version = revision();
+      const latest = await profiles.resolveCodexProfile({config: await loadSeat(), id: p.id});
+      if (!sameBinding(latest, profile) || latest.profileKey !== key || latest.accountKey !== row.identity)
+        denied("unavailable");
       const file = join(profile.lockDir, "runtime-state.json");
       const ledger = (await files.readJSON(file, { optional: true })) ?? {
         version: 1,
       };
+      unchanged(version);
       if (
         ledger.version === 1 &&
         !ledger.uncertain &&
         capacity.applyCodexQuota(ledger, quota, Date.now())
       )
         await files.writePrivate(file, ledger);
+      unchanged(version);
     });
     return report(observation);
   }
@@ -256,20 +290,13 @@ async function run() {
     await sessions.managedProfileLock(
       bound,
       async () => {
-        const latest = load(configPath);
-        if (
-          !latest.localCodex?.enabled ||
-          latest.device?.id !== cfg.device.id ||
-          latest.localCodex.authorityDeviceId !== cfg.device.id ||
-          !policy.accountAllowedHere(latest, "codex", p.id)
-        )
-          denied("other_machine");
+        const latest = await loadSeat();
         const profile = await profiles.resolveCodexProfile({
           config: latest,
           id: p.id,
           settle: true,
         });
-        if (profile.profileKey !== key || profile.accountKey !== row.identity)
+        if (!sameBinding(profile, bound) || profile.profileKey !== key || profile.accountKey !== row.identity)
           denied("unavailable");
         const current = await sessions.managedSessions(profile);
         if (current.open.length) denied("needs_reconciliation");
@@ -297,28 +324,6 @@ async function run() {
             .quotaLimited
         )
           denied("quota_limited");
-        const currentPolicy = load(configPath);
-        if (
-          currentPolicy.localCodex?.enabled !== true ||
-          currentPolicy.device?.id !== cfg.device.id ||
-          currentPolicy.localCodex.authorityDeviceId !== cfg.device.id ||
-          !currentPolicy.localCodex.profiles.some((seat) => seat.id === p.id && seat.email === p.email)
-        ) denied("unavailable");
-        if (!policy.accountAllowedHere(currentPolicy, "codex", p.id))
-          denied("other_machine");
-        if (currentPolicy.reserveLastAccount === true) {
-          const family = await capacity.localCodexCapacity(currentPolicy, Date.now(), {
-            refresh: false,
-            reserveOnly: true,
-            // The selected work folder was qualified and authenticated under our
-            // lock above. Counting that lock as another busy member would hold
-            // the reserve a seat early. Diocles still checks every native ledger.
-            inspect: (request) => request.id === p.id
-              ? { ...profile, qualified: true, blocked: false, busy: false }
-              : profiles.inspectCodexProfileQualification(request),
-          });
-          if (!family || family.holdBack !== false) denied("reserve_held");
-        }
         if (canceled) denied("unavailable");
         runningProfile = profile;
         const sessionId = randomUUID(),
@@ -350,6 +355,27 @@ async function run() {
           pid: child.pid,
           pgid: child.pid,
         });
+        // The foreground helper is still waiting on fd 3. Rebind after the last
+        // durable custody write, then authorize only that specific child.
+        const version = revision();
+        const currentPolicy = await loadSeat();
+        const finalProfile = await profiles.resolveCodexProfile({ config: currentPolicy, id: p.id });
+        if (!sameBinding(finalProfile, profile))
+          denied("unavailable");
+        if (currentPolicy.reserveLastAccount === true) {
+          const family = await capacity.localCodexCapacity(currentPolicy, Date.now(), {
+            refresh: false,
+            reserveOnly: true,
+            // The selected work folder was qualified and authenticated under our
+            // lock above. Counting that lock as another busy member would hold
+            // the reserve a seat early. Diocles still checks every native ledger.
+            inspect: (request) => request.id === p.id
+              ? { ...profile, qualified: true, blocked: false, busy: false }
+              : profiles.inspectCodexProfileQualification(request),
+          });
+          if (!family || family.holdBack !== false) denied("reserve_held");
+        }
+        unchanged(version);
         if (canceled) denied("unavailable");
         child.stdio[3].on("error", noop);
         child.stdio[3].end("G");

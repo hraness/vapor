@@ -35,10 +35,6 @@ pub fn valid_key(key: &str) -> bool {
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
 }
 
-fn home_config(home: &Path) -> PathBuf {
-    home.join(".config/diocles/config.json")
-}
-
 /// Old/manual enrollments must not turn a managed, personal or control home into a raw launch.
 pub fn owns_profile(_home: &Path, path: &Path) -> bool {
     fn reserved(path: &Path) -> bool {
@@ -89,6 +85,7 @@ fn read_output(home: &Path, op: &str, key: Option<&str>) -> io::Result<Vec<u8>> 
         .args(arguments(home, op))
         .args(key)
         .current_dir(std::env::temp_dir())
+        .env("HOME", home)
         .env_remove("NODE_OPTIONS")
         .env_remove("NODE_PATH")
         .stdin(Stdio::null())
@@ -145,7 +142,9 @@ fn read<T: serde::de::DeserializeOwned>(home: &Path, op: &str, key: Option<&str>
 }
 
 pub fn inventory(home: &Path) -> io::Result<Vec<ManagedCodexSeat>> {
-    if !home_config(home).is_file() {
+    if !home.join(".config/oh/config.json").is_file()
+        && !home.join(".config/diocles/config.json").is_file()
+    {
         return Ok(vec![]);
     }
     let rows: Vec<ManagedCodexSeat> = read(home, "inventory", None)?;
