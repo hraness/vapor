@@ -324,7 +324,14 @@ async fn state_persistence_round_trip() {
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(entries, vec!["pool.json"]);
+    assert!(entries.iter().any(|file| file == "vapor.db"));
+    assert!(
+        entries.iter().all(|file| matches!(
+            file.as_str(),
+            "pool.json" | "vapor.db" | "vapor.db-shm" | "vapor.db-wal"
+        )),
+        "unexpected state files: {entries:?}"
+    );
 
     // Reload a fresh DaemonState from pool.json and verify account is restored.
     let reloaded =
@@ -1510,8 +1517,8 @@ async fn dispatch_attach_focus_events_dismiss_and_projects_lifecycle() {
         http_request(addr, "GET", &format!("/v1/tasks/{}", resp1.task.id), None).await;
     assert_eq!(status, 404);
 
-    // 10. Verify tasks.json persistence round-trip beside pool.json.
-    assert!(dir.join("tasks.json").is_file());
+    // 10. Verify SQLite persistence round-trip beside pool.json.
+    assert!(dir.join("vapor.db").is_file());
     let reloaded =
         DaemonState::load_or_new(RoutingPolicy::default(), Some(state_path), None).unwrap();
     assert_eq!(reloaded.list_tasks().len(), 2);

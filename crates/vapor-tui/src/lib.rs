@@ -3,6 +3,7 @@
 pub mod app;
 pub mod graphics;
 pub mod ui;
+mod workspace;
 
 use std::io::{self, Stdout, Write};
 use std::time::{Duration, Instant};
@@ -90,11 +91,13 @@ where
         config.rex_summary,
         config.daemon_label,
     );
+    on_tick_or_action(None, &mut state);
+    state.workspace = vapor_app_core::WorkspaceTab::Sessions;
     let mut last_refresh = Instant::now();
-    let mut kitty_active = false;
+    let mut kitty_overlay = None;
 
     while !state.should_quit {
-        render_synchronized_frame(&mut terminal, &state, &mut kitty_active)?;
+        render_synchronized_frame(&mut terminal, &state, &mut kitty_overlay)?;
 
         if event::poll(config.tick_rate)?
             && let Event::Key(key) = event::read()?
@@ -102,13 +105,27 @@ where
         {
             if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
                 state.should_quit = true;
-            } else if let Some(action) = state.handle_key(key.code) {
+            } else if let Some(action) = state.handle_modified_key(key.code, key.modifiers) {
                 on_tick_or_action(Some(action), &mut state);
             }
         }
 
         if !state.should_quit && last_refresh.elapsed() >= config.refresh_interval {
             on_tick_or_action(None, &mut state);
+            let size = terminal.size()?;
+            let area = ratatui::layout::Rect::new(0, 0, size.width, size.height);
+            let ids = workspace::visible_rows(&state, area)
+                .into_iter()
+                .take(128)
+                .map(|(_, _, r)| r.task.id.clone())
+                .collect::<Vec<_>>();
+            if !ids.is_empty() {
+                on_tick_or_action(Some(TuiAction::LoadVisuals(ids)), &mut state);
+            }
+            let icons = state.missing_icons(area);
+            if !icons.is_empty() {
+                on_tick_or_action(Some(TuiAction::LoadIcons(icons)), &mut state);
+            }
             last_refresh = Instant::now();
         }
     }
@@ -119,7 +136,7 @@ where
 fn render_synchronized_frame(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     state: &TuiState,
-    kitty_active: &mut bool,
+    previous: &mut Option<String>,
 ) -> io::Result<()> {
     terminal
         .backend_mut()
@@ -131,14 +148,17 @@ fn render_synchronized_frame(
         ui::draw_frame(frame, state);
     })?;
 
-    if let Some(overlay) = ui::render_kitty_overlay(state, frame_area) {
-        terminal.backend_mut().write_all(overlay.as_bytes())?;
-        *kitty_active = true;
-    } else if *kitty_active {
-        terminal
-            .backend_mut()
-            .write_all(graphics::encode_kitty_delete_all().as_bytes())?;
-        *kitty_active = false;
+    let overlay = ui::render_kitty_overlay(state, frame_area);
+    if overlay != *previous {
+        if previous.is_some() {
+            terminal
+                .backend_mut()
+                .write_all(graphics::encode_kitty_delete_all().as_bytes())?;
+        }
+        if let Some(commands) = &overlay {
+            terminal.backend_mut().write_all(commands.as_bytes())?;
+        }
+        *previous = overlay;
     }
 
     terminal

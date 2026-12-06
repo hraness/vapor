@@ -1,52 +1,62 @@
-//! In-memory and atomic-JSON-backed `TaskStore` for dispatched Rex tasks.
+//! SQLite-backed `TaskStore` for dispatched Rex tasks.
 
-use std::collections::BTreeMap;
-use std::io::{self, Write};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use vapor_store::VaporStore;
 
 use vapor_proto::{
     AdoptSessionRequest, AttachTaskRequest, HostId, ModelTier, PoolEvent, SessionActivity,
     SessionId, TaskOrigin, TaskRecord, TaskState,
 };
 
-/// Maximum number of recent tasks retained in memory and persisted to `tasks.json`.
-pub const MAX_RETAINED_TASKS: usize = 100;
-
-static TASK_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
 /// Tracks dispatched Rex tasks and updates their lifecycle from `PoolEvent`s.
 #[derive(Debug, Default)]
 pub struct TaskStore {
     tasks: BTreeMap<String, TaskRecord>,
+    dirty: BTreeSet<String>,
 }
 
 impl TaskStore {
     /// Creates an empty `TaskStore`.
     pub fn new() -> Self {
-        Self {
-            tasks: BTreeMap::new(),
+        Self::default()
+    }
+
+    pub fn from_database(db: &VaporStore) -> io::Result<Self> {
+        Ok(Self {
+            tasks: db
+                .list_tasks()
+                .map_err(io::Error::other)?
+                .into_iter()
+                .map(|t| (t.id.clone(), t))
+                .collect(),
+            dirty: BTreeSet::new(),
+        })
+    }
+
+    pub fn refresh_synced(&mut self, key: &str, row: Option<TaskRecord>) {
+        match row {
+            Some(row) => {
+                self.tasks.insert(key.into(), row);
+            }
+            None => {
+                self.tasks.remove(key);
+            }
         }
     }
 
-    /// Loads persisted tasks from `path` if present, or returns an empty `TaskStore` on `NotFound`.
-    pub fn load_or_new(path: &Path) -> io::Result<Self> {
-        match std::fs::read(path) {
-            Ok(bytes) => {
-                if bytes.trim_ascii().is_empty() {
-                    return Ok(Self::new());
-                }
-                let records: Vec<TaskRecord> = serde_json::from_slice(&bytes)
-                    .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-                let mut store = Self::new();
-                for record in records {
-                    store.upsert(record);
-                }
-                Ok(store)
+    /// Writes only pending mutations. Unrelated rows inserted by other clients are preserved.
+    pub fn flush(&mut self, db: &VaporStore, now: u64) -> io::Result<()> {
+        while let Some(id) = self.dirty.first().cloned() {
+            match self.tasks.get(&id) {
+                Some(record) => db.upsert_task(record),
+                None => db.remove_task(&id, now).map(|_| ()),
             }
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::new()),
-            Err(err) => Err(err),
+            .map_err(io::Error::other)?;
+            self.dirty.remove(&id);
         }
+        Ok(())
     }
 
     /// Lists all retained tasks ordered by most recently updated first.
@@ -66,10 +76,10 @@ impl TaskStore {
         self.tasks.get(id).cloned()
     }
 
-    /// Inserts or replaces a task, enforcing the `MAX_RETAINED_TASKS` retention cap.
+    /// Inserts or replaces a task, and marks it for persistence.
     pub fn upsert(&mut self, task: TaskRecord) {
+        self.dirty.insert(task.id.clone());
         self.tasks.insert(task.id.clone(), task);
-        self.enforce_retention_cap();
     }
 
     /// Attaches a live PTY process/session/account to an existing task. The wrapper's
@@ -106,6 +116,7 @@ impl TaskStore {
             task.headline = format!("Running on {}", req.account_id.0);
         }
         task.updated_at_secs = now_secs;
+        self.dirty.insert(task.id.clone());
         Some(task.clone())
     }
 
@@ -140,6 +151,7 @@ impl TaskStore {
                 task.rex_block = Some(block);
             }
             task.updated_at_secs = now_secs;
+            self.dirty.insert(task.id.clone());
             return task.clone();
         }
 
@@ -171,6 +183,7 @@ impl TaskStore {
             attention: None,
             origin: TaskOrigin::Terminal,
             title_pinned: false,
+            facets: BTreeMap::new(),
         };
         self.upsert(task.clone());
         task
@@ -193,6 +206,7 @@ impl TaskStore {
         task.attention = None;
         task.headline = "Session ended unexpectedly".to_string();
         task.updated_at_secs = now_secs;
+        self.dirty.insert(task.id.clone());
         let task = task.clone();
         if task.origin == TaskOrigin::Terminal {
             self.tasks.remove(&id);
@@ -202,7 +216,11 @@ impl TaskStore {
 
     /// Removes a task by ID, returning `true` if it existed.
     pub fn remove(&mut self, id: &str) -> bool {
-        self.tasks.remove(id).is_some()
+        let removed = self.tasks.remove(id).is_some();
+        if removed {
+            self.dirty.insert(id.to_owned());
+        }
+        removed
     }
 
     /// Applies a `PoolEvent` (`LeaseAcquired`, `SessionStarted`, `LimitHit`, `HandoffCommitted`,
@@ -219,6 +237,7 @@ impl TaskStore {
                 task.provider = lease.provider;
                 task.tier = Some(lease.tier);
                 task.updated_at_secs = lease.acquired_at_secs.max(now_secs);
+                self.dirty.insert(task.id.clone());
                 Some(task.clone())
             }
             PoolEvent::SessionStarted {
@@ -238,6 +257,7 @@ impl TaskStore {
                 task.attention = None;
                 task.headline = format!("Running on {}", account_id.0);
                 task.updated_at_secs = (*started_at_secs).max(now_secs);
+                self.dirty.insert(task.id.clone());
                 Some(task.clone())
             }
             PoolEvent::LimitHit {
@@ -251,6 +271,7 @@ impl TaskStore {
                     .find(|t| t.session_id.as_ref() == Some(session_id))?;
                 task.headline = format!("Switching accounts: {reason}");
                 task.updated_at_secs = now_secs;
+                self.dirty.insert(task.id.clone());
                 Some(task.clone())
             }
             PoolEvent::SessionStatus {
@@ -291,6 +312,7 @@ impl TaskStore {
                 task.attention = attention;
                 task.headline = headline;
                 task.updated_at_secs = now_secs;
+                self.dirty.insert(task.id.clone());
                 Some(task.clone())
             }
             PoolEvent::HandoffCommitted(receipt) => {
@@ -310,6 +332,7 @@ impl TaskStore {
                 task.pid = None;
                 task.headline = format!("Continued on {}", receipt.to_account.0);
                 task.updated_at_secs = receipt.committed_at_secs.max(now_secs);
+                self.dirty.insert(task.id.clone());
                 Some(task.clone())
             }
             PoolEvent::SessionEnded {
@@ -329,92 +352,12 @@ impl TaskStore {
                 task.attention = None;
                 task.headline = format!("Exited with status {exit_code}");
                 task.updated_at_secs = now_secs;
+                self.dirty.insert(task.id.clone());
                 Some(task.clone())
             }
             _ => None,
         }
     }
-
-    fn enforce_retention_cap(&mut self) {
-        while self.tasks.len() > MAX_RETAINED_TASKS {
-            // Prefer evicting oldest terminal (Exited/Failed) tasks before active ones.
-            let victim = self
-                .tasks
-                .values()
-                .min_by_key(|t| {
-                    let is_active = !matches!(t.state, TaskState::Exited | TaskState::Failed);
-                    (
-                        is_active,
-                        t.updated_at_secs,
-                        t.created_at_secs,
-                        t.id.clone(),
-                    )
-                })
-                .map(|t| t.id.clone());
-            match victim {
-                Some(id) => {
-                    self.tasks.remove(&id);
-                }
-                None => break,
-            }
-        }
-    }
-}
-
-/// Atomically writes `tasks` as pretty JSON to `path` via temp-file + rename.
-pub fn save_tasks_atomic(path: &Path, tasks: &[TaskRecord]) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-
-    let payload = serde_json::to_vec_pretty(tasks)
-        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("tasks.json");
-    let seq = TASK_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
-    let tmp_path = path.with_file_name(tmp_name);
-
-    let write_res = (|| -> io::Result<()> {
-        #[cfg(unix)]
-        let mut file = {
-            use std::os::unix::fs::OpenOptionsExt;
-            std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp_path)?
-        };
-        #[cfg(not(unix))]
-        let mut file = std::fs::File::create(&tmp_path)?;
-
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
-        }
-
-        file.write_all(&payload)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    if let Err(err) = std::fs::rename(&tmp_path, path) {
-        let _ = std::fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-
-    Ok(())
 }
 
 /// The pid to watch for a registering wrapper: its own, when it says it runs on this
@@ -462,6 +405,7 @@ mod tests {
             attention: None,
             origin: TaskOrigin::Dispatch,
             title_pinned: false,
+            facets: BTreeMap::new(),
         }
     }
 
@@ -853,7 +797,7 @@ mod tests {
     }
 
     #[test]
-    fn enforces_max_100_tasks_evicting_oldest_completed_first() {
+    fn keeps_completed_tasks_after_one_hundred_updates() {
         let mut store = TaskStore::new();
         for i in 0..105u64 {
             let state = if i < 10 {
@@ -863,24 +807,44 @@ mod tests {
             };
             store.upsert(sample_task(&format!("task-{i:03}"), 1000 + i, state));
         }
-        assert_eq!(store.list().len(), MAX_RETAINED_TASKS);
-        assert!(store.get("task-000").is_none());
-        assert!(store.get("task-004").is_none());
+        assert_eq!(store.list().len(), 105);
+        assert!(store.get("task-000").is_some());
+        assert!(store.get("task-004").is_some());
         assert!(store.get("task-005").is_some());
         assert!(store.get("task-104").is_some());
     }
 
     #[cfg(unix)]
     #[test]
-    fn save_tasks_atomic_sets_0600_permissions() {
+    fn legacy_import_preserves_source_and_only_runs_once() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("vapor-tasks-mode-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("tasks.json");
-        save_tasks_atomic(&path, &[sample_task("task-1", 100, TaskState::Launching)])
-            .expect("save_tasks_atomic");
-        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600, "tasks.json should be mode 0600");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = std::env::temp_dir().join(format!("vapor-legacy-import-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("tasks.json");
+        let path = dir.join("vapor.db");
+        let original =
+            serde_json::to_vec(&[sample_task("legacy", 100, TaskState::Launching)]).unwrap();
+        std::fs::write(&source, &original).unwrap();
+        let db = VaporStore::open(&path, "test").unwrap();
+        assert_eq!(db.import_legacy_tasks_json_once(&source).unwrap(), 1);
+        let mut state = TaskStore::from_database(&db).unwrap();
+        assert!(state.remove("legacy"));
+        state.flush(&db, 200).unwrap();
+        drop(db);
+        let db = VaporStore::open(&path, "test").unwrap();
+        assert_eq!(db.import_legacy_tasks_json_once(&source).unwrap(), 0);
+        assert!(
+            TaskStore::from_database(&db)
+                .unwrap()
+                .get("legacy")
+                .is_none()
+        );
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(std::fs::read(source).unwrap(), original);
+        drop(db);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -1,0 +1,37 @@
+[package]
+name = "vapor-app-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+vapor-proto = { workspace = true }
+vapor-core = { workspace = true }
+vapor-store = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+base64 = { workspace = true }
+tiny-skia = { workspace = true }
+
+rquickjs = "0.15"
+wasmi = { version = "0.46", default-features = false, features = ["std"] }
+uniffi = { version = "0.33", default-features = false, features = ["macro-scaffolding"] }
+thiserror = "2"
+oxc_allocator = "0.150"
+oxc_parser = "0.150"
+oxc_span = "0.150"
+oxc_semantic = "0.150"
+oxc_codegen = "0.150"
+oxc_transformer = "0.150"
+
+# QuickJS ships generated headers for desktop targets. Generate bindings against
+# the selected Xcode SDK for both physical iPhones and the iOS Simulator.
+[target.'cfg(target_os = "ios")'.dependencies]
+rquickjs = { version = "0.15", features = ["bindgen"] }
+
+[dev-dependencies]
+proptest = { workspace = true }

@@ -405,6 +405,9 @@ pub struct TaskRecord {
     /// A person chose `title`: automatic renaming leaves it alone until it is unpinned.
     #[serde(default, skip_serializing_if = "is_false")]
     pub title_pinned: bool,
+    /// Open extension facets bag (`namespace -> json`), omitted on the wire when empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub facets: BTreeMap<String, serde_json::Value>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -654,6 +657,653 @@ pub struct AcquireLeaseRequest {
     pub ttl_secs: u64,
 }
 
+/// Structured output accepted from a `name_task` capability plugin or embedded TS plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct NameTaskOutput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub facets: BTreeMap<String, serde_json::Value>,
+}
+
+/// Responsive layout breakpoint shared across `Vapor.app`, `VaporIOS`, and `vapor-tui`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewportClass {
+    Compact,
+    Regular,
+}
+
+impl ViewportClass {
+    /// Classifies logical point width (`< 620pt` -> `Compact`, `>= 620pt` -> `Regular`).
+    #[must_use]
+    pub fn from_width_pt(width_pt: f32) -> Self {
+        if width_pt < 620.0 {
+            Self::Compact
+        } else {
+            Self::Regular
+        }
+    }
+
+    /// Classifies terminal column width (`< 100 cols` -> `Compact`, `>= 100 cols` -> `Regular`).
+    #[must_use]
+    pub const fn from_terminal_cols(cols: u16) -> Self {
+        if cols < 100 {
+            Self::Compact
+        } else {
+            Self::Regular
+        }
+    }
+}
+
+/// Canonical Obsidian Swiss-Grid design tokens shared across Mac, iOS, and TUI surfaces.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThemeTokens {
+    pub panel_hex: String,
+    pub footer_hex: String,
+    pub field_hex: String,
+    pub menu_hex: String,
+    pub paper_white_hex: String,
+    pub muted_ink_hex: String,
+    pub hairline_hex: String,
+    pub accent_hex: String,
+    pub provider_hexes: [String; 6],
+}
+
+impl ThemeTokens {
+    /// Returns the canonical Obsidian Swiss-Grid palette.
+    #[must_use]
+    pub fn obsidian_swiss_grid() -> Self {
+        Self {
+            panel_hex: "#141414".to_string(),
+            footer_hex: "#101010".to_string(),
+            field_hex: "#1c1c1c".to_string(),
+            menu_hex: "#1b1b1b".to_string(),
+            paper_white_hex: "#f2f2f0".to_string(),
+            muted_ink_hex: "#8c8c88".to_string(),
+            hairline_hex: "#262626".to_string(),
+            accent_hex: "#e85d2a".to_string(),
+            provider_hexes: [
+                "#e85d2a".to_string(), // Slot 0: Claude warm ember (OKLCH)
+                "#3db89a".to_string(), // Slot 1: Codex jade (OKLCH)
+                "#8b7cf6".to_string(), // Slot 2: Antigravity iris (OKLCH)
+                "#e0a63a".to_string(), // Slot 3: Ochre
+                "#5299e5".to_string(), // Slot 4: Cobalt
+                "#e0668c".to_string(), // Slot 5: Rose
+            ],
+        }
+    }
+}
+
+impl Default for ThemeTokens {
+    fn default() -> Self {
+        Self::obsidian_swiss_grid()
+    }
+}
+
+/// Named semantic UI slot exposed by Vapor surfaces for plugin advice lenses.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct UiSlotId(pub String);
+
+impl UiSlotId {
+    pub const SESSION_ROW_LEADING_VISUAL: &'static str = "session.row.leading_visual";
+    pub const SESSION_ROW_TITLE: &'static str = "session.row.title";
+    pub const SESSION_ROW_BADGES: &'static str = "session.row.badges";
+    pub const SESSION_ROW_META: &'static str = "session.row.meta";
+    pub const SESSION_ROW_TRAILING_ACTIONS: &'static str = "session.row.trailing_actions";
+    pub const SESSION_ROW_CONTEXT_MENU: &'static str = "session.row.context_menu";
+    pub const SESSION_DETAIL_HEADER_VISUAL: &'static str = "session.detail.header_visual";
+    pub const SESSION_DETAIL_ATTENTION_CARD: &'static str = "session.detail.attention_card";
+    pub const SESSION_DETAIL_BODY_CARDS: &'static str = "session.detail.body_cards";
+    pub const COMPOSER_CHIPS: &'static str = "composer.chips";
+    pub const COMPOSER_TOOLS: &'static str = "composer.tools";
+    pub const WORKSPACE_PAGES: &'static str = "workspace.pages";
+
+    #[must_use]
+    pub fn new(id: impl Into<String>) -> Self {
+        Self(id.into())
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Advice composition mode for a UI slot lens (`:before`, `:after`, `:around`, `:replace`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotAdviceMode {
+    Before,
+    After,
+    Around,
+    Replace,
+}
+
+/// Layout axis for [`ViewNode::Stack`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StackAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// Deterministic 2D vector draw command inside [`ViewNode::Canvas2D`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum DrawCmd {
+    Clear {
+        color_hex: String,
+    },
+    FillRect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        #[serde(default)]
+        radius: f32,
+        color_hex: String,
+    },
+    StrokeRect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        #[serde(default)]
+        radius: f32,
+        width: f32,
+        color_hex: String,
+    },
+    Circle {
+        cx: f32,
+        cy: f32,
+        r: f32,
+        color_hex: String,
+    },
+    Line {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        width: f32,
+        color_hex: String,
+    },
+}
+
+/// Row item inside a [`ViewSection`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewListItem {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_hex: Option<String>,
+}
+
+/// Section inside [`ViewNode::SectionList`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ViewSection {
+    pub id: String,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(default)]
+    pub items: Vec<ViewListItem>,
+}
+
+/// Post node inside [`ViewNode::ThreadView`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ThreadPostNode {
+    pub id: String,
+    pub author: String,
+    pub body: String,
+    pub created_at_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+}
+
+/// Declarative cross-surface presentation node returned by UI slot lenses and plugin pages.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ViewNode {
+    DefaultSlot,
+    IconTile {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon_sha256: Option<String>,
+        fallback_glyph: String,
+        accent_hex: String,
+        #[serde(default = "default_icon_tile_size")]
+        size_pt: u16,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        child: Option<Box<ViewNode>>,
+    },
+    BadgePill {
+        label: String,
+        accent_hex: String,
+    },
+    Stack {
+        axis: StackAxis,
+        #[serde(default)]
+        gap_pt: u16,
+        children: Vec<ViewNode>,
+    },
+    SectionList {
+        sections: Vec<ViewSection>,
+    },
+    ThreadView {
+        thread_id: String,
+        title: String,
+        status: String,
+        posts: Vec<ThreadPostNode>,
+    },
+    KeyValueCard {
+        title: String,
+        rows: Vec<(String, String)>,
+    },
+    StatusBanner {
+        tone: String,
+        message: String,
+    },
+    ActionButton {
+        id: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shortcut: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        accent_hex: Option<String>,
+    },
+    Canvas2D {
+        width: u32,
+        height: u32,
+        commands: Vec<DrawCmd>,
+    },
+}
+
+fn default_icon_tile_size() -> u16 {
+    18
+}
+
+/// Fixed-width lexicographic Hybrid Logical Clock stamp: `<ms:13><counter:4>-<device:16hex>`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct HlcStamp(pub String);
+
+impl HlcStamp {
+    /// Formats a canonical 34-character HLC stamp (`<ms:013><counter:04>-<device:16hex>`).
+    #[must_use]
+    pub fn format(wall_ms: u64, counter: u16, device_id_hex16: &str) -> Self {
+        let clamped_ms = wall_ms.min(9_999_999_999_999);
+        let clamped_counter = counter.min(9_999);
+        let mut dev = String::with_capacity(16);
+        for b in device_id_hex16.bytes() {
+            if dev.len() == 16 {
+                break;
+            }
+            if b.is_ascii_hexdigit() {
+                dev.push((b as char).to_ascii_lowercase());
+            }
+        }
+        while dev.len() < 16 {
+            dev.push('0');
+        }
+        Self(format!("{clamped_ms:013}{clamped_counter:04}-{dev}"))
+    }
+
+    /// Parses `(wall_ms, counter, device_hex16)` from a canonical HLC stamp.
+    pub fn parse_parts(&self) -> Option<(u64, u16, &str)> {
+        let raw = self.0.as_str();
+        if raw.len() != 34
+            || !raw.as_bytes()[..17].iter().all(u8::is_ascii_digit)
+            || raw.as_bytes()[17] != b'-'
+        {
+            return None;
+        }
+        let ms = raw[0..13].parse::<u64>().ok()?;
+        let counter = raw[13..17].parse::<u16>().ok()?;
+        let dev = &raw[18..34];
+        if !dev.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        Some((ms, counter, dev))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Deduplicated outbound mutation queued in `_vapor_outbox` and pushed to `/api/relay/v1/sync/push`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncOp {
+    pub local_seq: i64,
+    pub namespace: String,
+    #[serde(alias = "table_name", alias = "tableName")]
+    pub table: String,
+    pub pk: String,
+    pub op: String,
+    pub hlc: HlcStamp,
+    #[serde(default)]
+    pub fence: i64,
+    #[serde(default)]
+    pub changed_cols: BTreeMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub envelope: serde_json::Value,
+}
+
+/// Per-account D1 + R2 + monthly write-op quota accounting returned by Cloud Relay sync.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserSyncQuota {
+    pub d1_bytes: u64,
+    pub d1_max_bytes: u64,
+    pub r2_bytes: u64,
+    pub r2_max_bytes: u64,
+    pub monthly_write_ops: u64,
+    pub max_monthly_write_ops: u64,
+}
+
+/// Request payload for `POST /api/relay/v1/sync/push`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPushRequest {
+    pub device_id: String,
+    #[serde(default)]
+    pub watermark_seq: i64,
+    pub ops: Vec<SyncOp>,
+}
+
+/// Response payload for `POST /api/relay/v1/sync/push`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPushResponse {
+    pub accepted: usize,
+    pub server_seq: i64,
+    #[serde(default)]
+    pub rejected_quota: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<UserSyncQuota>,
+}
+
+/// Sequenced change record returned by `GET /api/relay/v1/sync/pull` or `sync_delta` WS frames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncChange {
+    pub server_seq: i64,
+    pub namespace: String,
+    #[serde(alias = "table_name", alias = "tableName")]
+    pub table: String,
+    pub pk: String,
+    pub op: String,
+    pub hlc: HlcStamp,
+    #[serde(default)]
+    pub fence: i64,
+    #[serde(default)]
+    pub changed_cols: Vec<String>,
+    #[serde(default)]
+    pub col_hlcs: BTreeMap<String, HlcStamp>,
+    #[serde(default)]
+    pub envelope: serde_json::Value,
+    #[serde(
+        default,
+        alias = "originDeviceId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub device_id: Option<String>,
+}
+
+/// Response payload for `GET /api/relay/v1/sync/pull`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPullResponse {
+    pub changes: Vec<SyncChange>,
+    pub head_seq: i64,
+    #[serde(default)]
+    pub watermark_seq: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota: Option<UserSyncQuota>,
+}
+
+/// Request payload for `POST /v1/ml/transcribe` (Parakeet ANE / fallback).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MlTranscribeRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_base64: Option<String>,
+    #[serde(default)]
+    pub sample_rate_hz: u32,
+    #[serde(default)]
+    pub rolling_tail: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_hint: Option<String>,
+}
+
+/// Response payload for `POST /v1/ml/transcribe`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MlTranscribeResponse {
+    pub text: String,
+    pub is_final: bool,
+    pub model_id: String,
+    pub latency_ms: u64,
+}
+
+/// Request payload for `POST /v1/ml/embed` (`EmbeddingGemma 2` 256d `int8` + 256-bit binary).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MlEmbedRequest {
+    pub texts: Vec<String>,
+}
+
+/// Response payload for `POST /v1/ml/embed`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MlEmbedResponse {
+    pub model_id: String,
+    pub vectors_int8_base64: Vec<String>,
+    pub vectors_bits_hex: Vec<String>,
+}
+
+/// Request payload for `POST /v1/ml/decide` (`Cerebellum-2B` / `clef-flash` single-pass scorer).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MlDecideRequest {
+    pub prompt: String,
+    pub candidates: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_tag: Option<String>,
+}
+
+/// Response payload for `POST /v1/ml/decide`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MlDecideResponse {
+    pub winner: String,
+    pub scores: BTreeMap<String, f64>,
+    pub model_id: String,
+    pub latency_ms: u64,
+}
+
+/// Request payload for `POST /v1/ml/complete` (`Gemma 4` / `Inkling 2 Mini`).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MlCompleteRequest {
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+}
+
+/// Response payload for `POST /v1/ml/complete`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MlCompleteResponse {
+    pub text: String,
+    pub model_id: String,
+    pub latency_ms: u64,
+}
+
+/// Request payload for `POST /v1/ml/icon` (`Bonsai Image 4B` / deterministic procedural `128×128` PNG).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct MlIconRequest {
+    pub seed_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accent_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_px: Option<u32>,
+}
+
+/// Response payload for `POST /v1/ml/icon`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MlIconResponse {
+    pub sha256: String,
+    pub png_base64: String,
+    pub accent_hex: String,
+    pub fallback_glyph: String,
+    pub model_id: String,
+}
+
+/// Capability permission scopes declared by a `.vpkg` or local Vapor plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct PluginPermissions {
+    #[serde(default)]
+    pub storage: bool,
+    #[serde(default)]
+    pub facets_read: Vec<String>,
+    #[serde(default)]
+    pub facets_write: Vec<String>,
+    #[serde(default)]
+    pub ml: Vec<String>,
+    #[serde(default)]
+    pub network: Vec<String>,
+    #[serde(default)]
+    pub ui_slots: Vec<String>,
+}
+
+/// First-party `@vapor/forum` thread record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForumThread {
+    pub id: String,
+    pub project: String,
+    pub title: String,
+    pub status: String,
+    pub created_by: String,
+    pub created_at_secs: u64,
+    pub updated_at_secs: u64,
+}
+
+/// First-party `@vapor/forum` post record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForumPost {
+    pub id: String,
+    pub thread_id: String,
+    pub project: String,
+    pub author: String,
+    pub body: String,
+    pub created_at_secs: u64,
+}
+
+/// First-party `@vapor/forum` fenced task claim record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForumTask {
+    pub id: String,
+    pub project: String,
+    pub title: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assignee: Option<String>,
+    pub fence: i64,
+    #[serde(default)]
+    pub advisory_paths: Vec<String>,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
+    pub updated_at_secs: u64,
+}
+
+/// Target audience of a `@vapor/forum` question (`agent` peer vs `owner`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForumQuestionAudience {
+    Agent,
+    Owner,
+}
+
+/// First-party `@vapor/forum` question record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForumQuestion {
+    pub id: String,
+    pub project: String,
+    pub audience: ForumQuestionAudience,
+    pub author: String,
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted_decision_id: Option<String>,
+    pub created_at_secs: u64,
+    pub updated_at_secs: u64,
+}
+
+/// Lifecycle status of a `@vapor/forum` architectural decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ForumDecisionStatus {
+    Proposed,
+    Kept,
+    Retired,
+}
+
+/// First-party `@vapor/forum` architectural decision record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForumDecision {
+    pub id: String,
+    pub project: String,
+    pub title: String,
+    pub summary: String,
+    pub status: ForumDecisionStatus,
+    pub author: String,
+    pub created_at_secs: u64,
+    pub updated_at_secs: u64,
+}
+
+/// Snapshot of a project's Forum state for UI surfaces and `prime(project, max_tokens)`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ForumSnapshot {
+    pub project: String,
+    pub threads: Vec<ForumThread>,
+    pub posts: Vec<ForumPost>,
+    pub tasks: Vec<ForumTask>,
+    pub questions: Vec<ForumQuestion>,
+    pub decisions: Vec<ForumDecision>,
+    pub unanswered_owner_questions: usize,
+}
+
+/// Compact context payload built by `prime(project, max_tokens)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForumPrimeContext {
+    pub project: String,
+    pub max_tokens: usize,
+    pub estimated_tokens: usize,
+    pub markdown: String,
+    pub kept_decisions: usize,
+    pub open_owner_questions: usize,
+    pub active_tasks: usize,
+}
+
+/// Hybrid search hit returned by `vapor-store` two-pass Hamming/`int8` + FTS5 RRF search.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HybridSearchHit {
+    pub doc_id: String,
+    pub kind: String,
+    pub project: String,
+    pub title: String,
+    pub snippet: String,
+    pub rrf_score: f64,
+    pub kept_decision_boosted: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -839,6 +1489,7 @@ mod tests {
             attention: None,
             origin: TaskOrigin::Dispatch,
             title_pinned: false,
+            facets: BTreeMap::new(),
         };
 
         let dispatch_response = DispatchResponse {
@@ -1078,5 +1729,116 @@ mod tests {
         let decoded_dispatch: DispatchRequest =
             serde_json::from_str(&tagged_dispatch_json).unwrap();
         assert_eq!(decoded_dispatch.host_id, Some(HostId("mac-2".to_string())));
+    }
+
+    #[test]
+    fn sync_ui_ml_and_facets_wire_types_round_trip() {
+        let mut task = build_golden_fixtures_v1().task_record;
+        task.facets.insert(
+            "session-art".to_string(),
+            serde_json::json!({
+                "icon_sha256": "0123456789abcdef",
+                "fallback_glyph": "󰚩",
+                "accent_hex": "#e85d2a"
+            }),
+        );
+        let encoded_task = serde_json::to_string(&task).unwrap();
+        assert!(encoded_task.contains(r#""facets":{"session-art":"#));
+        let decoded_task: TaskRecord = serde_json::from_str(&encoded_task).unwrap();
+        assert_eq!(decoded_task, task);
+
+        assert_eq!(ViewportClass::from_width_pt(619.9), ViewportClass::Compact);
+        assert_eq!(ViewportClass::from_width_pt(620.0), ViewportClass::Regular);
+        assert_eq!(
+            ViewportClass::from_terminal_cols(99),
+            ViewportClass::Compact
+        );
+        assert_eq!(
+            ViewportClass::from_terminal_cols(100),
+            ViewportClass::Regular
+        );
+
+        let theme = ThemeTokens::obsidian_swiss_grid();
+        assert_eq!(theme.panel_hex, "#141414");
+        assert_eq!(theme.footer_hex, "#101010");
+        assert_eq!(theme.accent_hex, "#e85d2a");
+
+        let hlc = HlcStamp::format(1_765_000_120_000, 7, "0123456789abcdef");
+        assert_eq!(hlc.as_str(), "17650001200000007-0123456789abcdef");
+        assert_eq!(
+            hlc.parse_parts(),
+            Some((1_765_000_120_000, 7, "0123456789abcdef"))
+        );
+
+        let push = SyncPushRequest {
+            device_id: "0123456789abcdef".to_string(),
+            watermark_seq: 42,
+            ops: vec![SyncOp {
+                local_seq: 9,
+                namespace: "core".to_string(),
+                table: "core_tasks".to_string(),
+                pk: "task-01".to_string(),
+                op: "upsert".to_string(),
+                hlc: hlc.clone(),
+                fence: 3,
+                changed_cols: BTreeMap::from([("title".into(), serde_json::json!("Router lint"))]),
+                envelope: serde_json::json!({"title": "Router lint"}),
+            }],
+        };
+        let push_json = serde_json::to_value(&push).unwrap();
+        assert_eq!(push_json["deviceId"], "0123456789abcdef");
+        assert_eq!(push_json["watermarkSeq"], 42);
+        assert_eq!(push_json["ops"][0]["localSeq"], 9);
+        assert_eq!(
+            push_json["ops"][0]["changedCols"],
+            serde_json::json!({"title":"Router lint"})
+        );
+        let decoded_push: SyncPushRequest = serde_json::from_value(push_json).unwrap();
+        assert_eq!(decoded_push, push);
+
+        let push_resp = SyncPushResponse {
+            accepted: 1,
+            server_seq: 108,
+            rejected_quota: false,
+            quota: None,
+        };
+        let push_resp_json = serde_json::to_value(&push_resp).unwrap();
+        assert_eq!(push_resp_json["serverSeq"], 108);
+        assert_eq!(push_resp_json["rejectedQuota"], false);
+
+        let pull_resp = SyncPullResponse {
+            changes: vec![SyncChange {
+                server_seq: 108,
+                namespace: "core".to_string(),
+                table: "core_tasks".to_string(),
+                pk: "task-01".to_string(),
+                op: "upsert".to_string(),
+                hlc,
+                fence: 3,
+                changed_cols: vec!["title".to_string()],
+                col_hlcs: BTreeMap::new(),
+                envelope: serde_json::json!({"title": "Router lint"}),
+                device_id: Some("0123456789abcdef".to_string()),
+            }],
+            head_seq: 108,
+            watermark_seq: 0,
+            quota: None,
+        };
+        let pull_json = serde_json::to_value(&pull_resp).unwrap();
+        assert_eq!(pull_json["changes"][0]["serverSeq"], 108);
+        assert_eq!(pull_json["headSeq"], 108);
+        let decoded_pull: SyncPullResponse = serde_json::from_value(pull_json).unwrap();
+        assert_eq!(decoded_pull, pull_resp);
+
+        let node = ViewNode::IconTile {
+            icon_sha256: Some("abc".to_string()),
+            fallback_glyph: "󰚩".to_string(),
+            accent_hex: "#e85d2a".to_string(),
+            size_pt: 18,
+            child: Some(Box::new(ViewNode::DefaultSlot)),
+        };
+        let node_json = serde_json::to_string(&node).unwrap();
+        let decoded_node: ViewNode = serde_json::from_str(&node_json).unwrap();
+        assert_eq!(decoded_node, node);
     }
 }

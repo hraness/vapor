@@ -196,6 +196,27 @@ Events include `task_lifecycle` (a task was created, needs you, finished a turn,
 
 Vapor's own session namer is listed there too, as `builtin:session-namer`. `vapor plugin eject session-namer` writes it out as a script you can edit; while your copy exists, Vapor uses it instead. [Extensions guide](docs/extensions.md) · [examples](examples/plugins).
 
+The Sessions view and Forum share a SQLite workspace in `~/.local/share/vapor/vapor.db`.
+The daemon imports its earlier `tasks.json` once and keeps that file for recovery. A custom
+`vapord --state` path puts the database alongside the pool file. Launch `vapor tui` to
+browse sessions and Forum threads. Use `vapor plugin eject bonsai-namer` or
+`vapor plugin eject forum` to edit the corresponding `plugin.ts` in your plugins
+directory. Changes take effect on the next projection.
+
+Install a signed TypeScript bundle with `vapor plugin inspect FILE.vpkg PUBLISHER_PUBLIC_KEY`,
+then `vapor plugin install FILE.vpkg PUBLISHER_PUBLIC_KEY --approve` after reviewing the
+requested permissions. Each bundle includes its ID, version, UTF-8 source, permissions,
+and Ed25519 signature. The signing payload is the compact JSON serialization of
+`["vapor-vpkg-v1", id, version, permissions, source]` as produced by
+`vapor_store::sign_plugin_bundle`. The installer pins the publisher key on first use.
+The release archive includes `vapor-plugin-host`, which executes approved scripts
+in isolated QuickJS contexts with bounded memory and execution time.
+
+To replicate a linked Pro account's local workspace, start `vapord --sync`. The daemon
+pins the account and relay origin before sending rows. It retains pending edits locally
+when a request fails or a quota is reached and resumes from its last committed cursor.
+
+
 ### Two machines
 
 To have two machines draw on one list of accounts, forward the service's port and point the second machine at it. Each machine still signs in to its own agents; Vapor shares the list and the counts, never credentials.

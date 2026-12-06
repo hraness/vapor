@@ -49,7 +49,7 @@ jobs:
           echo "$DIFF" | grep -Eq '^(specs/|crates/vapor-core/|\.github/workflows/ci\.yml)' && echo "tla=true" >> "$GITHUB_OUTPUT" || echo "tla=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(proofs/|crates/vapor-core/|\.github/workflows/ci\.yml)' && echo "lean=true" >> "$GITHUB_OUTPUT" || echo "lean=false" >> "$GITHUB_OUTPUT"
           echo "$DIFF" | grep -Eq '^(crates/vapor-vt/|\.github/workflows/ci\.yml)' && echo "kani=true" >> "$GITHUB_OUTPUT" || echo "kani=false" >> "$GITHUB_OUTPUT"
-          echo "$DIFF" | grep -Eq '^(crates/(vapor|vapord)/|Cargo\.(toml|lock)|\.github/workflows/ci\.yml)' && echo "macos=true" >> "$GITHUB_OUTPUT" || echo "macos=false" >> "$GITHUB_OUTPUT"
+          echo "$DIFF" | grep -Eq '^(crates/(vapor|vapord|vapor-store|vapor-app-core)/|Cargo\.(toml|lock)|\.github/workflows/ci\.yml)' && echo "macos=true" >> "$GITHUB_OUTPUT" || echo "macos=false" >> "$GITHUB_OUTPUT"
 
   fast:
     name: Fast (Linux fmt + clippy + unit + PBT + DST + budgets)
@@ -63,6 +63,11 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Ensure system libsqlite3-dev
+        run: |
+          if ! dpkg -s libsqlite3-dev >/dev/null 2>&1; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends libsqlite3-dev
+          fi
       - name: Verify repo hygiene & crate boundaries
         run: bash scripts/verify-repo.sh
       - name: Enforce cargo-deny supply-chain policy

@@ -5,6 +5,8 @@ members = [
     "crates/vapor-core",
     "crates/vapor-vt",
     "crates/vapor-providers",
+    "crates/vapor-store",
+    "crates/vapor-app-core",
     "crates/vapor-tui",
     "crates/vapord",
     "crates/vapor",
@@ -12,16 +14,19 @@ members = [
 ]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "FSL-1.1-MIT"
 
 [workspace.dependencies]
-vapor-proto = { version = "0.5.0", path = "crates/vapor-proto" }
-vapor-core = { version = "0.5.0", path = "crates/vapor-core" }
-vapor-vt = { version = "0.5.0", path = "crates/vapor-vt" }
-vapor-providers = { version = "0.5.0", path = "crates/vapor-providers" }
-vapor-tui = { version = "0.5.0", path = "crates/vapor-tui" }
+vapor-proto = { version = "0.6.0", path = "crates/vapor-proto" }
+vapor-core = { version = "0.6.0", path = "crates/vapor-core" }
+vapor-vt = { version = "0.6.0", path = "crates/vapor-vt" }
+vapor-providers = { version = "0.6.0", path = "crates/vapor-providers" }
+vapor-store = { version = "0.6.0", path = "crates/vapor-store" }
+vapor-app-core = { version = "0.6.0", path = "crates/vapor-app-core" }
+vapor-tui = { version = "0.6.0", path = "crates/vapor-tui" }
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"

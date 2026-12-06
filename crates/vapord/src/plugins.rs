@@ -1335,9 +1335,9 @@ fn parse_json_response<Resp: DeserializeOwned>(stdout: &str) -> Result<Resp, Str
     Err("no JSON response line found on stdout".to_string())
 }
 
-struct ProcessOutput {
-    status: std::process::ExitStatus,
-    stdout: String,
+pub(crate) struct ProcessOutput {
+    pub(crate) status: std::process::ExitStatus,
+    pub(crate) stdout: String,
     stderr: String,
 }
 
@@ -1396,11 +1396,21 @@ async fn run_hook_process_with_timeout(
     collect_hook_output(&mut child, stdin_payload, deadline, &manifest.name).await
 }
 
-async fn collect_hook_output(
+pub(crate) async fn collect_hook_output(
     child: &mut Child,
     stdin_payload: &str,
     deadline: tokio::time::Instant,
     name: &str,
+) -> Result<ProcessOutput, String> {
+    collect_bounded_output(child, stdin_payload, deadline, name, MAX_HOOK_OUTPUT_BYTES).await
+}
+
+pub(crate) async fn collect_bounded_output(
+    child: &mut Child,
+    stdin_payload: &str,
+    deadline: tokio::time::Instant,
+    name: &str,
+    max_stdout: u64,
 ) -> Result<ProcessOutput, String> {
     #[cfg(unix)]
     let mut group = OwnedHookGroup::for_spawned_group_leader(child)?;
@@ -1433,13 +1443,16 @@ async fn collect_hook_output(
             let mut buf = Vec::new();
             if let Some(stdout) = child_stdout {
                 stdout
-                    .take(MAX_HOOK_OUTPUT_BYTES + 1)
+                    .take(max_stdout + 1)
                     .read_to_end(&mut buf)
                     .await
                     .map_err(|err| format!("failed reading stdout: {err}"))?;
             }
-            if buf.len() > MAX_HOOK_OUTPUT_BYTES as usize {
-                return Err("plugin stdout exceeds 1 MiB".into());
+            if buf.len() > max_stdout as usize {
+                return Err(format!(
+                    "plugin stdout exceeds {} MiB",
+                    max_stdout / (1024 * 1024)
+                ));
             }
             Ok::<Vec<u8>, String>(buf)
         };

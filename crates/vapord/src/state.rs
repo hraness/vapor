@@ -25,7 +25,8 @@ use vapor_proto::{
 
 use crate::plugins::{PluginRegistry, default_plugins_dir, parse_name_answer, task_env, wire_word};
 use crate::rex_client::{BlockProcess, CliRexClient, RexClient, locate_focus_target};
-use crate::tasks::{TaskStore, save_tasks_atomic};
+use crate::tasks::TaskStore;
+use vapor_store::VaporStore;
 
 /// Whether a process with this pid still exists. A pid we may not signal still exists.
 #[cfg(unix)]
@@ -362,6 +363,8 @@ fn lifecycle_transitions(
 }
 
 struct RuntimeNotes {
+    sync_wake: tokio::sync::Notify,
+    database: StdMutex<Option<VaporStore>>,
     naming: StdMutex<HashMap<String, NamingNote>>,
     seen: StdMutex<HashMap<String, SeenTask>>,
     /// The least time between two automatic renames of one task, in milliseconds.
@@ -373,6 +376,8 @@ struct RuntimeNotes {
 impl Default for RuntimeNotes {
     fn default() -> Self {
         Self {
+            database: StdMutex::default(),
+            sync_wake: tokio::sync::Notify::new(),
             naming: StdMutex::default(),
             seen: StdMutex::default(),
             auto_rename_interval_ms: AtomicU64::new(AUTO_RENAME_INTERVAL.as_millis() as u64),
@@ -491,11 +496,61 @@ impl DaemonState {
         }
     }
 
+    pub(crate) fn sync_wake(&self) -> &tokio::sync::Notify {
+        &self.inner.runtime.sync_wake
+    }
+
+    pub(crate) fn database_path(&self) -> Option<PathBuf> {
+        let legacy = self.inner.tasks_path.as_ref()?;
+        let home = default_home_dir();
+        if *legacy == home.join(".config/vapor/tasks.json") {
+            Some(vapor_store::default_vapor_db_path(&home))
+        } else {
+            Some(legacy.with_file_name("vapor.db"))
+        }
+    }
+
+    pub fn vapor_store(&self) -> io::Result<VaporStore> {
+        let mut slot = self
+            .inner
+            .runtime
+            .database
+            .lock()
+            .map_err(|_| io::Error::other("database lock poisoned"))?;
+        if let Some(db) = slot.as_ref() {
+            return Ok(db.clone());
+        }
+        let db = match &self.inner.tasks_path {
+            None => VaporStore::open_in_memory(&self.inner.host_id.0),
+            Some(legacy) => {
+                let path = self
+                    .database_path()
+                    .ok_or_else(|| io::Error::other("missing database path"))?;
+                VaporStore::open(&path, &self.inner.host_id.0).and_then(|db| {
+                    db.import_legacy_tasks_json_once(legacy)?;
+                    Ok(db)
+                })
+            }
+        }
+        .map_err(io::Error::other)?;
+        *slot = Some(db.clone());
+        Ok(db)
+    }
+
     /// Loads persisted account state from `state_path` if present, or starts with an empty ledger.
     pub fn load_or_new(
         policy: RoutingPolicy,
         state_path: Option<PathBuf>,
         reset_hook: Option<String>,
+    ) -> io::Result<Self> {
+        Self::load_for_host(policy, state_path, reset_hook, local_host_id())
+    }
+
+    pub fn load_for_host(
+        policy: RoutingPolicy,
+        state_path: Option<PathBuf>,
+        reset_hook: Option<String>,
+        host_id: HostId,
     ) -> io::Result<Self> {
         let mut ledger = PoolLedger::new();
         if let Some(ref path) = state_path {
@@ -520,18 +575,14 @@ impl DaemonState {
             }
         }
 
-        let tasks_path = derive_tasks_path(state_path.as_deref());
-        let tasks = match &tasks_path {
-            Some(path) => TaskStore::load_or_new(path)?,
-            None => TaskStore::new(),
-        };
-
+        let tasks_path = derive_tasks_path(state_path.as_deref())
+            .or_else(|| Some(default_home_dir().join(".config/vapor/tasks.json")));
         let (events, _) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
-        Ok(Self {
+        let state = Self {
             inner: Arc::new(DaemonStateInner {
                 runtime: Arc::default(),
                 ledger: Arc::new(RwLock::new(ledger)),
-                tasks: Arc::new(StdRwLock::new(tasks)),
+                tasks: Arc::new(StdRwLock::new(TaskStore::new())),
                 policy,
                 events,
                 state_path,
@@ -540,13 +591,23 @@ impl DaemonState {
                 plugins: default_plugin_registry(),
                 rex_client: Arc::new(CliRexClient::new()),
                 home_dir: None,
-                host_id: local_host_id(),
+                host_id,
                 persist_lock: Arc::new(Mutex::new(())),
                 tasks_persist_lock: Arc::new(Mutex::new(())),
                 dispatch_lock: Arc::new(Mutex::new(())),
                 probe_lock: Arc::new(Mutex::new(())),
             }),
-        })
+        };
+        if state.inner.tasks_path.is_some() {
+            let db = state.vapor_store()?;
+            *state
+                .inner
+                .tasks
+                .write()
+                .map_err(|_| io::Error::other("task store poisoned"))? =
+                TaskStore::from_database(&db)?;
+        }
+        Ok(state)
     }
 
     /// Replaces the active `PluginRegistry` on this `DaemonState`.
@@ -725,13 +786,11 @@ impl DaemonState {
                 PoolEvent::TaskUpdated(task)
             };
             self.publish(task_event);
-            if self.inner.tasks_path.is_some()
-                && let Ok(handle) = tokio::runtime::Handle::try_current()
-            {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let state = self.clone();
                 handle.spawn(async move {
                     if let Err(err) = state.persist_tasks().await {
-                        eprintln!("vapord: failed to persist tasks.json: {err}");
+                        eprintln!("vapord: failed to persist vapor.db: {err}");
                     }
                 });
             }
@@ -911,6 +970,15 @@ impl DaemonState {
                 None => {}
             }
         }
+        if let Ok(db) = self.vapor_store()
+            && let Ok(context) = serde_json::to_value(request)
+            && let Ok(Ok(Some(answer))) =
+                tokio::task::spawn_blocking(move || crate::plugin_host::plugin_name(&db, context))
+                    .await
+            && answer.title.is_some()
+        {
+            return answer.title;
+        }
         builtin_session_name(&signals)
     }
 
@@ -986,17 +1054,59 @@ impl DaemonState {
     /// Persists a renamed task, relabels its Rex pane and tells subscribers.
     async fn after_rename(&self, task: TaskRecord) {
         if let Err(err) = self.persist_tasks().await {
-            eprintln!("vapord: failed to persist tasks.json after a rename: {err}");
+            eprintln!("vapord: failed to persist vapor.db after a rename: {err}");
         }
         self.relabel_rex_block(&task);
+        let for_art = task.clone();
+        let state = self.clone();
+        tokio::spawn(async move {
+            state.update_art(for_art).await;
+        });
         self.emit_event(PoolEvent::TaskUpdated(task));
+    }
+
+    async fn update_art(&self, task: TaskRecord) {
+        let Ok(db) = self.vapor_store() else { return };
+        let seed = format!("{}:{}", task.project, task.title);
+        let art = if let Some(art) = crate::workspace_http::ml_icon(&db, &seed, &task.title).await {
+            art
+        } else {
+            let db = db.clone();
+            let Ok(Ok(art)) =
+                tokio::task::spawn_blocking(move || crate::plugin_host::procedural_icon(&db, seed))
+                    .await
+            else {
+                return;
+            };
+            art
+        };
+        let changed = {
+            let Ok(mut tasks) = self.inner.tasks.write() else {
+                return;
+            };
+            let Some(mut current) = tasks.get(&task.id) else {
+                return;
+            };
+            if current.title != task.title || current.facets.get("session-art") == Some(&art) {
+                return;
+            }
+            current.facets.insert("session-art".into(), art);
+            tasks.upsert(current.clone());
+            current
+        };
+        if self.persist_tasks().await.is_ok() {
+            self.publish(PoolEvent::TaskUpdated(changed))
+        }
     }
 
     /// Gives a dispatched task's Rex pane a label that follows its title. Best effort, and
     /// only for panes the daemon made: a pane a person opened keeps the label they see.
     /// Window labels are left alone, since routing finds a task's group by them.
     fn relabel_rex_block(&self, task: &TaskRecord) {
-        if task.origin != TaskOrigin::Dispatch || task.rex_block.is_none() {
+        if task.origin != TaskOrigin::Dispatch
+            || task.rex_block.is_none()
+            || task.host_id.as_ref().is_some_and(|id| id != self.host_id())
+        {
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
@@ -1190,7 +1300,7 @@ impl DaemonState {
     }
 
     /// Routes `req` into Rex via `route_dispatch`, spawns the Rex session/window/block,
-    /// stores the `TaskRecord`, persists `tasks.json`, and broadcasts `PoolEvent::TaskUpdated`.
+    /// stores the `TaskRecord`, persists `vapor.db`, and broadcasts `PoolEvent::TaskUpdated`.
     pub async fn dispatch_task(
         &self,
         req: DispatchRequest,
@@ -1396,6 +1506,7 @@ impl DaemonState {
             attention: None,
             origin: TaskOrigin::Dispatch,
             title_pinned: false,
+            facets: BTreeMap::new(),
         };
 
         {
@@ -1474,7 +1585,7 @@ impl DaemonState {
                     rec
                 };
                 if let Err(err) = self.persist_tasks().await {
-                    eprintln!("vapord: failed to persist tasks.json after dispatch: {err}");
+                    eprintln!("vapord: failed to persist vapor.db after dispatch: {err}");
                 }
                 self.emit_event(PoolEvent::TaskUpdated(updated.clone()));
                 Ok(DispatchResponse { task: updated })
@@ -1575,6 +1686,9 @@ impl DaemonState {
         let Some(task) = self.get_task(id) else {
             return Ok(None);
         };
+        if task.host_id.as_ref().is_some_and(|id| id != self.host_id()) {
+            return Err("focus this session on its owning host".into());
+        }
         let rex = Arc::clone(&self.inner.rex_client);
         let resp = tokio::task::spawn_blocking(move || {
             rex.focus_block(
@@ -1589,7 +1703,7 @@ impl DaemonState {
         Ok(Some(resp))
     }
 
-    /// Dismisses (removes) a tracked task from `TaskStore`, persists `tasks.json`,
+    /// Dismisses (removes) a tracked task from `TaskStore`, persists `vapor.db`,
     /// and broadcasts `PoolEvent::TaskRemoved`.
     pub async fn dismiss_task(&self, id: &str) -> io::Result<bool> {
         let removed = {
@@ -1611,16 +1725,59 @@ impl DaemonState {
         Ok(removed)
     }
 
-    /// Atomically persists the current `TaskStore` to `tasks.json` beside `pool.json`.
+    /// Atomically persists the current `TaskStore` to SQLite.
     pub async fn persist_tasks(&self) -> io::Result<()> {
-        let Some(path) = self.inner.tasks_path.clone() else {
-            return Ok(());
-        };
         let _guard = self.inner.tasks_persist_lock.lock().await;
-        let tasks = self.list_tasks();
-        tokio::task::spawn_blocking(move || save_tasks_atomic(&path, &tasks))
-            .await
-            .map_err(io::Error::other)?
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let db = state.vapor_store()?;
+            state
+                .inner
+                .tasks
+                .write()
+                .map_err(|_| io::Error::other("task store poisoned"))?
+                .flush(&db, Self::now_secs())
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+
+    pub fn merge_remote_tasks(
+        &self,
+        db: &VaporStore,
+        changes: &[vapor_proto::SyncChange],
+    ) -> Result<(), String> {
+        let mut tasks = self
+            .inner
+            .tasks
+            .write()
+            .map_err(|_| "task cache poisoned")?;
+        tasks
+            .flush(db, Self::now_secs())
+            .map_err(|e| e.to_string())?;
+        db.apply_remote_changes(changes, Self::now_secs().saturating_mul(1000))?;
+        let mut events = Vec::new();
+        for change in changes
+            .iter()
+            .filter(|ch| ch.namespace == "core" && ch.table == "core_tasks")
+        {
+            let row = db.get_task(&change.pk)?;
+            if row == tasks.get(&change.pk) {
+                continue;
+            }
+            tasks.refresh_synced(&change.pk, row.clone());
+            events.push(match row {
+                Some(row) => PoolEvent::TaskUpdated(row),
+                None => PoolEvent::TaskRemoved {
+                    task_id: change.pk.clone(),
+                },
+            });
+        }
+        drop(tasks);
+        for event in events {
+            let _ = self.inner.events.send(event);
+        }
+        Ok(())
     }
 
     /// Returns the active plugin registry.
@@ -2226,6 +2383,7 @@ impl DaemonState {
                 .list()
                 .into_iter()
                 .filter(|t| !matches!(t.state, TaskState::Exited | TaskState::Failed))
+                .filter(|t| t.host_id.as_ref().is_none_or(|id| id == self.host_id()))
                 .filter(|t| t.pid.is_some_and(|pid| gone(t, pid)))
                 .filter_map(|t| t.session_id)
                 .collect();

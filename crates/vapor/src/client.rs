@@ -1174,6 +1174,57 @@ impl VaporClient {
             .map_err(|e| format!("invalid tasks JSON from vapord: {e}"))
     }
 
+    pub async fn forum_page(
+        &self,
+        project: &str,
+        thread: Option<&str>,
+    ) -> Result<vapor_proto::ViewNode, String> {
+        let mut path = format!("/v1/forum?project={}", encode_path_segment(project));
+        if let Some(thread) = thread {
+            path.push_str("&thread=");
+            path.push_str(&encode_path_segment(thread));
+        }
+        let body = self.workspace_resource(&path).await?;
+        serde_json::from_slice(&body).map_err(|err| format!("Invalid Forum page: {err}"))
+    }
+
+    pub async fn session_visuals(
+        &self,
+        ids: &[String],
+    ) -> Result<BTreeMap<String, vapor_proto::ViewNode>, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .ok_or("vapord daemon not configured")?;
+        let body = serde_json::to_vec(ids).map_err(|e| e.to_string())?;
+        let resp = self
+            .req_async(ep, "POST", "/v1/ui/session-visuals", Some(&body))
+            .await?;
+        if resp.status != 200 {
+            return Err(format!("Session visuals returned HTTP {}", resp.status));
+        }
+        serde_json::from_slice(&resp.body).map_err(|e| e.to_string())
+    }
+
+    pub async fn session_icon(&self, sha: &str) -> Result<Vec<u8>, String> {
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid icon digest".into());
+        }
+        self.workspace_resource(&format!("/v1/blobs/{sha}")).await
+    }
+
+    async fn workspace_resource(&self, path: &str) -> Result<Vec<u8>, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .ok_or_else(|| "vapord daemon not configured".to_owned())?;
+        let resp = self.req_async(ep, "GET", path, None).await?;
+        if resp.status != 200 {
+            return Err(format!("vapord returned HTTP {}", resp.status));
+        }
+        Ok(resp.body)
+    }
+
     /// Fetches a single tracked task by ID (`GET /v1/tasks/{id}`).
     pub async fn get_task(&self, id: &str) -> Result<TaskRecord, String> {
         let ep = self

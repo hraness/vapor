@@ -4,3 +4,4 @@
 /specs/states
 *.tla.old
 .DS_Store
+/.ra/

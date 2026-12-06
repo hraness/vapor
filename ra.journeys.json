@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "journeys": {
+    "find-session": {
+      "title": "Find and read a session on wide and narrow terminals",
+      "start": "The real terminal renderer shows two synthetic sessions in a Ratatui TestBackend.",
+      "steps": [
+        {"action":"Open Sessions in a 110-column terminal.","expect":"Needs you comes before Working, with the selected session alongside its detail.","image":"regular.svg"},
+        {"action":"Search for terminal receipts, confirm, and open the result in 54 columns.","expect":"The selected session's prompt and headline fill the compact detail view.","image":"compact.svg"},
+        {"action":"Return to the list and add a character that matches no task.","expect":"The empty search explains that no sessions match.","image":"empty.svg"},
+        {"action":"Press Escape to clear the query.","expect":"Both sessions return and can be selected.","image":"recovered.svg"}
+      ],
+      "run": ["cargo","test","-p","vapor-tui","--test","session_journey"],
+      "sources": ["crates/vapor-tui/src/workspace.rs","crates/vapor-tui/src/app.rs","crates/vapor-app-core/src/presenter.rs","crates/vapor-tui/tests/session_journey.rs"]
+    }
+  }
+}

@@ -86,6 +86,7 @@ jobs:
           mkdir -p "$STAGE"
           cp "target/${TARGET}/release/vapor" "$STAGE/vapor"
           cp "target/${TARGET}/release/vapord" "$STAGE/vapord"
+          cp "target/${TARGET}/release/vapor-plugin-host" "$STAGE/vapor-plugin-host"
           cp LICENSE README.md "$STAGE/"
           git rev-parse HEAD > "$STAGE/SOURCE_COMMIT"
           chmod +x "$STAGE/vapor" "$STAGE/vapord"
@@ -120,7 +121,7 @@ jobs:
                   members = package.getmembers()
                   expected = {extracted.name} | {
                       f"{extracted.name}/{name}" for name in
-                      ("vapor", "vapord", "LICENSE", "README.md", "SOURCE_COMMIT")
+                      ("vapor", "vapord", "vapor-plugin-host", "LICENSE", "README.md", "SOURCE_COMMIT")
                   }
                   assert {item.name.rstrip("/") for item in members} == expected
                   assert len(members) == len(expected)
@@ -171,9 +172,31 @@ jobs:
           path: dist/*.tar.gz
           if-no-files-found: error
 
+  apple-framework:
+    name: Build Apple app-core XCFramework
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - run: bash scripts/package-app-core-xcframework.sh dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: apple-framework
+          path: |
+            dist/VaporAppCore.xcframework.zip
+            dist/vapor_app_core.swift
+          if-no-files-found: error
+
   publish:
     name: Publish GitHub Release
-    needs: build
+    needs: [build, apple-framework]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -203,7 +226,7 @@ jobs:
         shell: bash
         run: |
           cd dist
-          sha256sum -- *.tar.gz > SHA256SUMS
+          sha256sum -- *.tar.gz *.xcframework.zip *.swift > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create GitHub Release
@@ -213,4 +236,6 @@ jobs:
           generate_release_notes: true
           files: |
             dist/*.tar.gz
+            dist/*.xcframework.zip
+            dist/*.swift
             dist/SHA256SUMS

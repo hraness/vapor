@@ -84,7 +84,9 @@ main() {
     tmpdir="$(mktemp -d)"
     vapor_stage=""
     vapord_stage=""
+    host_stage=""
     cleanup() {
+        if [ -n "$host_stage" ]; then rm -f "$host_stage"; fi
         # These are exact mktemp-owned paths; never sweep sibling stage names.
         if [ -n "$vapor_stage" ]; then rm -f "$vapor_stage"; fi
         if [ -n "$vapord_stage" ]; then rm -f "$vapord_stage"; fi
@@ -117,7 +119,7 @@ main() {
     fi
 
     mkdir -p "$INSTALL_DIR"
-    for binary in vapor vapord; do
+    for binary in vapor vapord vapor-plugin-host; do
         if [ -d "${INSTALL_DIR}/${binary}" ]; then
             err "install destination is a directory: ${INSTALL_DIR}/${binary}"
         fi
@@ -130,6 +132,13 @@ main() {
     cp "${extract_dir}/vapor" "$vapor_stage"
     cp "${extract_dir}/vapord" "$vapord_stage"
     chmod 755 "$vapor_stage" "$vapord_stage"
+    if [ -f "${extract_dir}/vapor-plugin-host" ]; then
+        host_stage="$(mktemp "${INSTALL_DIR}/.vapor-plugin-host-install.XXXXXX")"
+        cp "${extract_dir}/vapor-plugin-host" "$host_stage"
+        chmod 755 "$host_stage"
+        mv -f "$host_stage" "${INSTALL_DIR}/vapor-plugin-host"
+        host_stage=""
+    fi
     mv -f "$vapor_stage" "${INSTALL_DIR}/vapor"
     vapor_stage=""
     mv -f "$vapord_stage" "${INSTALL_DIR}/vapord"

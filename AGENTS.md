@@ -48,3 +48,10 @@ The workspace is intentionally structured with clean crate boundaries so paralle
 - When touching `specs/` or `InPlaceRotation` transitions, also run `bash specs/check.sh`.
 - When touching `proofs/` or ranking/lease math, also run `cd proofs && lake build` (zero `sorry`).
 - When touching `vapor-vt`, also run `cargo kani -p vapor-vt` when `kani` is available.
+
+## Terminal session journey
+
+Run the pinned `ra map` and `ra walk find-session` from this directory with
+`bunx --package https://github.com/vaportown/ra/releases/download/v0.4.1/hraness-ra-0.4.1.tgz ra`.
+The headless Rust test uses the normal key handler and renderer. It saves cell-grid SVG
+checkpoints for regular, compact, empty-search and recovery states in the walk directory.

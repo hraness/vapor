@@ -331,6 +331,7 @@ pub async fn run_relay_session(
         return RelaySessionOutcome::Disconnected(format!("failed to send host_hello: {err}"));
     }
 
+    state.sync_wake().notify_one();
     // Internal in-process router for executing relay-dispatched RPCs without local HTTP auth.
     let rpc_router = router(state.clone());
     let refresh_period = Duration::from_secs(30);
@@ -391,6 +392,12 @@ pub async fn run_relay_session(
             incoming = ws_rx.next() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
+                        #[derive(Deserialize)]
+                        struct MessageType { #[serde(rename="type")] kind: String }
+                        if serde_json::from_str::<MessageType>(&text).is_ok_and(|m| m.kind == "sync_delta") {
+                            state.sync_wake().notify_one();
+                            continue;
+                        }
                         if let Some(reply) = handle_incoming_text(&rpc_router, &text).await
                             && let Err(err) = ws_tx.send(Message::Text(reply.into())).await
                         {
@@ -464,7 +471,7 @@ async fn handle_incoming_text(rpc_router: &Router, text: &str) -> Option<String>
 
 // Keep TLS's vetted ring implementation without an additional C++ toolchain.
 #[allow(deprecated)]
-fn install_tls_provider() {
+pub fn install_tls_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
@@ -514,6 +521,17 @@ pub async fn execute_rpc(
     let segments: Vec<&str> = endpoint.split('/').collect();
     let allowed = match (parsed_method.as_str(), segments.as_slice()) {
         ("GET", ["", "v1", "health" | "snapshot" | "tasks" | "projects"]) => true,
+        ("GET", ["", "v1", "forum"] | ["", "v1", "forum", "snapshot" | "threads"]) => true,
+        ("POST", ["", "v1", "forum", "posts"]) => true,
+        ("POST", ["", "v1", "forum", "questions", id, "answer"]) => {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        }
+        ("GET", ["", "v1", "blobs", sha]) => {
+            sha.len() == 64 && sha.bytes().all(|c| c.is_ascii_hexdigit())
+        }
         ("POST", ["", "v1", "dispatch" | "probe"]) => true,
         ("POST", ["", "v1", "accounts", id, "hold" | "unhold" | "claim-reset"])
         | ("DELETE", ["", "v1", "accounts", id])
@@ -584,6 +602,19 @@ pub async fn execute_rpc(
         }
     };
 
+    if status == 200 && matches!(segments.as_slice(), ["", "v1", "blobs", _]) {
+        use base64::Engine;
+        if collected.len() > 128 * 1024 {
+            return (
+                413,
+                serde_json::json!({"error":"Icon exceeds host relay limit"}),
+            );
+        }
+        return (
+            status,
+            serde_json::json!({"png_base64":base64::engine::general_purpose::STANDARD.encode(&collected)}),
+        );
+    }
     let body_json = if collected.is_empty() {
         Value::Null
     } else if let Ok(v) = serde_json::from_slice::<Value>(&collected) {
