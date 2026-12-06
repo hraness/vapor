@@ -796,6 +796,7 @@ fn make_account(
     weekly_pct: u8,
 ) -> AccountRecord {
     AccountRecord {
+        facets: Default::default(),
         id: AccountId(id.to_string()),
         label: id.to_string(),
         provider,

@@ -120,6 +120,8 @@ pub enum AccountReadiness {
 /// Enrolled account metadata stored in `vapord`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountRecord {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub facets: BTreeMap<String, serde_json::Value>,
     pub id: AccountId,
     pub label: String,
     pub provider: ProviderKind,
@@ -509,6 +511,11 @@ pub struct DismissTaskResponse {
 /// Known project directory discovered under `~/src` or active Rex sessions (`GET /v1/projects`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProjectInfo {
+    /// Opaque key for synchronized project facets across workspace reads.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub facet_id: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub facets: BTreeMap<String, serde_json::Value>,
     pub name: String,
     pub path: String,
     pub active_rex_session: bool,
@@ -1192,6 +1199,8 @@ pub struct ForumThread {
 /// First-party `@vapor/forum` post record.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ForumPost {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub facets: BTreeMap<String, serde_json::Value>,
     pub id: String,
     pub thread_id: String,
     pub project: String,
@@ -1357,6 +1366,7 @@ mod tests {
         };
 
         let ready_account = AccountRecord {
+            facets: Default::default(),
             id: AccountId("claude:work".to_string()),
             label: "work@example.com".to_string(),
             provider: ProviderKind::Claude,
@@ -1370,6 +1380,7 @@ mod tests {
         };
 
         let limited_account = AccountRecord {
+            facets: Default::default(),
             id: AccountId("codex:team".to_string()),
             label: "team@example.com".to_string(),
             provider: ProviderKind::Codex,
@@ -1396,6 +1407,7 @@ mod tests {
         };
 
         let held_account = AccountRecord {
+            facets: Default::default(),
             id: AccountId("claude:personal".to_string()),
             label: "personal@example.com".to_string(),
             provider: ProviderKind::Claude,
@@ -1411,6 +1423,7 @@ mod tests {
         };
 
         let signed_out_account = AccountRecord {
+            facets: Default::default(),
             id: AccountId("antigravity:local".to_string()),
             label: "Antigravity (local)".to_string(),
             provider: ProviderKind::Antigravity,
@@ -1504,6 +1517,8 @@ mod tests {
         };
 
         let project_info = ProjectInfo {
+            facets: Default::default(),
+            facet_id: String::new(),
             name: "vapor".to_string(),
             path: "/Users/dev/src/vapor".to_string(),
             active_rex_session: true,

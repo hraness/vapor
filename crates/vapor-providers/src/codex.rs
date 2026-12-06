@@ -415,6 +415,7 @@ mod tests {
 
     fn account_for(provider: ProviderKind, id: &str, config_dir: Option<&Path>) -> AccountRecord {
         AccountRecord {
+            facets: Default::default(),
             id: AccountId(id.to_string()),
             label: id.to_string(),
             provider,

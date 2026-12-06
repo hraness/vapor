@@ -67,3 +67,8 @@ Use Python 3.11+ to run `python3 scripts/generate-surface.py` after a change. Th
 check compares all generated Rust and Swift sources with a fresh compilation. The Apple SDK
 release includes `VaporSurfaceTokens.swift` for the native client. Replay the affected
 journey when translating a surface change into the native adapters.
+
+The signed ejection regression runs with `cargo test -p vapord --bin vapor-plugin-host ejected::tests`.
+It edits a synthetic built-in source, syncs the signed bytes to a second store, approves its scopes there,
+and checks the resulting slot. A linked daemon publishes edits to `bonsai-namer/plugin.ts` or
+`forum/plugin.ts` on its next sync. The author's signing key stays in the private local state directory.

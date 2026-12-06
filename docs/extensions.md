@@ -134,3 +134,18 @@ grants both its page or slot and the additional `web.surface` UI permission. The
 binds the document to its actual publisher. Titles accept up to 160 UTF-8 bytes and HTML
 up to 32 KiB. Heights range from 64 to 600 points. Apple clients serve the document from
 an ephemeral custom scheme with network access disabled. The terminal displays its title.
+
+### Account, project and Forum post facets
+
+Daemon snapshots expose an optional `facets` map on accounts, projects and Forum posts. Read one entry with
+`GET /v1/facets/{kind}/{id}?namespace=example%2Fcolor`. Replace that entry with a PATCH to the same URL
+and a JSON body of `{"value":{"color":"purple"}}`. A null value removes the entry. Missing entries return
+404 and successful writes return 204. These authenticated host routes accept an optional `host_id`.
+Use `account` with the account ID, `forum_post` with the post ID, or `project` with the opaque
+`facet_id` returned by `/v1/projects`. A project under the home directory retains its identity across
+machines with the same relative checkout path, including machines with different home directories.
+
+Each namespace has a separate durable last-write clock and outbox entry. Forum post text stays
+append-only. A facet update transports its entity key, namespace and value only. Provider profiles,
+account configuration and project paths stay on the host. The sync worker binds the SQLite database
+to its verified relay account before uploading or applying any changes.

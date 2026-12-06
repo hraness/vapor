@@ -1297,7 +1297,22 @@ impl DaemonState {
             tokio::task::spawn_blocking(move || scan_src_git_repos(&home, &host_for_scan))
                 .await
                 .unwrap_or_default();
-        cap_listed_projects(merge_projects_with_rex(scanned, &sessions, &host_id))
+        let mut projects =
+            cap_listed_projects(merge_projects_with_rex(scanned, &sessions, &host_id));
+        let home = self.effective_home_dir();
+        for project in &mut projects {
+            project.facet_id = vapor_store::facets::project_id(Path::new(&project.path), &home);
+        }
+        let mut bags = self
+            .entity_facets(
+                "project",
+                projects.iter().map(|p| p.facet_id.clone()).collect(),
+            )
+            .await;
+        for project in &mut projects {
+            project.facets = bags.remove(&project.facet_id).unwrap_or_default();
+        }
+        projects
     }
 
     /// Routes `req` into Rex via `route_dispatch`, spawns the Rex session/window/block,
@@ -1828,17 +1843,60 @@ impl DaemonState {
 
     /// Captures a point-in-time `PoolSnapshot`.
     pub async fn snapshot(&self) -> PoolSnapshot {
-        let ledger = self.inner.ledger.read().await;
-        ledger.snapshot(Self::now_secs())
+        let mut snapshot = self.inner.ledger.read().await.snapshot(Self::now_secs());
+        let mut bags = self
+            .entity_facets(
+                "account",
+                snapshot.accounts.iter().map(|a| a.id.0.clone()).collect(),
+            )
+            .await;
+        for account in &mut snapshot.accounts {
+            account.facets = bags.remove(&account.id.0).unwrap_or_default();
+        }
+        snapshot
+    }
+
+    async fn populate_account_facets(&self, account: &mut AccountRecord) {
+        let mut facets = self
+            .entity_facets("account", vec![account.id.0.clone()])
+            .await;
+        account.facets = facets.remove(&account.id.0).unwrap_or_default();
+    }
+
+    pub(crate) async fn populate_event_facets(&self, event: &mut PoolEvent) {
+        if let PoolEvent::AccountUpdated(account) = event {
+            self.populate_account_facets(account).await;
+        }
+    }
+
+    async fn entity_facets(
+        &self,
+        kind: &'static str,
+        ids: Vec<String>,
+    ) -> std::collections::BTreeMap<String, vapor_store::facets::FacetBag> {
+        if ids.is_empty() {
+            return Default::default();
+        }
+        let state = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let db = state.vapor_store().map_err(|e| e.to_string())?;
+            db.record_facets(kind, ids.iter())
+        })
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
     }
 
     /// Inserts or updates an account, persists state, and broadcasts `PoolEvent::AccountUpdated`.
     ///
     /// If `earned_reset_available` is true on the account's usage snapshot, also triggers
     /// `trigger_reset_hook` (broadcasting `PoolEvent::ResetEligible` and spawning the hook if set).
-    pub async fn upsert_account(&self, account: AccountRecord) -> io::Result<AccountRecord> {
+    pub async fn upsert_account(&self, mut account: AccountRecord) -> io::Result<AccountRecord> {
+        // Full account edits may contain a stale view; only the scoped facet endpoint owns this map.
+        account.facets.clear();
         let account_id = account.id.clone();
-        let stored = {
+        let mut stored = {
             let mut ledger = self.inner.ledger.write().await;
             ledger.upsert_account(account);
             ledger
@@ -1848,6 +1906,7 @@ impl DaemonState {
         };
 
         self.persist().await?;
+        self.populate_account_facets(&mut stored).await;
         self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
 
         if stored
@@ -2617,6 +2676,8 @@ fn scan_src_git_repos(home: &Path, host_id: &HostId) -> Vec<ScannedProject> {
         let mtime = repo_latest_mtime(&path);
         projects.push(ScannedProject {
             info: ProjectInfo {
+                facets: Default::default(),
+                facet_id: String::new(),
                 name: name.to_string(),
                 path: path.to_string_lossy().into_owned(),
                 active_rex_session: false,
@@ -2670,6 +2731,8 @@ fn merge_projects_with_rex(
                 label_key,
                 ScannedProject {
                     info: ProjectInfo {
+                        facets: Default::default(),
+                        facet_id: String::new(),
                         name: sess.label.clone(),
                         path: cwd.to_string(),
                         active_rex_session: true,

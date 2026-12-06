@@ -311,6 +311,12 @@ impl TsPluginEngine {
     pub fn plugin_ids(&self) -> Vec<String> {
         self.plugins.iter().map(|p| p.id.clone()).collect()
     }
+    pub fn declared_slots(&self, id: &str) -> &[String] {
+        self.plugins
+            .iter()
+            .find(|p| p.id == id)
+            .map_or(&[], |p| p.slots.as_slice())
+    }
     pub fn register_ts_plugin(&mut self, id: &str, src: &str) -> Result<(), String> {
         self.register_ts_plugin_with_limits(id, src, self.limits)
     }
@@ -330,7 +336,9 @@ impl TsPluginEngine {
         )?;
         let (declared, slots): (String, Vec<String>) =
             serde_json::from_value(descriptor).map_err(|e| e.to_string())?;
-        if declared != id {
+        if declared != id
+            && !vapor_store::personal_lens_parent(id).is_some_and(|(_, parent)| parent == declared)
+        {
             return Err("plugin identity mismatch".into());
         }
         let p = Plugin {
@@ -407,10 +415,19 @@ impl TsPluginEngine {
         arg: &Value,
         mut node: ViewNode,
     ) -> Result<ViewNode, String> {
+        // A locally approved personal fork replaces its built-in only for the slots it declares.
+        let overridden = |plugin: &Plugin| {
+            self.plugins.iter().any(|fork| {
+                fork.permits(id)
+                    && fork.slots.iter().any(|s| s == id)
+                    && vapor_store::personal_lens_parent(&fork.id)
+                        .is_some_and(|(_, parent)| parent == plugin.id)
+            })
+        };
         for p in self
             .plugins
             .iter()
-            .filter(|p| p.permits(id) && p.slots.iter().any(|s| s == id))
+            .filter(|p| p.permits(id) && p.slots.iter().any(|s| s == id) && !overridden(p))
         {
             let Ok(out) = run(
                 p.limits,

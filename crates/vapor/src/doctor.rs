@@ -1095,6 +1095,7 @@ mod tests {
         observed_at_secs: Option<u64>,
     ) -> AccountRecord {
         AccountRecord {
+            facets: Default::default(),
             id: AccountId(id.to_string()),
             label: id.to_string(),
             provider: ProviderKind::Claude,

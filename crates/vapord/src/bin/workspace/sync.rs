@@ -346,6 +346,11 @@ pub fn execute(input: &[u8]) -> Result<(), String> {
                 identity.device.id
             }
         };
+        #[cfg(unix)]
+        if let Some(dir) = std::env::var_os("VAPOR_LOCAL_PLUGIN_DIR") {
+            // Invalid drafts remain editable. A source error must not block unrelated sync.
+            super::ejected::publish(&db, &job.path, std::path::Path::new(&dir));
+        }
         cycle(&client, &db, &device, job.pull, job.push).await
     });
     serde_json::to_writer(std::io::stdout().lock(), &result).map_err(|e| e.to_string())

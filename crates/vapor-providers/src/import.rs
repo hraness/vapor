@@ -141,6 +141,7 @@ fn discover_default_claude(
 
         push_unique(
             AccountRecord {
+                facets: Default::default(),
                 id,
                 label,
                 provider: ProviderKind::Claude,
@@ -199,6 +200,7 @@ fn discover_default_codex(
 
         push_unique(
             AccountRecord {
+                facets: Default::default(),
                 id,
                 label,
                 provider: ProviderKind::Codex,
@@ -236,6 +238,7 @@ fn discover_local_antigravity(
 
     push_unique(
         AccountRecord {
+            facets: Default::default(),
             id: AccountId("antigravity:local".to_string()),
             label: "Antigravity (local)".to_string(),
             provider: ProviderKind::Antigravity,
@@ -286,6 +289,7 @@ fn discover_vapor_profiles(
             let slug = sanitize_id_component(name);
             push_unique(
                 AccountRecord {
+                    facets: Default::default(),
                     id: AccountId(format!("{}:{slug}", provider.as_str())),
                     label: name.to_string(),
                     provider,

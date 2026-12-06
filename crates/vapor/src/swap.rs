@@ -1871,6 +1871,7 @@ mod tests {
         earned_reset: bool,
     ) -> AccountRecord {
         AccountRecord {
+            facets: Default::default(),
             id: AccountId(id.to_string()),
             label: label.to_string(),
             provider: ProviderKind::Codex,

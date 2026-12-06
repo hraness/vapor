@@ -58,6 +58,8 @@ proptest! {
     ) {
         let projects: Vec<ProjectInfo> = (0..6)
             .map(|i| ProjectInfo {
+                facets: Default::default(),
+                facet_id: String::new(),
                 name: format!("proj-{i}"),
                 path: format!("/Users/dev/src/proj-{i}"),
                 active_rex_session: i < sessions.len(),

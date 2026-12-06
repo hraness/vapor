@@ -300,6 +300,7 @@ mod tests {
 
     fn claude_account(id: &str, config_dir: Option<&Path>) -> AccountRecord {
         AccountRecord {
+            facets: Default::default(),
             id: AccountId(id.to_string()),
             label: id.to_string(),
             provider: ProviderKind::Claude,

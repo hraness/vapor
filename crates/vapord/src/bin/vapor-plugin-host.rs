@@ -1,4 +1,7 @@
 //! Single-request desktop host for approved TypeScript workspace presenters.
+#[cfg(unix)]
+#[path = "workspace/ejected.rs"]
+mod ejected;
 #[path = "workspace/relay_stream.rs"]
 mod relay_stream;
 #[path = "workspace/sync.rs"]

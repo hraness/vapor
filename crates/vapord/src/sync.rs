@@ -57,7 +57,7 @@ pub async fn run(
                 Some("--sync-exchange"),
                 &input,
                 Duration::from_secs(120),
-                None,
+                crate::plugin_host::local_directory(),
             )
             .await?;
             let parsed: Result<Reply, String> =

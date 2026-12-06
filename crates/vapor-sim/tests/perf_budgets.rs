@@ -10,6 +10,8 @@ fn measure_hot_path_budgets() {
     // 1. route_dispatch p99 latency across 100 active Rex sessions
     let projects: Vec<ProjectInfo> = (0..50)
         .map(|i| ProjectInfo {
+            facets: Default::default(),
+            facet_id: String::new(),
             name: format!("project-{i}"),
             path: format!("/Users/dev/src/project-{i}"),
             active_rex_session: i % 2 == 0,

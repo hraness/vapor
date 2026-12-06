@@ -311,6 +311,7 @@ mod tests {
 
     fn make_account(id: &str, provider: ProviderKind) -> AccountRecord {
         AccountRecord {
+            facets: Default::default(),
             id: AccountId(id.to_string()),
             label: id.to_string(),
             provider,
@@ -715,6 +716,7 @@ mod tests {
                     supports_images,
                 )| {
                     AccountRecord {
+                        facets: Default::default(),
                         id: AccountId(id.clone()),
                         label: id,
                         provider,
