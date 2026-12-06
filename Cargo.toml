@@ -71,9 +71,6 @@ opt-level = 2
 [profile.dev.package.ratatui]
 opt-level = 2
 
-[profile.dev.package.vapor-providers]
-opt-level = 2
-
 [profile.dev.package.vapor-tui]
 opt-level = 2
 

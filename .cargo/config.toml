@@ -1,4 +1,0 @@
-# Rust ships LLD on this target. Fold machine-identical sections only when their
-# addresses are unobservable, including repeated Axum/Tokio monomorphizations.
-[target.x86_64-unknown-linux-gnu]
-rustflags = ["-C", "link-arg=-Wl,--icf=safe"]
