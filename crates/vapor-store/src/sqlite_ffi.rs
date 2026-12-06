@@ -94,12 +94,17 @@ impl SqlRow {
         self.get_i64(idx).max(0) as u64
     }
 
+    fn text(&self, idx: usize) -> &str {
+        self.0.get(idx).and_then(SqlVal::as_str).unwrap_or_default()
+    }
+
     pub fn get_string(&self, idx: usize) -> String {
-        self.0
-            .get(idx)
-            .and_then(SqlVal::as_str)
-            .unwrap_or_default()
-            .to_string()
+        self.text(idx).to_owned()
+    }
+
+    /// Decode the stored text in place using the same byte-slice parser as the wire format.
+    pub fn json<T: serde::de::DeserializeOwned>(&self, idx: usize) -> serde_json::Result<T> {
+        serde_json::from_slice(self.text(idx).as_bytes())
     }
 
     pub fn get_opt_string(&self, idx: usize) -> Option<String> {

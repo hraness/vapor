@@ -24,13 +24,17 @@ const base=process.argv[2];
 const row=id=>({id,email:id+'@example.test'});
 const flag=name=>existsSync(join(base,name));
 export const codexProfileHomes=(_c,id)=>({work:{home:join(base,'codex-profiles',(id==='one'?'1':'2').repeat(64),'home')}});
-export const accountAllowedHere=(_c,_f,id)=>id==='one';
-export const localCodexCapacity=async c=>({accounts:c.localCodex.profiles.map(p=>({id:p.id,usable:true})),holdBack:false});
+export const accountAllowedHere=(c,_f,id)=>id==='one'||c.bothHere===true;
+export const localCodexCapacity=async c=>({accounts:c.localCodex.profiles.map(p=>({id:p.id,usable:true})),holdBack:c.reserveLastAccount===true&&flag('anotherSpent')});
 export const inspectCodexProfileQualification=async({id})=>({qualified:!flag('expired'),custody:flag('fenced')?'needs_reconciliation':'available',accountKey:'3'.repeat(64)});
 export const qualifyCodexProfile=async()=>{if(flag('expired'))unlinkSync(join(base,'expired'));return{state:'collected'}};
 export const resolveCodexProfile=async()=>({profileKey:'1'.repeat(64),accountKey:'3'.repeat(64),executable:join(base,'client'),lockDir:base,home:base,sqliteHome:join(base,'sqlite')});
 export const directCodexEnvironment=(p,env)=>({...env,CODEX_HOME:p.home,CODEX_SQLITE_HOME:p.sqliteHome});
-export const verifyCodexProfileAuth=async()=>({identityVerified:true,accountKey:'3'.repeat(64),status:{}});
+export const verifyCodexProfileAuth=async()=>{
+ if(flag('removeSeatAtAuth')){const path=join(base,'.config/diocles/config.json');const cfg=JSON.parse(readFileSync(path));cfg.localCodex.profiles=cfg.localCodex.profiles.filter(s=>s.id!=='one');writeFileSync(path,JSON.stringify(cfg));}
+ if(flag('enableReserveAtAuth')){const path=join(base,'.config/diocles/config.json');const cfg=JSON.parse(readFileSync(path));cfg.reserveLastAccount=true;writeFileSync(path,JSON.stringify(cfg));}
+ return {identityVerified:true,accountKey:'3'.repeat(64),status:{}};
+};
 export const withQualifiedClient=async(_args,fn)=>{
  const first={kind:'primary',usedPercent:12,windowDurationMins:300,resetsAt:2100000000};
  const second={kind:'secondary',usedPercent:34,windowDurationMins:10080,resetsAt:2100000000};
@@ -82,6 +86,17 @@ def main(binary):
         (home/'identityConflict').touch(); conflict=subprocess.run(command('observe',KEY),capture_output=True,timeout=5); assert conflict.returncode and not conflict.stdout; (home/'identityConflict').unlink()
         bad=subprocess.run(command('launch',KEY,binary,'--config','model_provider="other"'),capture_output=True,timeout=5);assert bad.returncode and not (home/'record').exists()
         (home/'limited').touch(); denied=subprocess.run(command('launch',KEY,binary),capture_output=True,timeout=5);assert denied.returncode and not (home/'record').exists();(home/'limited').unlink()
+        config_path=home/'.config/diocles/config.json'
+        initial=config_path.read_text()
+        (home/'removeSeatAtAuth').touch(); withdrawn=subprocess.run(command('launch',KEY,binary),capture_output=True,timeout=5)
+        assert withdrawn.returncode and not (home/'record').exists(); (home/'removeSeatAtAuth').unlink(); config_path.write_text(initial)
+        config=json.loads(initial); config['bothHere']=True; config_path.write_text(json.dumps(config))
+        (home/'enableReserveAtAuth').touch(); (home/'anotherSpent').touch()
+        refused=subprocess.run(command('launch',KEY,binary),capture_output=True,timeout=5)
+        assert refused.returncode and b'reserve_held' in refused.stderr and not (home/'record').exists()
+        assert all(s['reason']=='reserve_held' for s in read('inventory')) and read('observe',KEY)['reason']=='reserve_held'
+        (home/'anotherSpent').unlink(); (home/'enableReserveAtAuth').unlink()
+        assert all(s['ready'] for s in read('inventory'))  # Both seats have room with reserve enabled.
         pid,master=pty.fork()
         if pid==0: os.execv(node,command('launch',KEY,binary,'--model','fixture'))
         output=b'';end=time.monotonic()+15

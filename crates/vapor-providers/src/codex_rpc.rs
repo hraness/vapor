@@ -393,25 +393,36 @@ pub fn onboarding_login(
             .call("account/rateLimits/read", json!({}), deadline)
             .ok();
         let last = get(&mut client).ok()?;
-        if last.get("account") != Some(a) || revision != client.auth_revision {
+        if last.get("account") != Some(a) {
             return None;
         }
-        limits.as_ref().and_then(|limits| {
-            let account_id = limits.get("accountId")?.as_str()?;
-            if account_id.is_empty()
-                || account_id.len() > 512
-                || a.get("accountId")
-                    .and_then(Value::as_str)
-                    .is_some_and(|id| id != account_id)
-            {
-                return None;
-            }
-            Some(onboarding_key(
-                account_id,
-                email,
-                a.get("workspaceName").and_then(Value::as_str),
-            ))
-        })
+        if let (Some(id), Some(meter)) = (
+            a.get("accountId").and_then(Value::as_str),
+            limits
+                .as_ref()
+                .and_then(|v| v.get("accountId"))
+                .and_then(Value::as_str),
+        ) && id != meter
+        {
+            return None;
+        }
+        // Native startup can announce an account update between two identical
+        // reads. The second read confirms the displayed subject. Only a quiet
+        // interval can bind that subject to the payer from the intervening meter.
+        limits
+            .as_ref()
+            .filter(|_| revision == client.auth_revision)
+            .and_then(|limits| {
+                let account_id = limits.get("accountId")?.as_str()?;
+                if account_id.is_empty() || account_id.len() > 512 {
+                    return None;
+                }
+                Some(onboarding_key(
+                    account_id,
+                    email,
+                    a.get("workspaceName").and_then(Value::as_str),
+                ))
+            })
     } else {
         None
     };
@@ -1348,6 +1359,44 @@ mod tests {
         perms.set_mode(0o755);
         fs::set_permissions(&path, perms).expect("chmod +x");
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn onboarding_missing_limits_id_retains_subject_but_conflicting_id_declines() {
+        let dir = unique_temp_dir("onboard-subject");
+        let bin = write_mock_codex(
+            &dir,
+            "fake-codex",
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys
+for line in sys.stdin:
+    msg=json.loads(line)
+    if 'id' not in msg: continue
+    kind=msg.get('method')
+    if kind=='initialize': out={}
+    elif kind=='account/read':
+        assert msg['params']['refreshToken'] is False
+        out={'account':{'type':'chatgpt','email':'test@example.test','accountId':'expected'}}
+    elif kind=='account/rateLimits/read':
+        if pathlib.Path('notify').exists():
+            print(json.dumps({'method':'account/updated','params':{}}), flush=True)
+        out={'accountId':'conflict'} if pathlib.Path('conflict').exists() else ({'accountId':'expected'} if pathlib.Path('notify').exists() else {'rateLimits': {}})
+    else: break
+    print(json.dumps({'id':msg['id'],'result':out}), flush=True)
+"#,
+        );
+        let lookup = || onboarding_login(bin.to_str().unwrap(), &dir, true, Duration::from_secs(2));
+        let observed = lookup().unwrap();
+        assert_eq!(observed.email, "test@example.test");
+        assert!(observed.identity.is_none());
+        fs::write(dir.join("notify"), "").unwrap();
+        let confirmed = lookup().unwrap();
+        assert_eq!(confirmed.email, "test@example.test");
+        assert!(confirmed.identity.is_none());
+        fs::write(dir.join("conflict"), "").unwrap();
+        assert!(lookup().is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

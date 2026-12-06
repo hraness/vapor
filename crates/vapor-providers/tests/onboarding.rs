@@ -279,3 +279,45 @@ fn absent_declarations_are_disabled_without_touching_held_or_remote_enrollments(
     );
     std::fs::remove_dir(home).unwrap();
 }
+
+#[test]
+fn missing_native_payer_id_holds_only_the_ambiguous_login() {
+    let mut inv = LocalAccountInventory::default();
+    let first = local();
+    inv.add_native_with_login(
+        first.clone(),
+        None,
+        false,
+        Some("independent@example.test".into()),
+    );
+    let mut second = first.clone();
+    second.id = AccountId("codex:second".into());
+    second.config_dir = Some("/fixture/second".into());
+    inv.add_native_with_login(second.clone(), None, true, Some("a@example.test".into()));
+    inv.add_managed(seat('a', 'a', true));
+    let mut ledger = PoolLedger::new();
+    let result = inv.apply(&mut ledger);
+    assert_eq!(
+        ledger.get_account(&first.id).unwrap().readiness,
+        AccountReadiness::Ready
+    );
+    assert!(matches!(
+        ledger.get_account(&second.id).unwrap().readiness,
+        AccountReadiness::Limited { .. }
+    ));
+    assert!(
+        result
+            .response
+            .inventory
+            .iter()
+            .any(|r| r.account_id.as_ref() == Some(&second.id)
+                && r.reason.as_deref() == Some("identity_unverified"))
+    );
+    assert_eq!(
+        ledger
+            .accounts()
+            .filter(|r| r.readiness == AccountReadiness::Ready)
+            .count(),
+        2
+    );
+}

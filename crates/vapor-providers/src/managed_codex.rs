@@ -83,7 +83,8 @@ fn arguments(home: &Path, op: &str) -> Vec<String> {
         home.to_string_lossy().into_owned(),
     ]
 }
-fn read<T: serde::de::DeserializeOwned>(home: &Path, op: &str, key: Option<&str>) -> io::Result<T> {
+
+fn read_output(home: &Path, op: &str, key: Option<&str>) -> io::Result<Vec<u8>> {
     let mut child = Command::new(node()?)
         .args(arguments(home, op))
         .args(key)
@@ -136,7 +137,11 @@ fn read<T: serde::de::DeserializeOwned>(home: &Path, op: &str, key: Option<&str>
     if bytes.len() > 131072 {
         return Err(io::Error::other("Diocles response too large"));
     }
-    serde_json::from_slice(&bytes).map_err(io::Error::other)
+    Ok(bytes)
+}
+
+fn read<T: serde::de::DeserializeOwned>(home: &Path, op: &str, key: Option<&str>) -> io::Result<T> {
+    serde_json::from_slice(&read_output(home, op, key)?).map_err(io::Error::other)
 }
 
 pub fn inventory(home: &Path) -> io::Result<Vec<ManagedCodexSeat>> {

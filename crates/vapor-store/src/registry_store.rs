@@ -140,7 +140,7 @@ impl VaporStore {
             if prior.is_some_and(|r|!r.get_string(0).eq_ignore_ascii_case(publisher)){
                 return Err("plugin signer does not match the installed publisher".into());
             }
-            let grants=prior.map(|r|serde_json::from_str::<PluginPermissions>(&r.get_string(2))).transpose().map_err(|e|e.to_string())?;
+            let grants=prior.map(|r|r.json::<PluginPermissions>(2)).transpose().map_err(|e|e.to_string())?;
             let diff=diff_plugin_permissions(grants.as_ref(),&package.permissions);
             let state=prior.map(|r|(r.get_string(1),r.get_string(2),r.get_i64(3)));
             let precondition=serde_json::to_vec(&(host,&package.id,&package.version,publisher,&digest,&diff,state)).map_err(|e|e.to_string())?;

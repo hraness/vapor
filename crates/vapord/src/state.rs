@@ -28,13 +28,7 @@ use crate::rex_client::{BlockProcess, CliRexClient, RexClient, locate_focus_targ
 use crate::tasks::TaskStore;
 use vapor_store::VaporStore;
 
-// Use one Tokio task representation for the daemon's infrequent background jobs.
-fn spawn_background(
-    future: impl Future<Output = ()> + Send + 'static,
-) -> tokio::task::JoinHandle<()> {
-    let task: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(future);
-    tokio::spawn(task)
-}
+use crate::spawn_background;
 
 /// Whether a process with this pid still exists. A pid we may not signal still exists.
 #[cfg(unix)]
@@ -813,9 +807,9 @@ impl DaemonState {
                 PoolEvent::TaskUpdated(task)
             };
             self.publish(task_event);
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if tokio::runtime::Handle::try_current().is_ok() {
                 let state = self.clone();
-                handle.spawn(async move {
+                spawn_background(async move {
                     if let Err(err) = state.persist_tasks().await {
                         eprintln!("vapord: failed to persist vapor.db: {err}");
                     }
@@ -939,11 +933,11 @@ impl DaemonState {
 
     /// Names `task_id` automatically after `delay`, off the caller's path.
     fn schedule_auto_name(&self, task_id: String, reason: &'static str, delay: Duration) {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        if tokio::runtime::Handle::try_current().is_err() {
             return;
-        };
+        }
         let state = self.clone();
-        handle.spawn(async move {
+        spawn_background(async move {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
                 if let Ok(mut naming) = state.inner.runtime.naming.lock()
@@ -1253,12 +1247,12 @@ impl DaemonState {
         {
             return;
         }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        if tokio::runtime::Handle::try_current().is_err() {
             return;
-        };
+        }
         let state = self.clone();
         let task_id = task.id.clone();
-        handle.spawn(async move {
+        spawn_background(async move {
             let _guard = state.inner.runtime.relabel_lock.lock().await;
             let Some(latest) = state.get_task(&task_id) else {
                 return;
@@ -2131,6 +2125,32 @@ impl DaemonState {
         &self,
         home_dir: &Path,
     ) -> io::Result<ImportAccountsResponse> {
+        let (response, changed) = self
+            .reconcile_local_accounts(home_dir, vapor_providers::onboarding::Reconcile::Import)
+            .await?;
+        self.invalidate_native_login().await;
+        if (changed
+            || response
+                .inventory
+                .iter()
+                .any(|r| r.provider == ProviderKind::Antigravity))
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let state = self.clone();
+            spawn_background(async move {
+                if let Err(err) = state.probe_local_usage().await {
+                    eprintln!("vapord: background probe after account import failed: {err}");
+                }
+            });
+        }
+        Ok(response)
+    }
+
+    pub(crate) async fn reconcile_local_accounts(
+        &self,
+        home_dir: &Path,
+        scope: vapor_providers::onboarding::Reconcile<'_>,
+    ) -> io::Result<(ImportAccountsResponse, bool)> {
         let _import = self.inner.runtime.account_import_lock.lock().await;
         let home = home_dir.to_path_buf();
         let existing = self
@@ -2148,33 +2168,18 @@ impl DaemonState {
         .map_err(io::Error::other)?;
         let applied = {
             let mut ledger = self.inner.ledger.write().await;
-            discovered.apply_for_host(&mut ledger, Some(self.host_id()))
+            crate::qualification::apply_inventory(discovered, &mut ledger, self, scope)?
         };
         *self.inner.runtime.native_codex_displays.write().await = applied.native_displays;
         *self.inner.runtime.managed_codex_displays.write().await =
             (Self::now_secs(), applied.managed_displays);
-        self.invalidate_native_login().await;
         if !applied.changed.is_empty() {
             self.persist().await?;
             for acc in &applied.changed {
                 self.emit_event(PoolEvent::AccountUpdated(acc.clone()));
             }
         }
-        let refresh = !applied.changed.is_empty()
-            || applied
-                .response
-                .inventory
-                .iter()
-                .any(|r| r.provider == ProviderKind::Antigravity);
-        if refresh && tokio::runtime::Handle::try_current().is_ok() {
-            let state = self.clone();
-            spawn_background(async move {
-                if let Err(err) = state.probe_local_usage().await {
-                    eprintln!("vapord: background probe after account import failed: {err}");
-                }
-            });
-        }
-        Ok(applied.response)
+        Ok((applied.response, !applied.changed.is_empty()))
     }
 
     /// Marks an account as `AccountReadiness::Held { reason }` without clobbering `usage` or
@@ -2348,6 +2353,7 @@ impl DaemonState {
             self.refresh_managed_display(&accounts, home_dir, now)
         );
         let mut bindings = BTreeMap::new();
+        let mut needs_seat_comparison = false;
         if !updated.is_empty() {
             let stored_accounts = {
                 let mut ledger = self.inner.ledger.write().await;
@@ -2368,7 +2374,14 @@ impl DaemonState {
                             if vapor_providers::onboarding::managed_readiness_owned(
                                 &current.readiness,
                             ) {
-                                current.readiness = account.readiness;
+                                if account.readiness == AccountReadiness::Ready
+                                    && current.readiness != AccountReadiness::Ready
+                                {
+                                    // A newly qualified identity may be an alias of an enrolled native or work seat.
+                                    needs_seat_comparison = true;
+                                } else {
+                                    current.readiness = account.readiness;
+                                }
                             }
                             current.usage = account.usage;
                             ledger.upsert_account(current.clone());
@@ -2429,6 +2442,13 @@ impl DaemonState {
             }
         }
 
+        if needs_seat_comparison {
+            self.reconcile_local_accounts(
+                home_dir,
+                vapor_providers::onboarding::Reconcile::Enrolled,
+            )
+            .await?;
+        }
         let pending: Vec<_> = bindings
             .iter()
             .map(|(id, b)| (id.clone(), b.key.clone(), b.at))
@@ -3068,11 +3088,11 @@ impl DaemonState {
             return;
         };
 
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        if tokio::runtime::Handle::try_current().is_err() {
             return;
-        };
+        }
 
-        handle.spawn(async move {
+        spawn_background(async move {
             #[cfg(unix)]
             let mut command = {
                 let mut c = tokio::process::Command::new("sh");

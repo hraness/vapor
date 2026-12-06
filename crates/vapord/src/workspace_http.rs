@@ -815,7 +815,7 @@ pub(crate) async fn ml_request(
     let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    tokio::spawn(async move {
+    crate::spawn_background(async move {
         let _ = connection.await;
     });
     let req = hyper::Request::post(format!("/v1/ml/{cap}"))

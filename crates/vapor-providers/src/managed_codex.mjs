@@ -126,7 +126,7 @@ async function run() {
   }
   if (op === "observe") {
     const none = { reason: row.reason, usage: null, subject: null, plan: null };
-    if (!row.ready && row.reason !== "quota_limited") return report(none);
+    if (!row.ready && !["quota_limited", "reserve_held"].includes(row.reason)) return report(none);
     const result = await profiles.withQualifiedClient(
       { config: cfg, id: p.id },
       async (client, identity, status) => {
@@ -155,7 +155,7 @@ async function run() {
           five_hour = null;
         }
         const quota = capacity.summarizeCodexWindows(status, Date.now());
-        const reason = quota.quotaLimited ? "quota_limited" : "ready";
+        const reason = quota.quotaLimited ? "quota_limited" : row.reason === "reserve_held" ? "reserve_held" : "ready";
         const native = await client.request("account/read", {
             refreshToken: false,
           }),
@@ -297,6 +297,28 @@ async function run() {
             .quotaLimited
         )
           denied("quota_limited");
+        const currentPolicy = load(configPath);
+        if (
+          currentPolicy.localCodex?.enabled !== true ||
+          currentPolicy.device?.id !== cfg.device.id ||
+          currentPolicy.localCodex.authorityDeviceId !== cfg.device.id ||
+          !currentPolicy.localCodex.profiles.some((seat) => seat.id === p.id && seat.email === p.email)
+        ) denied("unavailable");
+        if (!policy.accountAllowedHere(currentPolicy, "codex", p.id))
+          denied("other_machine");
+        if (currentPolicy.reserveLastAccount === true) {
+          const family = await capacity.localCodexCapacity(currentPolicy, Date.now(), {
+            refresh: false,
+            reserveOnly: true,
+            // The selected work folder was qualified and authenticated under our
+            // lock above. Counting that lock as another busy member would hold
+            // the reserve a seat early. Diocles still checks every native ledger.
+            inspect: (request) => request.id === p.id
+              ? { ...profile, qualified: true, blocked: false, busy: false }
+              : profiles.inspectCodexProfileQualification(request),
+          });
+          if (!family || family.holdBack !== false) denied("reserve_held");
+        }
         if (canceled) denied("unavailable");
         runningProfile = profile;
         const sessionId = randomUUID(),

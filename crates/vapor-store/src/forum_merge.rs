@@ -26,7 +26,7 @@ pub(super) fn merge(conn: &SqliteConn, incoming: &SyncChange) -> Result<SyncChan
         .unwrap_or(0);
     for field in fields {
         let key = field.get_string(0);
-        let value: Value = serde_json::from_str(&field.get_string(1)).map_err(|e| e.to_string())?;
+        let value: Value = field.json(1).map_err(|e| e.to_string())?;
         let local = HlcStamp(field.get_string(2));
         let stamp = incoming.col_hlcs.get(&key).unwrap_or(&incoming.hlc);
         let fenced =

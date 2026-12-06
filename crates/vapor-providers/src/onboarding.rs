@@ -24,6 +24,14 @@ struct Candidate {
     source: ImportSource,
     identity: Option<String>,
     reason: Option<String>,
+    login: Option<String>,
+}
+
+#[derive(Copy, Clone)]
+pub enum Reconcile<'a> {
+    Import,
+    Enrolled,
+    Qualify(&'a AccountId),
 }
 
 pub struct AppliedImport {
@@ -70,12 +78,13 @@ pub fn discover_local_inventory(
         .ok()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "codex".into());
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(10);
     let root = home.join(".config/vapor/profiles");
     for mut record in accounts {
         let path = record.config_dir.as_deref().map(Path::new);
         let managed_by_vapor = path.is_some_and(|p| p.starts_with(&root));
         let mut key = None;
+        let mut login_hint = None;
         if record.provider == ProviderKind::Codex
             && let Some(path) = path
         {
@@ -84,7 +93,7 @@ pub fn discover_local_inventory(
             }
             let remaining = deadline
                 .saturating_duration_since(Instant::now())
-                .min(Duration::from_secs(3));
+                .min(Duration::from_secs(5));
             // Native helpers consult the OS user's keychain. When inspecting another home,
             // report the candidate without attributing the current user's login to it.
             let same_user = std::env::var_os("HOME").is_some_and(|value| Path::new(&value) == home);
@@ -96,6 +105,7 @@ pub fn discover_local_inventory(
             };
             if let Some(login) = login {
                 key = login.identity;
+                login_hint = Some(login.email.to_lowercase());
                 if !managed_by_vapor
                     && let Some(stamp) = stamp
                     && let Ok(time) =
@@ -117,7 +127,7 @@ pub fn discover_local_inventory(
                 };
             }
         }
-        out.add_native(record, key, managed_by_vapor);
+        out.add_native_with_login(record, key, managed_by_vapor, login_hint);
     }
     out
 }
@@ -185,6 +195,16 @@ impl LocalAccountInventory {
         identity: Option<String>,
         vapor_profile: bool,
     ) {
+        self.add_native_with_login(record, identity, vapor_profile, None);
+    }
+
+    pub fn add_native_with_login(
+        &mut self,
+        record: AccountRecord,
+        identity: Option<String>,
+        vapor_profile: bool,
+        login: Option<String>,
+    ) {
         let reason = matches!(&record.readiness, AccountReadiness::Limited{reason,..} if reason=="Local login unavailable").then(||"unavailable".to_owned());
         self.candidates.push(Candidate {
             record,
@@ -194,6 +214,7 @@ impl LocalAccountInventory {
                 ImportSource::Local
             },
             identity: identity.filter(|s| digest(s)),
+            login,
             reason,
         });
     }
@@ -210,6 +231,10 @@ impl LocalAccountInventory {
             | "unavailable") => Some(s.to_owned()),
             _ => Some("unavailable".to_owned()),
         };
+        let login = seat
+            .label
+            .contains('@')
+            .then(|| seat.label.trim().to_lowercase());
         let display = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .ok()
@@ -241,29 +266,80 @@ impl LocalAccountInventory {
             },
             source: ImportSource::Managed,
             identity: seat.identity.filter(|s| digest(s)),
+            login,
             reason,
         });
     }
 
     pub fn apply(self, ledger: &mut PoolLedger) -> AppliedImport {
-        self.apply_for_host(ledger, None)
+        self.reconcile(ledger, Reconcile::Import, |row| {
+            row.host_id.is_none() && row.pinned_host.is_none()
+        })
     }
 
-    pub fn apply_for_host(
+    pub fn reconcile(
         mut self,
         ledger: &mut PoolLedger,
-        host: Option<&vapor_proto::HostId>,
+        scope: Reconcile<'_>,
+        local: impl Fn(&AccountRecord) -> bool,
     ) -> AppliedImport {
-        let local = |row: &AccountRecord| {
-            row.host_id.as_ref().is_none_or(|h| Some(h) == host)
-                && row.pinned_host.as_ref().is_none_or(|h| Some(h) == host)
+        let target = if let Reconcile::Qualify(id) = scope {
+            Some(id)
+        } else {
+            None
         };
+        let mut target_receipt = None;
+        if !matches!(scope, Reconcile::Import) {
+            // Qualification and quota refresh operate only on enrollments still present at commit.
+            self.candidates
+                .retain(|c| existing(ledger, &c.record).is_some());
+        }
+        // An existing alias can only be released when other potentially local seats
+        // have been accounted for. A timed-out or undiscovered canonical login is unknown.
+        let mut checked = std::collections::BTreeSet::new();
+        let mut uncertain = BTreeMap::new();
+        for c in &self.candidates {
+            if c.record.provider == ProviderKind::Codex
+                && let Some(id) = existing(ledger, &c.record)
+            {
+                checked.insert(id.clone());
+                if c.identity.is_none() && c.reason.as_deref() != Some("other_machine") {
+                    uncertain.insert(id, c.login.clone());
+                }
+            }
+        }
+        checked.extend(self.legacy_managed.iter().map(|(id, _, _)| id.clone()));
+        for r in ledger.accounts().filter(|r| {
+            local(r)
+                && r.provider == ProviderKind::Codex
+                && r.readiness != AccountReadiness::SignedOut
+        }) {
+            if !checked.contains(&r.id) {
+                uncertain.insert(r.id.clone(), None);
+            }
+        }
+        // Distinct signed-in emails distinguish subjects, even when native rate limits
+        // omit the payer ID. An equal email alone never proves a shared workspace seat.
+        let declared_logins: Vec<_> = self
+            .candidates
+            .iter()
+            .filter(|c| {
+                c.record.provider == ProviderKind::Codex
+                    && (c.source == ImportSource::Managed || c.identity.is_some())
+            })
+            .map(|c| c.login.clone())
+            .collect();
+        let mut available_unkeyed = std::collections::BTreeSet::new();
         // Prefer the login already used by leases. For new aliases prefer a ready seat.
         self.candidates.sort_by_key(|c| {
             let prior = existing(ledger, &c.record).and_then(|id| ledger.get_account(&id));
             (
                 prior.is_none(),
                 prior.is_some_and(|p| duplicate_readiness(&p.readiness)),
+                prior.is_none_or(|p| {
+                    p.active_sessions == 0 && !matches!(p.readiness, AccountReadiness::Held { .. })
+                }),
+                prior.is_none_or(|p| p.readiness != AccountReadiness::Ready),
                 c.reason.is_some(),
                 c.source != ImportSource::Managed,
             )
@@ -339,12 +415,14 @@ impl LocalAccountInventory {
         }
         for candidate in self.candidates {
             let Candidate {
-                record,
+                mut record,
                 source,
                 identity,
-                reason,
+                mut reason,
+                login,
             } = candidate;
             let provider = record.provider;
+            let requested = target == Some(&record.id);
             let known = existing(ledger, &record);
             let mut id = known.clone().unwrap_or_else(|| record.id.clone());
             if let Some(ref known_id) = known
@@ -366,6 +444,25 @@ impl LocalAccountInventory {
                 });
                 continue;
             }
+            if provider == ProviderKind::Codex
+                && source != ImportSource::Managed
+                && identity.is_none()
+                && record.readiness == AccountReadiness::Ready
+                && let Some(email) = &login
+                && (declared_logins
+                    .iter()
+                    .any(|other| other.as_ref().is_none_or(|e| e == email))
+                    || !available_unkeyed.insert(email.clone()))
+            {
+                record.readiness = AccountReadiness::Limited {
+                    reason: "Local seat identity unavailable".into(),
+                    resets_at_secs: None,
+                };
+                reason = Some("identity_unverified".into());
+            }
+            let complete_comparison = uncertain.iter().all(|(peer, hint)| {
+                peer == &id || matches!((&login,hint),(Some(a),Some(b)) if a!=b)
+            });
             let alias = identity
                 .as_ref()
                 .and_then(|i| identities.get(i))
@@ -402,9 +499,22 @@ impl LocalAccountInventory {
                         let mut next = prior.clone();
                         // A formerly duplicated seat may return to routing only after a
                         // new positive seat comparison. A failed native lookup is insufficient.
-                        let recovered = identity.is_some() && duplicate_readiness(&prior.readiness);
+                        let recovered = complete_comparison
+                            && identity.is_some()
+                            && duplicate_readiness(&prior.readiness);
+                        let uncertain_promotion = source == ImportSource::Managed
+                            && record.readiness == AccountReadiness::Ready
+                            && prior.readiness != AccountReadiness::Ready
+                            && (!complete_comparison || identity.is_none());
+                        if reason.is_none()
+                            && (uncertain_promotion
+                                || (duplicate_readiness(&prior.readiness) && !recovered))
+                        {
+                            reason = Some("unavailable".into());
+                        }
                         if source == ImportSource::Managed
                             && prior.config_dir.is_none()
+                            && !uncertain_promotion
                             && (recovered || managed_readiness_owned(&prior.readiness))
                         {
                             next.readiness = record.readiness.clone();
@@ -413,7 +523,7 @@ impl LocalAccountInventory {
                             && prior.config_dir == record.config_dir
                             && (recovered
                                 || prior.readiness == AccountReadiness::Ready
-                                || matches!(&prior.readiness,AccountReadiness::Limited{reason,..} if reason=="Local login unavailable"))
+                                || matches!(&prior.readiness,AccountReadiness::Limited{reason,..} if reason=="Local login unavailable" || reason=="Local seat identity unavailable"))
                         {
                             next.readiness = record.readiness.clone();
                         }
@@ -443,13 +553,29 @@ impl LocalAccountInventory {
                     reason,
                 )
             };
-            self.notices.push(ImportInventoryRow {
+            let receipt = ImportInventoryRow {
                 provider,
                 account_id: Some(id),
                 source,
                 status,
                 reason,
+            };
+            if requested {
+                target_receipt = Some(receipt.clone());
+            }
+            self.notices.push(receipt);
+        }
+        if let Some(target) = target {
+            self.notices.retain(|row| {
+                row.account_id.as_ref() == Some(target)
+                    && row.source == ImportSource::Managed
+                    && row.status == ImportStatus::Unavailable
             });
+            if let Some(receipt) = target_receipt {
+                self.notices = vec![receipt];
+            }
+            imported.clear();
+            skipped = vec![target.clone()];
         }
         AppliedImport {
             response: ImportAccountsResponse {

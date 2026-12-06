@@ -1013,19 +1013,19 @@ impl PluginRegistry {
             return;
         }
 
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        if tokio::runtime::Handle::try_current().is_err() {
             eprintln!(
                 "vapord: plugins: cannot dispatch event '{event_name}' without an active Tokio runtime"
             );
             return;
-        };
+        }
 
         for entry in matching {
             let payload = payload.clone();
             let event_name = event_name.to_string();
             let mut hook_env = self.base_env(&entry, &event_name);
             hook_env.extend(env.iter().cloned());
-            handle.spawn(async move {
+            crate::spawn_background(async move {
                 let Ok(_permit) = entry.semaphore.clone().acquire_owned().await else {
                     return;
                 };
