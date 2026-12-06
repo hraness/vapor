@@ -13,12 +13,13 @@ use vapor::daemon::{
 use vapor::doctor::{collect_doctor_report, format_doctor_report};
 use vapor::plugin_scaffold::{self, Scaffold};
 use vapor::rex::{RexEnv, open_url_via_rex, rex_status_summary};
+use vapor::surface_session::FeedStatus;
 use vapor::swap::{PtySessionRunner, RunnerConfig};
 use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AdoptSessionRequest, AttachTaskRequest,
     ClaimResetStatus, DispatchRequest, HostId, PluginInfo, ProviderKind, TaskState,
 };
-use vapor_tui::{TuiAction, TuiConfig, run_tui};
+use vapor_tui::{TuiAction, TuiConfig, run_tui_with_updates};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -863,6 +864,7 @@ USAGE:
   vapor tasks
   vapor tasks rename <id> <title...>      Pin a name; automatic renaming leaves it alone
   vapor tasks rename <id> --auto          Unpin: the name follows the work again
+      Set VAPOR_HOST_ID to select a paired host when two hosts advertise the same task ID.
   vapor pool ls
   vapor pool add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>]
   vapor pool import
@@ -935,13 +937,14 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         }
         Command::Tui { override_graphics } => {
             let client = VaporClient::from_env()?;
-            let daemon_healthy = client.health().await.unwrap_or(false);
-            let initial_snapshot = client.snapshot().await?;
-            let daemon_label = if daemon_healthy {
-                env::var(DAEMON_URL_ENV).unwrap_or_else(|_| DEFAULT_DAEMON_URL.to_string())
+            let mut feed = client.surface_feed().await;
+            let initial_snapshot = if feed.is_some() {
+                Default::default()
             } else {
-                "local".to_string()
+                client.snapshot().await?
             };
+            let daemon_label =
+                env::var(DAEMON_URL_ENV).unwrap_or_else(|_| DEFAULT_DAEMON_URL.to_string());
             let rex_env = RexEnv::detect();
             let rex_summary = if rex_env.is_inside_rex() {
                 format!(
@@ -966,138 +969,173 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
 
             let handle = tokio::runtime::Handle::current();
             tokio::task::spawn_blocking(move || {
-                run_tui(config, |action, state| match action {
-                    Some(TuiAction::ProbeNow) => match handle.block_on(client.probe()) {
-                        Ok(snap) => {
-                            state.update_snapshot(snap);
-                            state.status_message = Some("Pool probe complete.".to_string());
-                        }
-                        Err(err) => {
-                            state.status_message = Some(format!("Probe failed: {err}"));
-                        }
-                    },
-                    Some(TuiAction::OpenResetUrl(url)) => match open_url_via_rex(&url) {
-                        Ok(()) => {
-                            state.status_message = Some(format!("Opened reset URL via Rex: {url}"));
-                        }
-                        Err(err) => {
-                            state.status_message = Some(format!("Open URL failed: {err}"));
-                        }
-                    },
-                    Some(TuiAction::LoadVisuals(ids)) => {
-                        if let Ok(slots) = handle.block_on(client.session_slots(&ids)) {
-                            state.slots = slots;
-                        }
-                    }
-                    Some(TuiAction::LoadIcons(shas)) => {
-                        for sha in shas {
-                            if let Ok(png) = handle.block_on(client.session_icon(&sha)) {
-                                state.cache_icon(sha, &png);
+                let status = std::cell::Cell::new(if feed.is_some() {
+                    FeedStatus::Active
+                } else {
+                    FeedStatus::Unavailable
+                });
+                let feed = std::cell::RefCell::new(feed.take());
+                let result = run_tui_with_updates(
+                    config,
+                    |action, state| match action {
+                        _ if status.get() == FeedStatus::Denied => {}
+                        Some(TuiAction::ProbeNow) => match handle.block_on(client.probe()) {
+                            Ok(snap) => {
+                                state.update_snapshot(snap);
+                                if let Some(session) = &mut *feed.borrow_mut() {
+                                    session.after_mutation();
+                                }
+                                state.status_message = Some("Pool probe complete.".to_string());
+                            }
+                            Err(err) => {
+                                state.status_message = Some(format!("Probe failed: {err}"));
+                            }
+                        },
+                        Some(TuiAction::OpenResetUrl(url)) => match open_url_via_rex(&url) {
+                            Ok(()) => {
+                                state.status_message =
+                                    Some(format!("Opened reset URL via Rex: {url}"));
+                            }
+                            Err(err) => {
+                                state.status_message = Some(format!("Open URL failed: {err}"));
+                            }
+                        },
+                        Some(TuiAction::LoadVisuals(ids)) => {
+                            if let Ok(slots) = handle.block_on(client.session_slots(&ids)) {
+                                state.slots = slots;
                             }
                         }
-                    }
-                    Some(TuiAction::LoadForum) => {
-                        let project = state
-                            .selected_task()
-                            .map_or("", |task| task.project.as_str());
-                        match handle
-                            .block_on(client.forum_page(project, state.forum_thread.as_deref()))
-                        {
-                            Ok(page) => {
-                                state.forum = Some(page);
-                                state.status_message = None;
-                            }
-                            Err(error) => {
-                                state.forum = None;
-                                state.status_message = Some(error);
+                        Some(TuiAction::LoadIcons(shas)) => {
+                            for sha in shas {
+                                if let Ok(png) = handle.block_on(client.session_icon(&sha)) {
+                                    state.cache_icon(sha, &png);
+                                }
                             }
                         }
-                    }
-                    Some(TuiAction::LoadPlugins) => {
-                        // Bind this catalog and all subsequent page opens to one daemon identity.
-                        state.page_host = std::env::var("VAPOR_HOST_ID")
-                            .ok()
-                            .filter(|s| !s.is_empty())
-                            .or_else(|| {
-                                state
-                                    .selected_task()
-                                    .and_then(|task| task.host_id.as_ref().map(|h| h.0.clone()))
+                        Some(TuiAction::LoadForum) => {
+                            let project = state
+                                .selected_task()
+                                .map_or("", |task| task.project.as_str());
+                            match handle
+                                .block_on(client.forum_page(project, state.forum_thread.as_deref()))
+                            {
+                                Ok(page) => {
+                                    state.forum = Some(page);
+                                    state.status_message = None;
+                                }
+                                Err(error) => {
+                                    state.forum = None;
+                                    state.status_message = Some(error);
+                                }
+                            }
+                        }
+                        Some(TuiAction::LoadPlugins) => {
+                            // Bind this catalog and all subsequent page opens to one daemon identity.
+                            state.page_host = std::env::var("VAPOR_HOST_ID")
+                                .ok()
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    state
+                                        .selected_task()
+                                        .and_then(|task| task.host_id.as_ref().map(|h| h.0.clone()))
+                                });
+                            let (pages, hooks) = handle.block_on(async {
+                                tokio::join!(
+                                    client.workspace_pages(state.page_host.as_deref()),
+                                    client.list_plugins()
+                                )
                             });
-                        let (pages, hooks) = handle.block_on(async {
-                            tokio::join!(
-                                client.workspace_pages(state.page_host.as_deref()),
-                                client.list_plugins()
-                            )
-                        });
-                        state.plugins = hooks.unwrap_or_default();
-                        match pages {
-                            Ok(pages) => {
-                                state.workspace_pages = pages;
-                                state.page_selection = state
-                                    .page_selection
-                                    .min(state.workspace_pages.len().saturating_sub(1));
-                                state.status_message = None;
-                            }
-                            Err(error) => {
-                                state.workspace_pages.clear();
-                                state.page_selection = 0;
-                                state.status_message = Some(error);
+                            state.plugins = hooks.unwrap_or_default();
+                            match pages {
+                                Ok(pages) => {
+                                    state.workspace_pages = pages;
+                                    state.page_selection = state
+                                        .page_selection
+                                        .min(state.workspace_pages.len().saturating_sub(1));
+                                    state.status_message = None;
+                                }
+                                Err(error) => {
+                                    state.workspace_pages.clear();
+                                    state.page_selection = 0;
+                                    state.status_message = Some(error);
+                                }
                             }
                         }
-                    }
-                    Some(TuiAction::OpenWorkspacePage(page)) => {
-                        match handle
-                            .block_on(client.workspace_page(&page, state.page_host.as_deref()))
+                        Some(TuiAction::OpenWorkspacePage(page)) => {
+                            match handle
+                                .block_on(client.workspace_page(&page, state.page_host.as_deref()))
+                            {
+                                Ok(node) => {
+                                    state.page_link =
+                                        client.native_page_link(&page, state.page_host.as_deref());
+                                    state.workspace_page = Some((page, node));
+                                    state.page_scroll.set(0);
+                                    state.status_message = None;
+                                }
+                                Err(error) => {
+                                    state.workspace_page = None;
+                                    state.status_message = Some(error);
+                                }
+                            }
+                        }
+                        Some(TuiAction::Dispatch(prompt)) => {
+                            let req = DispatchRequest {
+                                prompt,
+                                project: None,
+                                cwd: None,
+                                provider: None,
+                                host_id: None,
+                            };
+                            match handle.block_on(client.dispatch_task(&req)) {
+                                Ok(resp) => {
+                                    state.accept_task(resp.task);
+                                    if let Some(session) = &mut *feed.borrow_mut() {
+                                        session.after_mutation();
+                                    }
+                                    state.status_message = Some("Task dispatched".into());
+                                }
+                                Err(err) => state.status_message = Some(err),
+                            }
+                        }
+                        Some(TuiAction::Rename { id, title, host }) => {
+                            match handle.block_on(client.rename_task_on_host(
+                                &id,
+                                Some(&title),
+                                host.as_deref(),
+                            )) {
+                                Ok(task) => {
+                                    state.accept_task(task);
+                                    if let Some(session) = &mut *feed.borrow_mut() {
+                                        session.after_mutation();
+                                    }
+                                    state.status_message = Some("Session renamed".into());
+                                }
+                                Err(err) => state.status_message = Some(err),
+                            }
+                        }
+                        None if status.get() == FeedStatus::Active => {}
+                        None => {
+                            match handle.block_on(client.list_tasks()) {
+                                Ok(tasks) => state.update_tasks(tasks),
+                                Err(error) => state.status_message = Some(error),
+                            }
+                            if let Ok(snap) = handle.block_on(client.snapshot()) {
+                                state.update_snapshot(snap);
+                            }
+                        }
+                    },
+                    |state| {
+                        if status.get() == FeedStatus::Active
+                            && let Some(session) = &mut *feed.borrow_mut()
                         {
-                            Ok(node) => {
-                                state.page_link =
-                                    client.native_page_link(&page, state.page_host.as_deref());
-                                state.workspace_page = Some((page, node));
-                                state.page_scroll.set(0);
-                                state.status_message = None;
-                            }
-                            Err(error) => {
-                                state.workspace_page = None;
-                                state.status_message = Some(error);
-                            }
+                            status.set(session.drain(state, &client));
                         }
-                    }
-                    Some(TuiAction::Dispatch(prompt)) => {
-                        let req = DispatchRequest {
-                            prompt,
-                            project: None,
-                            cwd: None,
-                            provider: None,
-                            host_id: None,
-                        };
-                        match handle.block_on(client.dispatch_task(&req)) {
-                            Ok(resp) => {
-                                state.accept_task(resp.task);
-                                state.status_message = Some("Task dispatched".into());
-                            }
-                            Err(err) => state.status_message = Some(err),
-                        }
-                    }
-                    Some(TuiAction::Rename { id, title }) => {
-                        match handle.block_on(client.rename_task(&id, Some(&title))) {
-                            Ok(task) => {
-                                state.accept_task(task);
-                                state.status_message = Some("Session renamed".into());
-                            }
-                            Err(err) => state.status_message = Some(err),
-                        }
-                    }
-                    None => {
-                        match handle.block_on(client.list_tasks()) {
-                            Ok(tasks) => state.update_tasks(tasks),
-                            Err(error) => state.status_message = Some(error),
-                        }
-                        if let Ok(snap) = handle.block_on(client.snapshot()) {
-                            state.update_snapshot(snap);
-                        }
-                    }
-                })
-                .map_err(|e| format!("TUI failed: {e}"))
+                    },
+                );
+                if let Some(session) = feed.into_inner() {
+                    handle.block_on(session.stop());
+                }
+                result.map_err(|e| format!("TUI failed: {e}"))
             })
             .await
             .map_err(|e| format!("TUI task panicked: {e}"))??;
@@ -1438,7 +1476,10 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         }
         Command::TaskRename { id, title } => {
             let client = VaporClient::from_env()?;
-            let task = client.rename_task(&id, title.as_deref()).await?;
+            let host = env::var("VAPOR_HOST_ID").ok();
+            let task = client
+                .rename_task_on_host(&id, title.as_deref(), host.as_deref())
+                .await?;
             if task.title_pinned {
                 println!("{}: named \"{}\" (pinned)", task.id, task.title);
             } else {

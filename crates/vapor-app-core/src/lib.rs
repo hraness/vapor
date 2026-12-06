@@ -14,7 +14,7 @@ pub use network_session::{
     SurfaceHttpReply, SurfaceRequestOptions, SurfaceSession, surface_request,
     surface_request_with_options,
 };
-mod pool_projection;
+pub mod pool_projection;
 mod presentation_limits;
 pub mod presenter;
 pub mod ts_runtime;
@@ -155,33 +155,11 @@ impl AppCoreStore {
     }
 
     fn apply_host_event(&self, event: PoolEvent, host: Option<&HostId>) -> Result<(), String> {
-        match event {
-            PoolEvent::TaskUpdated(mut task) => {
-                if task.host_id.is_none() {
-                    task.host_id = host.cloned();
-                }
-                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let tasks = self.live_tasks(&mut guard)?;
-                if let Some(existing) = tasks
-                    .iter_mut()
-                    .find(|existing| existing.id == task.id && existing.host_id == task.host_id)
-                {
-                    *existing = task;
-                } else {
-                    tasks.push(task);
-                }
-            }
-            PoolEvent::TaskRemoved { task_id } => {
-                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                self.live_tasks(&mut guard)?.retain(|task| {
-                    task.id != task_id
-                        || host.is_some_and(|origin| task.host_id.as_ref() != Some(origin))
-                });
-            }
-            event => {
-                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                pool_projection::apply(&mut guard.snapshot, event, host)?;
-            }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if pool_projection::is_task_event(&event) {
+            pool_projection::apply_tasks(self.live_tasks(&mut guard)?, event, host)?;
+        } else {
+            pool_projection::apply(&mut guard.snapshot, event, host)?;
         }
         Ok(())
     }

@@ -6,6 +6,8 @@ mod ejected;
 mod native_helper;
 #[path = "workspace/relay_stream.rs"]
 mod relay_stream;
+#[path = "workspace/surface_session.rs"]
+mod surface_session;
 #[path = "workspace/sync.rs"]
 mod sync_worker;
 
@@ -19,6 +21,12 @@ fn main() -> Result<(), String> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if args.first().is_some_and(|a| a == "--native-helper") {
         return native_helper::run(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "--surface-session") {
+        if args.len() > 2 {
+            return Err("unexpected surface session argument".into());
+        }
+        return surface_session::run(args.get(1).map(String::as_str));
     }
     if args == ["--relay-stream"] {
         return relay_stream::run();

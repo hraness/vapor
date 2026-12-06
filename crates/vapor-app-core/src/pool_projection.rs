@@ -2,11 +2,15 @@
 use vapor_proto::{AccountId, AccountReadiness, AccountRecord, HostId, PoolEvent, PoolSnapshot};
 
 /// The relay stamps its originating host on the same flat object as the event.
-pub(crate) fn decode(
-    raw: &str,
+pub fn decode(raw: &str, selected: Option<HostId>) -> Result<(PoolEvent, Option<HostId>), String> {
+    let value: serde_json::Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
+    decode_value(value, selected)
+}
+
+pub fn decode_value(
+    value: serde_json::Value,
     selected: Option<HostId>,
 ) -> Result<(PoolEvent, Option<HostId>), String> {
-    let value: serde_json::Value = serde_json::from_str(raw).map_err(|e| e.to_string())?;
     let origin: Option<HostId> = value
         .get("host_id")
         .cloned()
@@ -34,7 +38,7 @@ fn account_mut<'a>(
     })
 }
 
-pub(crate) fn apply(
+pub fn apply(
     snapshot: &mut PoolSnapshot,
     event: PoolEvent,
     host: Option<&HostId>,
@@ -120,6 +124,45 @@ pub(crate) fn apply(
                 };
             }
         }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Task rows and pool snapshots are refreshed independently by each surface session.
+pub fn is_task_event(event: &PoolEvent) -> bool {
+    matches!(
+        event,
+        PoolEvent::TaskUpdated(_) | PoolEvent::TaskRemoved { .. }
+    )
+}
+
+/// Applies only the addressed task identity, including the authenticated host partition.
+pub fn apply_tasks(
+    rows: &mut Vec<vapor_proto::TaskRecord>,
+    event: PoolEvent,
+    host: Option<&HostId>,
+) -> Result<(), String> {
+    match event {
+        PoolEvent::TaskUpdated(mut task) => {
+            if host.is_some() && task.host_id.as_ref().is_some_and(|id| Some(id) != host) {
+                return Err("task event contains a different host".into());
+            }
+            if task.host_id.is_none() {
+                task.host_id = host.cloned();
+            }
+            if let Some(current) = rows
+                .iter_mut()
+                .find(|row| row.id == task.id && row.host_id == task.host_id)
+            {
+                *current = task;
+            } else {
+                rows.push(task);
+            }
+        }
+        PoolEvent::TaskRemoved { task_id } => rows.retain(|row| {
+            row.id != task_id || host.is_some_and(|h| row.host_id.as_ref() != Some(h))
+        }),
         _ => {}
     }
     Ok(())
