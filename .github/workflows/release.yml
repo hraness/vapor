@@ -87,6 +87,7 @@ jobs:
           cp "target/${TARGET}/release/vapor" "$STAGE/vapor"
           cp "target/${TARGET}/release/vapord" "$STAGE/vapord"
           cp "target/${TARGET}/release/vapor-plugin-host" "$STAGE/vapor-plugin-host"
+          bash scripts/stage-trail.sh "$STAGE"
           cp LICENSE README.md "$STAGE/"
           git rev-parse HEAD > "$STAGE/SOURCE_COMMIT"
           chmod +x "$STAGE/vapor" "$STAGE/vapord"
@@ -121,7 +122,7 @@ jobs:
                   members = package.getmembers()
                   expected = {extracted.name} | {
                       f"{extracted.name}/{name}" for name in
-                      ("vapor", "vapord", "vapor-plugin-host", "LICENSE", "README.md", "SOURCE_COMMIT")
+                      ("vapor", "vapord", "vapor-plugin-host", "vapor-trail-0.1.1.pyz", "LICENSE", "README.md", "SOURCE_COMMIT")
                   }
                   assert {item.name.rstrip("/") for item in members} == expected
                   assert len(members) == len(expected)
@@ -133,6 +134,8 @@ jobs:
               for name in ("vapor", "vapord"):
                   version = subprocess.check_output([str(extracted / name), "--version"], text=True, timeout=10).strip()
                   assert version == f"{name} {tag[1:]}", version
+              assert subprocess.check_output([str(extracted / "vapor"), "trail", "--version"], text=True, timeout=10).strip() == "vapor-trail 0.1.1"
+              subprocess.run(["python3", "scripts/test-trail.py", str(extracted)], check=True, timeout=50)
               plugins = root / "plugins"
               plugins.mkdir()
               sock = root / "smoke.sock"

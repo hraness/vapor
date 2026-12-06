@@ -60,6 +60,8 @@ with tempfile.TemporaryDirectory(prefix="vapor-install-test-") as temporary:
         shutil.copy2(cli_binary, payload / "vapor")
     else:
         executable(payload / "vapor", f"#!/bin/sh\nprintf 'vapor {version}\\n'\n")
+    companion = "vapor-trail-0.1.1.pyz"
+    (payload / companion).write_bytes(b"fixture companion")
     sentinel = installed / ".vapor-install.user-owned"
     sentinel.write_text("foreign file must survive installer cleanup")
     executable(tools / "curl", r'''#!/usr/bin/env python3
@@ -85,7 +87,7 @@ if name.endswith(".tar.gz"):
         # Stored gzip still exercises real extraction and checksums; release
         # compression ratio is not part of this inode/state regression.
         with tarfile.open(archive, "w:gz", compresslevel=0) as package:
-            for binary in ("vapor", "vapord"):
+            for binary in ("vapor", "vapord", "vapor-trail-0.1.1.pyz"):
                 package.add(payload / binary, arcname=f"{directory}/{binary}")
         checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
         (payload / "SHA256SUMS").write_text(f"{checksum}  {name}\n")
@@ -145,7 +147,7 @@ else:
                 live = request(sock, "GET", "/v1/snapshot")
                 assert live["leases"] == snapshot["leases"] and live["accounts"] == snapshot["accounts"]
                 assert state.read_bytes() == state_bytes, "installer modified daemon state"
-                assert {item.name for item in installed.iterdir()} == {"vapor", "vapord", sentinel.name}
+                assert {item.name for item in installed.iterdir()} == {"vapor", "vapord", companion, sentinel.name}
 
             # A failed second staging copy must publish neither binary and clean only owned stages.
             current = {name: ((installed / name).stat().st_ino, digest(installed / name))
@@ -161,7 +163,7 @@ shutil.copyfile(source, destination)
             install(expect_success=False)
             assert current == {name: ((installed / name).stat().st_ino, digest(installed / name))
                                for name in current}, "failed staging partially published an upgrade"
-            assert {item.name for item in installed.iterdir()} == {"vapor", "vapord", sentinel.name}
+            assert {item.name for item in installed.iterdir()} == {"vapor", "vapord", companion, sentinel.name}
             assert sentinel.read_text() == "foreign file must survive installer cleanup"
             assert daemon.poll() is None and state.read_bytes() == state_bytes
         finally:

@@ -25,7 +25,7 @@ use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tower::ServiceExt;
 use vapor_proto::{AccountRecord, Lease, PoolEvent, ProjectInfo, TaskRecord};
 
-use crate::http::router;
+use crate::http::relay_router;
 use crate::state::DaemonState;
 
 /// Default Cloud Relay base URL when `--relay` is enabled without `--relay-url`.
@@ -374,7 +374,7 @@ pub async fn run_relay_session(
 
     state.sync_wake().notify_one();
     // Internal in-process router for executing relay-dispatched RPCs without local HTTP auth.
-    let rpc_router = router(state.clone());
+    let rpc_router = relay_router(state.clone());
     let refresh_period = Duration::from_secs(30);
     let mut refresh =
         tokio::time::interval_at(tokio::time::Instant::now() + refresh_period, refresh_period);
@@ -797,9 +797,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relay_rpc_does_not_serve_local_subscription_evidence() {
+        let app = relay_router(DaemonState::new(Default::default(), None, None));
+        for path in [
+            "/v1/trail/advice?provider=codex&fuel=1",
+            "/v1/trail/leases/1",
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 404, "{path}");
+        }
+    }
+
+    #[tokio::test]
     async fn relay_rpc_cannot_reach_local_only_configuration_or_plugins() {
         let state = DaemonState::new(RoutingPolicy::default(), None, None);
-        let app = router(state);
+        let app = relay_router(state);
         for (method, path) in [
             ("POST", "/v1/accounts"),
             ("POST", "/v1/accounts/import"),
