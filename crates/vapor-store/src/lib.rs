@@ -2979,17 +2979,24 @@ mod tests {
     fn history_admits_bounded_source_bytes_across_large_nonmatching_rows() {
         let db = VaporStore::open_in_memory("history-source").unwrap();
         for n in 0..20 {
-            let mut row = sample_task(
+            let row = sample_task(
                 &format!("session-{n:02}"),
                 if n == 1 { "needle" } else { "ordinary" },
                 n,
             );
-            row.prompt = if n % 3 == 0 {
-                "x".repeat(512 * 1024)
-            } else {
-                "x".repeat(80 * 1024)
-            };
             db.upsert_task(&row).unwrap();
+            // Model existing opaque plugin facets without paying to sync/index a multi-MiB test
+            // fixture. Ordinary tasks and their actual search-document projections are created above.
+            let facet = if n % 3 == 0 { 192 * 1024 } else { 80 * 1024 };
+            db.inner
+                .lock()
+                .unwrap()
+                .conn
+                .execute(
+                    "UPDATE core_tasks SET facets_json=json_object('payload',?2) WHERE id=?1",
+                    &[SqlVal::from(row.id), SqlVal::from("x".repeat(facet))],
+                )
+                .unwrap();
         }
         let terms = vec!["needle".into()];
         let first = db
