@@ -38,6 +38,18 @@ enabled = true
 
 Only `name` and `command` are required.
 
+### Confining a native helper
+
+Set `sandbox = "read-only"` for a single-process helper that reads its package, system executables
+and runtime libraries. Set `sandbox = "private-data"` to also allow writes inside the package's
+`data/` directory. Vapor passes the event over stdin and exposes the documented request variables
+and a system PATH. Both policies block network access and spawning child processes. The daemon
+continues to enforce the configured timeout and output limit.
+
+macOS applies a Seatbelt profile. Linux x86-64 and arm64 require Landlock ABI 3 or newer and
+seccomp filters. An unavailable policy fails the invocation before executing the plugin.
+Existing manifests can opt in by adding the field.
+
 ## How a plugin runs
 
 - Its working directory is its own folder, so it can keep files next to itself.

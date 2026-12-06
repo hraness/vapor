@@ -88,6 +88,7 @@ impl Drop for OwnedHookGroup {
 pub struct PluginManifest {
     pub name: String,
     pub command: Vec<String>,
+    pub sandbox: Option<String>,
     pub mode: String,
     pub events: Vec<String>,
     pub capabilities: Vec<String>,
@@ -129,6 +130,13 @@ impl PluginManifest {
                 self.mode
             ));
         }
+        if self
+            .sandbox
+            .as_deref()
+            .is_some_and(|p| !matches!(p, "read-only" | "private-data"))
+        {
+            return Err("sandbox must be read-only or private-data".into());
+        }
         if self.timeout_secs == 0 {
             return Err("manifest field 'timeout_secs' must be >= 1".to_string());
         }
@@ -140,6 +148,7 @@ impl PluginManifest {
 struct RawJsonManifest {
     name: Option<String>,
     command: Option<Vec<String>>,
+    sandbox: Option<String>,
     #[serde(default = "default_mode")]
     mode: String,
     #[serde(default)]
@@ -189,6 +198,7 @@ pub fn parse_plugin_json(raw: &str, manifest_path: PathBuf) -> Result<PluginMani
     PluginManifest {
         name,
         command,
+        sandbox: parsed.sandbox,
         mode: parsed.mode,
         events: parsed.events,
         capabilities: parsed.capabilities,
@@ -208,6 +218,7 @@ pub fn parse_plugin_toml(raw: &str, manifest_path: PathBuf) -> Result<PluginMani
     let mut parser = TomlSubsetParser::new(raw);
     let mut seen_keys = HashSet::new();
 
+    let mut sandbox = None;
     let mut name: Option<String> = None;
     let mut command: Option<Vec<String>> = None;
     let mut mode = DEFAULT_MODE.to_string();
@@ -224,6 +235,7 @@ pub fn parse_plugin_toml(raw: &str, manifest_path: PathBuf) -> Result<PluginMani
         match key.as_str() {
             "name" => name = Some(value.into_string(&key, line)?),
             "command" => command = Some(value.into_string_array(&key, line)?),
+            "sandbox" => sandbox = Some(value.into_string(&key, line)?),
             "mode" => mode = value.into_string(&key, line)?,
             "events" => events = value.into_string_array(&key, line)?,
             "capabilities" => capabilities = value.into_string_array(&key, line)?,
@@ -246,6 +258,7 @@ pub fn parse_plugin_toml(raw: &str, manifest_path: PathBuf) -> Result<PluginMani
     PluginManifest {
         name,
         command,
+        sandbox,
         mode,
         events,
         capabilities,
@@ -1374,7 +1387,18 @@ async fn run_hook_process_with_timeout(
     let plugin_dir = manifest.manifest_path.parent().filter(|dir| dir.is_dir());
 
     let deadline = tokio::time::Instant::now() + timeout;
-    let mut command = Command::new(resolve_program(program, plugin_dir));
+    let mut command = if let Some(policy) = &manifest.sandbox {
+        let directory = plugin_dir.ok_or("sandbox requires a package directory")?;
+        let mut command = crate::plugin_host::helper_command()?;
+        command
+            .arg("--native-helper")
+            .arg(policy)
+            .arg(resolve_program(program, Some(directory)));
+        command.env("PATH", "/usr/bin:/bin");
+        command
+    } else {
+        Command::new(resolve_program(program, plugin_dir))
+    };
     command
         .args(args)
         .envs(env.iter().map(|(name, value)| (name, value)))
@@ -1641,6 +1665,23 @@ command = ["tokscale-hook"]
     }
 
     #[test]
+    fn read_only_and_private_data_are_the_only_native_policies() {
+        for policy in ["read-only", "private-data", "other"] {
+            let raw = format!("name = \"demo\"\ncommand = [\"./helper\"]\nsandbox = \"{policy}\"");
+            let result = parse_plugin_toml(&raw, PathBuf::from("demo/plugin.toml"));
+            let json = format!(r#"{{"name":"demo","command":["./helper"],"sandbox":"{policy}"}}"#);
+            let second = parse_plugin_json(&json, PathBuf::from("demo/plugin.json"));
+            for parsed in [result, second] {
+                if policy == "other" {
+                    assert!(parsed.is_err());
+                } else {
+                    assert_eq!(parsed.unwrap().sandbox.as_deref(), Some(policy));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn parse_toml_accepts_mcp_mode_manifest() {
         let raw = r#"
 name = "browser"
@@ -1825,6 +1866,7 @@ enabled = false
         );
 
         let manifest = PluginManifest {
+            sandbox: None,
             name: "tokscale".to_string(),
             command: vec![script.display().to_string()],
             mode: "hook".to_string(),
@@ -1883,6 +1925,7 @@ enabled = false
         );
 
         let manifest = PluginManifest {
+            sandbox: None,
             name: "claude-reset".to_string(),
             command: vec![script.display().to_string()],
             mode: "hook".to_string(),
@@ -1926,6 +1969,7 @@ enabled = false
         write_executable_script(&script, "#!/bin/sh\nexec sleep 30\n");
 
         let manifest = PluginManifest {
+            sandbox: None,
             name: "slow-claimer".to_string(),
             command: vec![script.display().to_string()],
             mode: "hook".to_string(),
@@ -1996,6 +2040,7 @@ echo '{{"status":"submitted"}}'
         );
 
         let manifest = PluginManifest {
+            sandbox: None,
             name: "serial-claimer".to_string(),
             command: vec![script.display().to_string()],
             mode: "hook".to_string(),
@@ -2043,6 +2088,7 @@ echo '{{"status":"submitted"}}'
         write_executable_script(&script, "#!/bin/sh\ncat\n");
 
         let manifest = PluginManifest {
+            sandbox: None,
             name: "echo-hook".to_string(),
             command: vec![script.display().to_string()],
             mode: "hook".to_string(),
@@ -2075,6 +2121,7 @@ echo '{{"status":"submitted"}}'
     #[tokio::test(start_paused = true)]
     async fn routing_timeout_includes_waiting_for_a_plugin_slot() {
         let manifest = PluginManifest {
+            sandbox: None,
             name: "busy-router".into(),
             command: vec!["must-not-launch".into()],
             mode: "hook".into(),
@@ -2119,6 +2166,7 @@ printf '%s\n' '{"provider":"sensitive-plugin-output"}'
 "#,
         );
         let registry = PluginRegistry::from_manifests(vec![PluginManifest {
+            sandbox: None,
             name: "router".into(),
             command: vec![script.display().to_string()],
             mode: "hook".into(),
