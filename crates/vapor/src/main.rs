@@ -28,6 +28,10 @@ enum Command {
         query: String,
         project: Option<String>,
     },
+    IndexMedia {
+        path: PathBuf,
+        project: Option<String>,
+    },
     Help,
     Version,
     Tui {
@@ -151,20 +155,30 @@ where
             Some("rename") => parse_task_rename_args(iter),
             Some(flag) => Err(format!("unexpected argument `{flag}` for `vapor tasks`")),
         },
-        "search" => {
-            let query = iter
-                .next()
-                .filter(|q| !q.trim().is_empty())
-                .ok_or("usage: vapor search <query> [--project <name>]")?;
+        "search" | "index-media" => {
+            let media = first == "index-media";
+            let usage = if media {
+                "usage: vapor index-media <file> [--project <name>]"
+            } else {
+                "usage: vapor search <query> [--project <name>]"
+            };
+            let query = iter.next().filter(|q| !q.trim().is_empty()).ok_or(usage)?;
             let project = match iter.next().as_deref() {
                 None => None,
                 Some("--project") => Some(iter.next().ok_or("missing project name")?),
-                Some(_) => return Err("usage: vapor search <query> [--project <name>]".into()),
+                Some(_) => return Err(usage.into()),
             };
             if iter.next().is_some() {
-                return Err("usage: vapor search <query> [--project <name>]".into());
+                return Err(usage.into());
             }
-            Ok(Command::Search { query, project })
+            if media {
+                Ok(Command::IndexMedia {
+                    path: query.into(),
+                    project,
+                })
+            } else {
+                Ok(Command::Search { query, project })
+            }
         }
         "doctor" => parse_doctor_args(iter),
         "login" => parse_login_args(iter),
@@ -874,6 +888,7 @@ USAGE:
       ~/.config/vapor/plugins/session-namer/. See docs/extensions.md.
   vapor rex status
   vapor search <query> [--project <name>]
+  vapor index-media <PNG, JPEG or mono 16 kHz WAV file> [--project <name>]
   vapor doctor [--json]
   vapor --help | --version
 
@@ -1237,6 +1252,16 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::Search { query, project } => {
             let response = VaporClient::from_env()?
                 .search(&query, project.as_deref())
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?
+            );
+            Ok(0)
+        }
+        Command::IndexMedia { path, project } => {
+            let response = VaporClient::from_env()?
+                .index_media(&path, project.as_deref())
                 .await?;
             println!(
                 "{}",

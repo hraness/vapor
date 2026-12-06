@@ -1200,6 +1200,62 @@ impl VaporClient {
         }
         serde_json::from_slice(&response.body).map_err(|e| e.to_string())
     }
+
+    pub async fn index_media(
+        &self,
+        file: &Path,
+        project: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .ok_or("vapord daemon not configured")?;
+        let local = match ep {
+            DaemonEndpoint::Tcp {
+                host, base_path, ..
+            } => {
+                base_path.is_empty()
+                    && host
+                        .parse::<std::net::IpAddr>()
+                        .is_ok_and(|addr| addr.is_loopback())
+            }
+            #[cfg(unix)]
+            DaemonEndpoint::Unix { base_path, .. } => base_path.is_empty(),
+        };
+        if !local {
+            return Err(
+                "Media indexing requires a loopback IP or a local Vapor Unix socket".into(),
+            );
+        }
+        let title = file
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("Invalid media filename")?;
+        let bytes = crate::media::read_file(file)?;
+        let (format, body) = crate::media::payload(&bytes)?;
+        let path = format!(
+            "/v1/search/media?format={format}&title={}&project={}",
+            encode_path_segment(title),
+            encode_path_segment(project.unwrap_or(""))
+        );
+        let response = http_request_async_with_auth(
+            ep,
+            "POST",
+            &path,
+            Some(body),
+            self.bearer_token.as_deref(),
+            CONNECT_TIMEOUT,
+            Duration::from_secs(70),
+        )
+        .await?;
+        if response.status != 200 {
+            return Err(format!(
+                "Local media indexing returned HTTP {}",
+                response.status
+            ));
+        }
+        serde_json::from_slice(&response.body).map_err(|e| e.to_string())
+    }
     pub async fn registry(
         &self,
         action: &str,

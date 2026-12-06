@@ -203,6 +203,10 @@ browse sessions and Forum threads. Use `vapor plugin eject bonsai-namer` or
 `vapor plugin eject forum` to edit the corresponding `plugin.ts` in your plugins
 directory. Changes take effect on the next projection.
 
+On a Mac with the local EmbeddingGemma model installed, use `vapor index-media example.png --project design`
+to index a PNG, JPEG or mono 16 kHz PCM WAV. Retrieve it with `vapor search "map of the coast" --project design`.
+The local database keeps the display filename and embedding. The original media stays in its source file.
+
 Install a signed TypeScript bundle with `vapor plugin inspect FILE.vpkg PUBLISHER_PUBLIC_KEY`,
 then `vapor plugin install FILE.vpkg PUBLISHER_PUBLIC_KEY --approve` after reviewing the
 requested permissions. Each bundle includes its ID, version, UTF-8 source, permissions,
