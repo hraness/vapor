@@ -1,10 +1,12 @@
 //! Pool coordinator library for `vapord`.
 
+mod agy_login;
 mod blocking;
 pub mod http;
 pub mod plugin_host;
 pub mod plugins;
 pub mod probe;
+mod qualification;
 pub mod registry;
 pub mod relay;
 pub mod rex_client;

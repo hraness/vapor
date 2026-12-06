@@ -20,7 +20,7 @@ use vapor_proto::{
     Lease, LeaseToken, PluginInfo, PoolEvent, PoolSnapshot, ProviderKind, RemoveAccountConflict,
     RemoveAccountResponse, TaskRecord,
 };
-use vapor_providers::discover_local_accounts;
+use vapor_providers::onboarding::{LocalAccountInventory, discover_local_inventory};
 
 #[cfg(unix)]
 use std::os::unix::net::UnixStream as StdUnixStream;
@@ -373,17 +373,17 @@ impl LocalPoolStore {
     /// Insert-only import of discovered accounts into the local pool.
     pub fn import_accounts(
         &self,
-        discovered: Vec<AccountRecord>,
+        discovered: LocalAccountInventory,
     ) -> Result<ImportAccountsResponse, String> {
         let mut guard = self
             .state
             .lock()
             .map_err(|_| "pool mutex poisoned".to_string())?;
-        let (imported, skipped) = guard.ledger.import_accounts(discovered);
-        if !imported.is_empty() {
+        let applied = discovered.apply(&mut guard.ledger);
+        if !applied.changed.is_empty() {
             self.persist_locked(&guard)?;
         }
-        Ok(ImportAccountsResponse { imported, skipped })
+        Ok(applied.response)
     }
 
     /// Marks an account as `Held` in the local pool without clobbering `usage`.
@@ -825,40 +825,80 @@ impl VaporClient {
     /// falling back locally if `vapord` is unreachable.
     pub async fn import_accounts(&self) -> Result<ImportAccountsResponse, String> {
         if let Some(ep) = &self.endpoint {
-            match self
-                .req_async(ep, "POST", "/v1/accounts/import", None)
-                .await
-            {
-                Ok(resp) if (200..300).contains(&resp.status) => {
-                    return serde_json::from_slice(&resp.body)
-                        .map_err(|e| format!("invalid import JSON from vapord: {e}"));
+            let result = dispatch_http(
+                ep,
+                "POST",
+                "/v1/accounts/import",
+                None,
+                self.bearer_token.as_deref(),
+                CONNECT_TIMEOUT,
+                Duration::from_secs(35),
+            )
+            .await;
+            match result {
+                Ok(reply) if (200..300).contains(&reply.status) => {
+                    return serde_json::from_slice(&reply.body)
+                        .map_err(|e| format!("Invalid import response: {e}"));
                 }
-                Ok(resp) => {
+                Ok(reply) => {
                     return Err(format!(
                         "vapord /v1/accounts/import returned HTTP {}",
-                        resp.status
+                        reply.status
                     ));
                 }
-                Err(err) => {
-                    if let Some(fb) = &self.fallback {
-                        let home = std::env::var_os("HOME")
-                            .map(PathBuf::from)
-                            .ok_or_else(|| "HOME environment variable is not set".to_string())?;
-                        let discovered = discover_local_accounts(&home);
-                        return fb.import_accounts(discovered);
-                    }
-                    return Err(err);
-                }
+                Err(RequestFailure::Connect(error))
+                    if self.allows_standalone_view()
+                        && matches!(
+                            error.kind(),
+                            std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::NotFound
+                        ) => {}
+                Err(error) => return Err(error.message()),
             }
         }
+        let fb = self
+            .fallback
+            .as_ref()
+            .ok_or_else(|| "No local pool configured".to_owned())?;
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
-            .ok_or_else(|| "HOME environment variable is not set".to_string())?;
-        let discovered = discover_local_accounts(&home);
-        self.fallback
+            .ok_or_else(|| "HOME environment variable is not set".to_owned())?;
+        let existing = fb.snapshot()?.accounts;
+        let discovered =
+            tokio::task::spawn_blocking(move || discover_local_inventory(&home, &existing))
+                .await
+                .map_err(|e| e.to_string())?;
+        fb.import_accounts(discovered)
+    }
+
+    pub async fn qualify_account(
+        &self,
+        account_id: &AccountId,
+    ) -> Result<ImportAccountsResponse, String> {
+        let endpoint = self
+            .endpoint
             .as_ref()
-            .ok_or_else(|| "no daemon endpoint or local pool configured".to_string())?
-            .import_accounts(discovered)
+            .ok_or("Start the local Vapor daemon to verify a work login")?;
+        let path = format!(
+            "/v1/accounts/{}/qualify",
+            encode_path_segment(&account_id.0)
+        );
+        let response = http_request_async_with_auth(
+            endpoint,
+            "POST",
+            &path,
+            Some(b"{}"),
+            self.bearer_token.as_deref(),
+            CONNECT_TIMEOUT,
+            Duration::from_secs(110),
+        )
+        .await?;
+        if response.status != 200 {
+            return Err(format!(
+                "Account verification returned HTTP {}. Sync the accounts to check the work profile.",
+                response.status
+            ));
+        }
+        serde_json::from_slice(&response.body).map_err(|e| e.to_string())
     }
 
     /// Places an account into `Held` state (`POST /v1/accounts/{id}/hold`), falling back locally.
@@ -2054,6 +2094,24 @@ pub(crate) async fn http_request_async_with_timeout(
     http_request_async_with_auth(endpoint, method, path, body, None, timeout, timeout).await
 }
 
+enum RequestFailure {
+    Connect(std::io::Error),
+    Other(String),
+}
+impl From<String> for RequestFailure {
+    fn from(message: String) -> Self {
+        Self::Other(message)
+    }
+}
+impl RequestFailure {
+    fn message(self) -> String {
+        match self {
+            Self::Connect(error) => error.to_string(),
+            Self::Other(message) => message,
+        }
+    }
+}
+
 pub(crate) async fn http_request_async_with_auth(
     endpoint: &DaemonEndpoint,
     method: &str,
@@ -2063,6 +2121,28 @@ pub(crate) async fn http_request_async_with_auth(
     connect_timeout: Duration,
     io_timeout: Duration,
 ) -> Result<HttpResponse, String> {
+    dispatch_http(
+        endpoint,
+        method,
+        path,
+        body,
+        bearer_token,
+        connect_timeout,
+        io_timeout,
+    )
+    .await
+    .map_err(RequestFailure::message)
+}
+
+async fn dispatch_http(
+    endpoint: &DaemonEndpoint,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    bearer_token: Option<&str>,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<HttpResponse, RequestFailure> {
     validate_http_request(method, path, bearer_token)?;
     let raw_req = build_http_request(endpoint, method, path, body, bearer_token);
 
@@ -2071,16 +2151,19 @@ pub(crate) async fn http_request_async_with_auth(
             host, port, tls, ..
         } => {
             if *tls {
-                return exchange_https(endpoint, &raw_req, connect_timeout, io_timeout).await;
+                return exchange_https(endpoint, &raw_req, connect_timeout, io_timeout)
+                    .await
+                    .map_err(Into::into);
             }
             let stream =
                 tokio::time::timeout(connect_timeout, TcpStream::connect((host.as_str(), *port)))
                     .await
                     .map_err(|_| format!("connect timeout to {host}:{port}"))?
-                    .map_err(|e| e.to_string())?;
+                    .map_err(RequestFailure::Connect)?;
             tokio::time::timeout(io_timeout, exchange_http_async(stream, &raw_req))
                 .await
                 .map_err(|_| "HTTP request timed out".to_string())?
+                .map_err(Into::into)
         }
         #[cfg(unix)]
         DaemonEndpoint::Unix {
@@ -2089,10 +2172,11 @@ pub(crate) async fn http_request_async_with_auth(
             let stream = tokio::time::timeout(connect_timeout, UnixStream::connect(sock_path))
                 .await
                 .map_err(|_| format!("connect timeout to socket {}", sock_path.display()))?
-                .map_err(|e| format!("failed to connect to socket {}: {e}", sock_path.display()))?;
+                .map_err(RequestFailure::Connect)?;
             tokio::time::timeout(io_timeout, exchange_http_async(stream, &raw_req))
                 .await
                 .map_err(|_| format!("I/O timeout talking to socket {}", sock_path.display()))?
+                .map_err(Into::into)
         }
     }
 }
@@ -2342,6 +2426,32 @@ mod tests {
             active_frontier_sessions: 0,
             supports_images: true,
         }
+    }
+
+    #[tokio::test]
+    async fn accepted_import_disconnect_never_replays_into_standalone_pool() {
+        let listener = match tokio::net::TcpListener::bind("127.0.0.1:0").await {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("{e}"),
+        };
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            use tokio::io::AsyncReadExt;
+            let n = socket.read(&mut buf).await.unwrap();
+            assert!(String::from_utf8_lossy(&buf[..n]).starts_with("POST /v1/accounts/import "));
+        });
+        let local = Arc::new(LocalPoolStore::in_memory());
+        let client = VaporClient {
+            endpoint: Some(DaemonEndpoint::parse(&format!("http://{addr}")).unwrap()),
+            fallback: Some(local.clone()),
+            bearer_token: None,
+        };
+        assert!(client.import_accounts().await.is_err());
+        server.await.unwrap();
+        assert!(local.snapshot().unwrap().accounts.is_empty());
     }
 
     #[tokio::test]
@@ -2675,6 +2785,7 @@ mod tests {
                     ("200 OK", serde_json::to_string(&snap).unwrap())
                 } else if first_line.starts_with("POST /v1/accounts/import ") {
                     let resp = ImportAccountsResponse {
+                        inventory: vec![],
                         imported: vec![sample_account("claude:a")],
                         skipped: vec![AccountId("codex:existing".into())],
                     };

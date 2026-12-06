@@ -639,11 +639,42 @@ pub struct HealthResponse {
     pub version: String,
 }
 
+/// How Sync local discovered an account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportSource {
+    Local,
+    VaporProfile,
+    Managed,
+}
+
+/// Outcome of one discovery candidate, including candidates with no routable login.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportStatus {
+    Imported,
+    Existing,
+    Unavailable,
+    Alias,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportInventoryRow {
+    pub provider: ProviderKind,
+    pub account_id: Option<AccountId>,
+    pub source: ImportSource,
+    pub status: ImportStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Response payload for `POST /v1/accounts/import`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ImportAccountsResponse {
     pub imported: Vec<AccountRecord>,
     pub skipped: Vec<AccountId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inventory: Vec<ImportInventoryRow>,
 }
 
 /// Request payload for `POST /v1/accounts/{id}/hold`.
@@ -1516,6 +1547,7 @@ mod tests {
         let import_accounts_response = ImportAccountsResponse {
             imported: vec![ready_account.clone()],
             skipped: vec![AccountId("claude:personal".to_string())],
+            inventory: Vec::new(),
         };
 
         let task_record = TaskRecord {

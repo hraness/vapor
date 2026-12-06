@@ -5,6 +5,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 FAIL=0
 python3 "$ROOT_DIR/scripts/generate-surface.py" --check || FAIL=1
+python3 -I "$ROOT_DIR/crates/vapord/src/test_agy_login.py" || FAIL=1
 
 # 1. Every GitHub Action in .github/workflows/*.yml must be pinned to a 40-hex commit SHA
 #    and every workflow must declare top-level `permissions:`.

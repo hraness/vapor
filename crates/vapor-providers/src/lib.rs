@@ -10,6 +10,9 @@ pub mod conversation;
 pub mod host_identity;
 pub mod import;
 pub mod interrupted;
+pub mod managed_codex;
+pub mod native_codex_display;
+pub mod onboarding;
 pub mod stage;
 pub mod trail;
 

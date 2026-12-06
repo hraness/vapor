@@ -141,6 +141,51 @@ pub(crate) async fn probe_observations(
         .filter(|a| a.provider == ProviderKind::Antigravity)
         .count();
     for (idx, account) in accounts.iter().cloned().enumerate() {
+        if account.provider == ProviderKind::Codex {
+            if let Some(key) = account
+                .id
+                .0
+                .strip_prefix(vapor_providers::managed_codex::PREFIX)
+            {
+                let key = key.to_owned();
+                let home = home_dir.to_owned();
+                jobs.spawn(async move {
+                    let observed = if account.config_dir.is_none() {
+                        crate::blocking::run(move || {
+                            vapor_providers::managed_codex::observe(&home, &key)
+                        })
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                    } else {
+                        None
+                    };
+                    let mut account = account;
+                    let reason = observed
+                        .as_ref()
+                        .map_or("unavailable", |o| o.reason.as_str());
+                    account.readiness =
+                        vapor_providers::onboarding::managed_readiness(reason == "ready", reason);
+                    let identity = observed.as_ref().and_then(|o| {
+                        o.subject
+                            .as_deref()
+                            .and_then(|s| Identity::new(ProviderKind::Codex, s, o.plan.as_deref()))
+                    });
+                    account.usage = observed.and_then(|o| o.usage);
+                    Some((idx, account, identity))
+                });
+                continue;
+            }
+            let effective = account
+                .config_dir
+                .as_ref()
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+                .unwrap_or_else(|| home_dir.join(".codex"));
+            if vapor_providers::managed_codex::owns_profile(home_dir, &effective) {
+                continue;
+            }
+        }
         let fallback = Arc::clone(&capacity);
         let bin = match account.provider {
             ProviderKind::Claude => claude_bin,

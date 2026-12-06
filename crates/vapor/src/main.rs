@@ -57,6 +57,9 @@ enum Command {
         account_id: String,
         reason: Option<String>,
     },
+    PoolQualify {
+        account_id: String,
+    },
     PoolUnhold {
         account_id: String,
     },
@@ -302,7 +305,7 @@ where
 {
     let Some(sub) = iter.next() else {
         return Err(
-            "missing `pool` subcommand (expected: ls, add, import, status, hold, unhold, rm, claim-reset)"
+            "missing `pool` subcommand (expected: ls, add, import, status, hold, unhold, qualify, rm, claim-reset)"
                 .to_string(),
         );
     };
@@ -332,19 +335,23 @@ where
             }
             Ok(Command::PoolHold { account_id, reason })
         }
-        "unhold" => {
+        "unhold" | "qualify" => {
             let Some(account_id) = iter.next().filter(|v| !v.is_empty()) else {
-                return Err("missing `<account-id>` for `vapor pool unhold`".to_string());
+                return Err(format!("missing account ID for `vapor pool {sub}`"));
             };
             if matches!(account_id.as_str(), "-h" | "--help") {
                 return Ok(Command::Help);
             }
             if let Some(extra) = iter.next() {
                 return Err(format!(
-                    "unexpected argument `{extra}` for `vapor pool unhold`"
+                    "unexpected argument `{extra}` for `vapor pool {sub}`"
                 ));
             }
-            Ok(Command::PoolUnhold { account_id })
+            Ok(if sub == "qualify" {
+                Command::PoolQualify { account_id }
+            } else {
+                Command::PoolUnhold { account_id }
+            })
         }
         "rm" | "remove" => {
             let mut account_id: Option<String> = None;
@@ -434,7 +441,7 @@ where
         }
         "-h" | "--help" => Ok(Command::Help),
         other => Err(format!(
-            "unknown `pool` subcommand `{other}` (expected: ls, add, import, status, hold, unhold, rm, claim-reset)"
+            "unknown `pool` subcommand `{other}` (expected: ls, add, import, status, hold, unhold, qualify, rm, claim-reset)"
         )),
     }
 }
@@ -871,6 +878,7 @@ USAGE:
   vapor pool status
   vapor pool hold <account-id> [--reason <reason>]
   vapor pool unhold <account-id>
+  vapor pool qualify <managed-codex-id>
   vapor pool rm <account-id> [--force]
   vapor pool claim-reset <account-id>
   vapor daemon install [--listen 127.0.0.1:7845] [--state ~/.config/vapor/pool.json] [--force]
@@ -907,6 +915,13 @@ ENVIRONMENT:
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
+    #[cfg(unix)]
+    if args
+        .first()
+        .is_some_and(|a| a == "__diocles-codex-foreground")
+    {
+        return vapor::managed_foreground::run(&args[1..]);
+    }
     let cmd = match parse_args(args) {
         Ok(c) => c,
         Err(err) => {
@@ -1207,10 +1222,45 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         Command::PoolImport => {
             let client = VaporClient::from_env()?;
             let resp = client.import_accounts().await?;
-            if resp.imported.is_empty() && resp.skipped.is_empty() {
+            if resp.imported.is_empty() && resp.skipped.is_empty() && resp.inventory.is_empty() {
                 println!(
-                    "No existing Claude (~/.claude), Codex (~/.codex), or Antigravity (~/.gemini/antigravity-cli) sign-ins found."
+                    "No local sign-ins found. Sign in with Claude Code, Codex, or Antigravity on this machine, then run `vapor pool import` again."
                 );
+                return Ok(0);
+            }
+            if !resp.inventory.is_empty() {
+                // The snapshot supplies display names for seats discovered on a previous sync.
+                let snapshot = client.snapshot().await.ok();
+                for row in &resp.inventory {
+                    let name = row
+                        .account_id
+                        .as_ref()
+                        .and_then(|id| {
+                            snapshot
+                                .iter()
+                                .flat_map(|s| &s.accounts)
+                                .chain(resp.imported.iter())
+                                .find(|a| &a.id == id)
+                                .map(|a| a.label.as_str())
+                        })
+                        .unwrap_or_else(|| row.provider.as_str());
+                    if row.reason.as_deref() == Some("qualification_expired")
+                        && let Some(id) = &row.account_id
+                    {
+                        println!(
+                            "{name} · {} · Verify with `vapor pool qualify {}`",
+                            row.provider.as_str(),
+                            id.0
+                        );
+                        continue;
+                    }
+                    println!(
+                        "{} · {} · {}",
+                        name,
+                        row.provider.as_str(),
+                        import_outcome(row)
+                    );
+                }
                 return Ok(0);
             }
             for stored in &resp.imported {
@@ -1229,6 +1279,19 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 resp.imported.len(),
                 resp.skipped.len()
             );
+            Ok(0)
+        }
+        Command::PoolQualify { account_id } => {
+            let client = VaporClient::from_env()?;
+            let response = client.qualify_account(&AccountId(account_id)).await?;
+            let row = response
+                .inventory
+                .first()
+                .ok_or("Missing account verification result")?;
+            if row.status == vapor_proto::ImportStatus::Unavailable {
+                return Err(import_outcome(row).into());
+            }
+            println!("Verified the work login. Run `vapor codex` to start a session.");
             Ok(0)
         }
         Command::PoolHold { account_id, reason } => {
@@ -1678,6 +1741,27 @@ enum ToDaemon {
     Adopt(AdoptSessionRequest),
 }
 
+fn import_outcome(row: &vapor_proto::ImportInventoryRow) -> &'static str {
+    use vapor_proto::ImportStatus;
+    match row.status {
+        ImportStatus::Imported => "Added to the pool",
+        ImportStatus::Existing => "Already in the pool",
+        ImportStatus::Alias => "Shares an account already in the pool",
+        ImportStatus::Unavailable => match row.reason.as_deref() {
+            Some("authority_offline") => "Open your profile manager, then sync again",
+            Some("qualification_expired") => {
+                "Verify the work login with `vapor pool qualify <account-id>`"
+            }
+            Some("needs_reconciliation") => "Check the last session in your profile manager",
+            Some("busy") => "In use by another session",
+            Some("quota_limited") => "Waiting for the provider quota to reset",
+            Some("reserve_held") => "Reserved by your profile manager",
+            Some("other_machine") => "Assigned to another machine",
+            _ => "Check the local sign-in, then sync again",
+        },
+    }
+}
+
 fn format_readiness(readiness: &AccountReadiness) -> &'static str {
     match readiness {
         AccountReadiness::Ready => "ready",
@@ -2053,6 +2137,14 @@ mod tests {
 
     #[test]
     fn parses_pool_and_rex_commands() {
+        assert_eq!(
+            parse_args(vec_s(&["pool", "qualify", "codex:managed:test"])).unwrap(),
+            Command::PoolQualify {
+                account_id: "codex:managed:test".into()
+            }
+        );
+        assert!(parse_args(vec_s(&["pool", "qualify"])).is_err());
+        assert!(parse_args(vec_s(&["pool", "qualify", "one", "two"])).is_err());
         assert_eq!(
             parse_args(vec_s(&["trail", "--db", "/tmp/fixture", "status"])).unwrap(),
             Command::Trail(vec_s(&["--db", "/tmp/fixture", "status"]))
