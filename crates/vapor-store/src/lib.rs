@@ -284,6 +284,7 @@ CREATE TABLE IF NOT EXISTS _vapor_vec_index (
     vec_bits BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_vec_project ON _vapor_vec_index(project);
+CREATE INDEX IF NOT EXISTS idx_vec_provider ON _vapor_vec_index(model_id, project, doc_id);
 
 CREATE TABLE IF NOT EXISTS _vapor_plugin_offers (
     id TEXT PRIMARY KEY, hlc TEXT NOT NULL, publisher TEXT NOT NULL, sha256 TEXT NOT NULL,
@@ -1028,7 +1029,14 @@ impl VaporStore {
             return Ok(Vec::new());
         }
         let (q_int8, q_bits) = embed_text_256d(trimmed);
-        self.hybrid_search_with_embedding(project, trimmed, &q_int8, &q_bits, limit)
+        self.search_in_vector_space(
+            project,
+            trimmed,
+            &q_int8,
+            &q_bits,
+            limit,
+            "vapor-hash-256d-v1",
+        )
     }
 
     /// Runs Two-Pass Hybrid Search using caller-supplied `256d int8` + `256-bit` query embeddings.
@@ -1040,19 +1048,67 @@ impl VaporStore {
         query_bits: &[u8; 32],
         limit: usize,
     ) -> Result<Vec<HybridSearchHit>, String> {
+        self.search_in_vector_space(
+            project,
+            query,
+            query_int8,
+            query_bits,
+            limit,
+            "embeddinggemma-2",
+        )
+    }
+
+    /// Returns a bounded batch for the local embedding service. Only the content hash may authorize
+    /// applying the result, since the document can change while inference is in flight.
+    pub fn pending_embeddings(
+        &self,
+        project: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, String)>, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let rows = match project.filter(|p| !p.trim().is_empty()) {
-            Some(proj) => guard.conn.query(
-                "SELECT doc_id, kind, project, title, body, is_kept_decision, vec_int8, vec_bits
-                 FROM _vapor_vec_index WHERE project = ?1",
-                &[SqlVal::from(proj)],
-            )?,
-            None => guard.conn.query(
-                "SELECT doc_id, kind, project, title, body, is_kept_decision, vec_int8, vec_bits
-                 FROM _vapor_vec_index",
-                &[],
-            )?,
-        };
+        let rows = guard.conn.query(
+            "SELECT content_sha256, substr(title || char(10) || body, 1, 4096)
+             FROM _vapor_vec_index WHERE model_id = 'vapor-hash-256d-v1'
+             AND (?1 IS NULL OR project = ?1) ORDER BY doc_id LIMIT ?2",
+            &[
+                project.map(SqlVal::from).unwrap_or(SqlVal::Null),
+                SqlVal::from(limit.min(32) as i64),
+            ],
+        )?;
+        Ok(rows
+            .iter()
+            .map(|row| (row.get_string(0), row.get_string(1)))
+            .collect())
+    }
+
+    pub fn store_local_embedding(
+        &self,
+        hash: &str,
+        vector: &[i8; 256],
+        bits: &[u8; 32],
+    ) -> Result<(), String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let bytes: Vec<u8> = vector.iter().map(|v| *v as u8).collect();
+        guard.conn.execute("UPDATE _vapor_vec_index SET model_id = 'embeddinggemma-2', vec_int8 = ?1, vec_bits = ?2
+                WHERE content_sha256 = ?3 AND model_id = 'vapor-hash-256d-v1'",
+            &[SqlVal::from(bytes),SqlVal::from(bits.to_vec()),SqlVal::from(hash)])?;
+        Ok(())
+    }
+
+    fn search_in_vector_space(
+        &self,
+        project: Option<&str>,
+        query: &str,
+        query_int8: &[i8; 256],
+        query_bits: &[u8; 32],
+        limit: usize,
+        model: &str,
+    ) -> Result<Vec<HybridSearchHit>, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let rows = guard.conn.query(
+            "SELECT doc_id, kind, project, title, body, is_kept_decision, vec_int8, vec_bits, model_id
+             FROM _vapor_vec_index WHERE (?1 IS NULL OR project = ?1)",
+            &[project.filter(|p|!p.trim().is_empty()).map(SqlVal::from).unwrap_or(SqlVal::Null)])?;
 
         let mut docs = Vec::with_capacity(rows.len());
         for row in rows {
@@ -1074,6 +1130,7 @@ impl VaporStore {
                 title: row.get_string(3),
                 body: row.get_string(4),
                 is_kept_decision: row.get_i64(5) != 0,
+                query_space: row.get_string(8) == model,
                 vec_int8,
                 vec_bits,
             });
@@ -2816,6 +2873,13 @@ fn index_doc_locked(
     let content_sha = hex_encode(&Sha256::digest(
         format!("{doc_id}\0{is_kept_decision}\0{combined}").as_bytes(),
     ));
+    // Task snapshots are written repeatedly even when the searchable content is unchanged.
+    // Keep an existing document embedding when its indexed fields still match.
+    if !conn.query("SELECT 1 FROM _vapor_vec_index WHERE content_sha256 = ?1 AND kind = ?2 AND project = ?3
+            AND title = ?4 AND body = ?5 LIMIT 1",
+        &[SqlVal::from(content_sha.as_str()),SqlVal::from(kind),SqlVal::from(project),SqlVal::from(title),SqlVal::from(body)])?.is_empty() {
+        return Ok(());
+    }
     let (vec_i8, vec_bits) = embed_text_256d(&combined);
     let raw_i8: Vec<u8> = vec_i8.iter().map(|&x| x as u8).collect();
 
@@ -3044,6 +3108,56 @@ mod tests {
         assert_eq!(row.status, before.envelope["status"]);
         drop(db);
         std::fs::remove_file(temp).unwrap();
+    }
+
+    #[test]
+    fn semantic_index_never_scores_incompatible_vectors_or_reuses_stale_results() {
+        let store = VaporStore::open_in_memory("search-test").unwrap();
+        store
+            .index_document("one", "post", "demo", "Feline", "The kitten rests.", false)
+            .unwrap();
+        store
+            .index_document(
+                "two",
+                "post",
+                "demo",
+                "Rail",
+                "A steel freight train.",
+                false,
+            )
+            .unwrap();
+        let original = store.pending_embeddings(Some("demo"), 8).unwrap();
+        assert_eq!(original.len(), 2);
+        store
+            .index_document("one", "post", "demo", "Feline", "The cat is asleep.", false)
+            .unwrap();
+        let mut v = [0i8; 256];
+        v[0] = 127;
+        let bits = [0x55u8; 32];
+        store
+            .store_local_embedding(&original[0].0, &v, &bits)
+            .unwrap();
+        assert_eq!(store.pending_embeddings(Some("demo"), 8).unwrap().len(), 2);
+        let selected = store.pending_embeddings(Some("demo"), 1).unwrap();
+        store
+            .store_local_embedding(&selected[0].0, &v, &bits)
+            .unwrap();
+        store
+            .index_document("one", "post", "demo", "Feline", "The cat is asleep.", false)
+            .unwrap();
+        assert_eq!(store.pending_embeddings(Some("demo"), 8).unwrap().len(), 1);
+        let hits = store
+            .hybrid_search_with_embedding(Some("demo"), "unshared words", &v, &bits, 5)
+            .unwrap();
+        assert_eq!(
+            hits.iter().map(|h| h.doc_id.as_str()).collect::<Vec<_>>(),
+            vec!["one"]
+        );
+        // Once upgraded, the document still participates in offline FTS.
+        assert_eq!(
+            store.hybrid_search(Some("demo"), "Feline", 5).unwrap()[0].doc_id,
+            "one"
+        );
     }
 
     #[test]

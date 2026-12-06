@@ -58,7 +58,10 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
             );
             let (title, text) = match mode {
                 InputMode::Search => ("Search sessions", state.draft.as_str()),
-                InputMode::Composer => ("Dispatch prompt · Enter to send", state.draft.as_str()),
+                InputMode::Composer => (
+                    "Dispatch prompt · F2 dictate · Enter send",
+                    state.draft.as_str(),
+                ),
                 InputMode::Rename => ("Rename session · Enter to save", state.draft.as_str()),
                 InputMode::ContextMenu => ("Session actions", "Enter  Rename session"),
                 InputMode::Normal => unreachable!(),

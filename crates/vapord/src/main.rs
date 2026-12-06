@@ -384,6 +384,11 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     let prober = (probe_interval_secs > 0)
         .then(|| state.spawn_prober(Duration::from_secs(probe_interval_secs)));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    #[cfg(target_os = "macos")]
+    let embedding_index = tokio::spawn(vapord::index_local_embeddings(
+        state.clone(),
+        shutdown_rx.clone(),
+    ));
 
     let mut server_handles = Vec::new();
 
@@ -443,6 +448,8 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     shutdown_signal().await;
     eprintln!("vapord shutting down...");
     let _ = shutdown_tx.send(true);
+    #[cfg(target_os = "macos")]
+    embedding_index.abort();
     reaper.abort();
     if let Some(prober) = prober {
         prober.abort();

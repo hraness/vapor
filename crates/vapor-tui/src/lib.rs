@@ -1,6 +1,7 @@
 //! State-of-the-art hybrid Ratatui + `tiny-skia` Kitty Graphics Protocol TUI for Vapor.
 
 pub mod app;
+mod dictation;
 pub mod graphics;
 pub mod ui;
 mod workspace;
@@ -46,7 +47,9 @@ impl Default for TuiConfig {
 
 /// Panic-safe RAII guard that enters raw mode + alternate screen and restores
 /// terminal state (including Kitty Graphics cleanup) on drop.
-struct TerminalGuard;
+struct TerminalGuard {
+    key_releases: bool,
+}
 
 impl TerminalGuard {
     fn enter() -> io::Result<Self> {
@@ -56,13 +59,25 @@ impl TerminalGuard {
             let _ = disable_raw_mode();
             return Err(err);
         }
-        Ok(Self)
+        let key_releases = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
+            && execute!(
+                stdout,
+                crossterm::event::PushKeyboardEnhancementFlags(
+                    crossterm::event::KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+                        | crossterm::event::KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                )
+            )
+            .is_ok();
+        Ok(Self { key_releases })
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         let mut stdout = io::stdout();
+        if self.key_releases {
+            let _ = execute!(stdout, crossterm::event::PopKeyboardEnhancementFlags);
+        }
         let _ = stdout.write_all(graphics::encode_kitty_delete_all().as_bytes());
         let _ = stdout.write_all(graphics::SYNC_END.as_bytes());
         let _ = execute!(stdout, Show, LeaveAlternateScreen);
@@ -95,16 +110,43 @@ where
     state.workspace = vapor_app_core::WorkspaceTab::Sessions;
     let mut last_refresh = Instant::now();
     let mut kitty_overlay = None;
+    let mut dictation: Option<dictation::Dictation> = None;
 
     while !state.should_quit {
+        if dictation
+            .as_mut()
+            .is_some_and(|capture| capture.update(&mut state))
+        {
+            dictation = None;
+        }
         render_synchronized_frame(&mut terminal, &state, &mut kitty_overlay)?;
 
         if event::poll(config.tick_rate)?
             && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
         {
-            if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            if key.code == KeyCode::F(2) && state.editor == vapor_app_core::InputMode::Composer {
+                if let Some(capture) = dictation.as_mut() {
+                    if key.kind == KeyEventKind::Release
+                        || (!_guard.key_releases && key.kind == KeyEventKind::Press)
+                    {
+                        capture.finish();
+                    }
+                } else if key.kind == KeyEventKind::Press {
+                    match dictation::Dictation::start(&mut state) {
+                        Ok(capture) => dictation = Some(capture),
+                        Err(error) => state.status_message = Some(error),
+                    }
+                }
+            } else if key.kind != KeyEventKind::Press {
+                continue;
+            } else if key.modifiers.contains(KeyModifiers::CONTROL)
+                && key.code == KeyCode::Char('c')
+            {
                 state.should_quit = true;
+            } else if let Some(capture) = dictation.as_mut() {
+                if key.code == KeyCode::Esc || key.code == KeyCode::Enter {
+                    capture.finish();
+                }
             } else if let Some(action) = state.handle_modified_key(key.code, key.modifiers) {
                 on_tick_or_action(Some(action), &mut state);
             }
