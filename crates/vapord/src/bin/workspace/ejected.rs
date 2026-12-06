@@ -18,7 +18,7 @@ fn author(db_path: &Path) -> Result<(Vec<u8>, String), String> {
     let read = || {
         OpenOptions::new()
             .read(true)
-            .custom_flags(nix::libc::O_NOFOLLOW)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
             .open(&path)
     };
     let file = match read() {
@@ -179,6 +179,39 @@ fn publish_one(
 mod tests {
     use super::*;
     use vapor_proto::{SyncChange, ViewNode};
+    #[test]
+    fn invalid_author_fifo_cannot_stall_other_workspace_writes() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = std::env::temp_dir().join(format!(
+            "vapor-fifo-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join("forum")).unwrap();
+        let fifo =
+            std::ffi::CString::new(root.join("plugin-author.pk8").as_os_str().as_bytes()).unwrap();
+        // SAFETY: mkfifo creates a test-owned named pipe in the fresh fixture directory.
+        assert_eq!(unsafe { nix::libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+        let db_path = root.join("db");
+        let db = VaporStore::open(&db_path, "local").unwrap();
+        fs::write(
+            root.join("forum/plugin.ts"),
+            format!("{}\n// deliberate edit", vapor_app_core::FORUM_PLUGIN_TS),
+        )
+        .unwrap();
+        let start = std::time::Instant::now();
+        publish(&db, &db_path, &root);
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
+        db.forum_post("demo", None, "Smoke", "fixture", "other data", 1)
+            .unwrap();
+        assert_eq!(db.pending_outbox_ops(8).unwrap().len(), 2);
+        drop(db);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn a_local_edit_becomes_a_reviewable_scoped_lens_on_another_device() {
         let root = std::env::temp_dir().join(format!(
