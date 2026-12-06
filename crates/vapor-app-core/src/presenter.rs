@@ -347,14 +347,17 @@ pub struct FoldedProjectGroup {
 /// Folds linked git worktrees (`worktree_of: Some(repo)`) under their parent repository.
 #[must_use]
 pub fn fold_project_worktrees(projects: &[ProjectInfo]) -> Vec<FoldedProjectGroup> {
-    let mut primaries: BTreeMap<String, ProjectInfo> = BTreeMap::new();
-    let mut worktrees: BTreeMap<String, Vec<ProjectInfo>> = BTreeMap::new();
+    let mut primaries = BTreeMap::new();
+    let mut worktrees: BTreeMap<_, Vec<ProjectInfo>> = BTreeMap::new();
 
     for p in projects {
         if let Some(ref parent) = p.worktree_of {
-            worktrees.entry(parent.clone()).or_default().push(p.clone());
+            worktrees
+                .entry((parent.clone(), p.host_id.clone()))
+                .or_default()
+                .push(p.clone());
         } else {
-            primaries.insert(p.name.clone(), p.clone());
+            primaries.insert((p.name.clone(), p.host_id.clone()), p.clone());
         }
     }
 
@@ -368,7 +371,7 @@ pub fn fold_project_worktrees(projects: &[ProjectInfo]) -> Vec<FoldedProjectGrou
                 ProjectInfo {
                     facets: Default::default(),
                     facet_id: String::new(),
-                    name: repo.clone(),
+                    name: repo.0.clone(),
                     path: first.path.clone(),
                     active_rex_session: wts.iter().any(|w| w.active_rex_session),
                     host_id: first.host_id.clone(),
@@ -380,11 +383,11 @@ pub fn fold_project_worktrees(projects: &[ProjectInfo]) -> Vec<FoldedProjectGrou
 
     primaries
         .into_iter()
-        .map(|(repo_name, primary)| {
-            let mut wts = worktrees.remove(&repo_name).unwrap_or_default();
+        .map(|(group, primary)| {
+            let mut wts = worktrees.remove(&group).unwrap_or_default();
             wts.sort_by(|a, b| a.name.cmp(&b.name));
             FoldedProjectGroup {
-                repo_name,
+                repo_name: group.0,
                 primary,
                 worktrees: wts,
             }

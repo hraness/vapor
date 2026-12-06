@@ -1875,6 +1875,7 @@ mod tests {
             id: AccountId(id.to_string()),
             label: label.to_string(),
             provider: ProviderKind::Codex,
+            host_id: None,
             pinned_host: None,
             config_dir: Some(config_dir.to_string_lossy().into_owned()),
             readiness: AccountReadiness::Ready,

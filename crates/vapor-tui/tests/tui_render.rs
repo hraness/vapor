@@ -26,6 +26,7 @@ fn sample_snapshot() -> PoolSnapshot {
         id: AccountId("claude-alpha".into()),
         label: "claude-alpha".into(),
         provider: ProviderKind::Claude,
+        host_id: None,
         pinned_host: None,
         config_dir: None,
         readiness: AccountReadiness::Ready,
@@ -54,6 +55,7 @@ fn sample_snapshot() -> PoolSnapshot {
         id: AccountId("codex-beta".into()),
         label: "codex-beta".into(),
         provider: ProviderKind::Codex,
+        host_id: None,
         pinned_host: None,
         config_dir: None,
         readiness: AccountReadiness::Limited {

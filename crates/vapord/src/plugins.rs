@@ -1597,6 +1597,7 @@ mod tests {
             id: AccountId("claude-1".to_string()),
             label: "Claude One".to_string(),
             provider: ProviderKind::Claude,
+            host_id: None,
             pinned_host: None,
             config_dir: Some("/tmp/claude-1".to_string()),
             readiness: AccountReadiness::Limited {

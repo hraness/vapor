@@ -125,6 +125,9 @@ pub struct AccountRecord {
     pub id: AccountId,
     pub label: String,
     pub provider: ProviderKind,
+    /// Originating host in a paired multi-host pool. Local-only snapshots omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_id: Option<HostId>,
     /// Optional host affinity (e.g., Antigravity single-login per host).
     pub pinned_host: Option<HostId>,
     /// Local profile/config directory (`CLAUDE_CONFIG_DIR` / `CODEX_HOME`), if applicable.
@@ -1393,6 +1396,7 @@ mod tests {
             id: AccountId("claude:work".to_string()),
             label: "work@example.com".to_string(),
             provider: ProviderKind::Claude,
+            host_id: None,
             pinned_host: None,
             config_dir: Some("/Users/dev/.config/vapor/profiles/claude/work".to_string()),
             readiness: AccountReadiness::Ready,
@@ -1407,6 +1411,7 @@ mod tests {
             id: AccountId("codex:team".to_string()),
             label: "team@example.com".to_string(),
             provider: ProviderKind::Codex,
+            host_id: None,
             pinned_host: None,
             config_dir: Some("/Users/dev/.codex".to_string()),
             readiness: AccountReadiness::Limited {
@@ -1434,6 +1439,7 @@ mod tests {
             id: AccountId("claude:personal".to_string()),
             label: "personal@example.com".to_string(),
             provider: ProviderKind::Claude,
+            host_id: None,
             pinned_host: None,
             config_dir: Some("/Users/dev/.claude".to_string()),
             readiness: AccountReadiness::Held {
@@ -1450,6 +1456,7 @@ mod tests {
             id: AccountId("antigravity:local".to_string()),
             label: "Antigravity (local)".to_string(),
             provider: ProviderKind::Antigravity,
+            host_id: None,
             pinned_host: Some(HostId("macbook-pro".to_string())),
             config_dir: Some("/Users/dev/.gemini/antigravity-cli".to_string()),
             readiness: AccountReadiness::SignedOut,

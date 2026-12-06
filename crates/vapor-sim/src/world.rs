@@ -800,6 +800,7 @@ fn make_account(
         id: AccountId(id.to_string()),
         label: id.to_string(),
         provider,
+        host_id: None,
         pinned_host: pinned_host.map(|h| HostId(h.to_string())),
         config_dir: None,
         readiness: AccountReadiness::Ready,
