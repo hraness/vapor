@@ -151,6 +151,19 @@ fn canonical_signing_message(
         .map_err(|e| e.to_string())
 }
 
+pub const FIRST_PARTY_PUBLISHER: &str = include_str!("../../../registry/publisher.pub");
+
+#[derive(Serialize, Deserialize, Debug)]
+pub struct RegistryPreview {
+    pub id: String,
+    pub version: String,
+    pub sha256: String,
+    pub publisher: String,
+    pub requested_permissions: PluginPermissions,
+    pub added_permissions: PermissionDiff,
+    pub approval_token: String,
+}
+
 /// Registered plugin row persisted in `_vapor_plugins`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisteredPluginRecord {

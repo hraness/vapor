@@ -11,7 +11,9 @@ pub mod facets;
 mod forum_merge;
 pub mod hlc;
 mod offers;
+mod registry_store;
 pub use offers::{MAX_PACKAGE_BYTES, SignedPackage, SignedPluginOffer};
+pub use plugins::{FIRST_PARTY_PUBLISHER, RegistryPreview};
 pub mod plugins;
 pub mod scrub;
 pub mod sqlite_ffi;
@@ -297,6 +299,10 @@ CREATE TABLE IF NOT EXISTS _vapor_vec_index (
 CREATE INDEX IF NOT EXISTS idx_vec_project ON _vapor_vec_index(project);
 CREATE INDEX IF NOT EXISTS idx_vec_provider ON _vapor_vec_index(model_id, project, doc_id);
 
+CREATE TABLE IF NOT EXISTS _vapor_staged_packages (
+    id TEXT NOT NULL, sha256 TEXT NOT NULL, publisher TEXT NOT NULL, bundle BLOB NOT NULL,
+    PRIMARY KEY(id,sha256)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS _vapor_plugin_offers (
     id TEXT PRIMARY KEY, hlc TEXT NOT NULL, publisher TEXT NOT NULL, sha256 TEXT NOT NULL,
     signature TEXT NOT NULL, bundle BLOB
@@ -1919,86 +1925,6 @@ impl VaporStore {
         };
         let bytes = serde_json::to_vec(&package).map_err(|e| e.to_string())?;
         self.install_signed_package(&bytes, signer_pubkey_hex, approve_new_permissions, now_secs)
-    }
-
-    fn install_verified_package(
-        &self,
-        package: &SignedPackage,
-        signer_pubkey_hex: &str,
-        raw: &[u8],
-        approve_new_permissions: bool,
-        now_secs: u64,
-    ) -> Result<(RegisteredPluginRecord, PermissionDiff), String> {
-        let plugin_id = package.id.as_str();
-        let version = package.version.as_str();
-        let source_ts = package.source.as_str();
-        let signature_hex = package.signature.as_str();
-        let requested_permissions = &package.permissions;
-
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        guard.conn.with_tx(|conn| {
-        let previous = conn
-            .query(
-                "SELECT approved_permissions_json, signer_pubkey_hex FROM _vapor_plugins WHERE plugin_id = ?1",
-                &[SqlVal::from(plugin_id)],
-            )?
-            ;
-        if previous.first().is_some_and(|r|!r.get_string(1).eq_ignore_ascii_case(signer_pubkey_hex)) {
-            return Err("plugin signer does not match the installed publisher".into());
-        }
-        let prev_approved=previous.first().map(|r|serde_json::from_str::<PluginPermissions>(&r.get_string(0))).transpose().map_err(|e|e.to_string())?;
-
-        let diff = diff_plugin_permissions(prev_approved.as_ref(), requested_permissions);
-        if diff.requires_approval() && !approve_new_permissions {
-            return Err("plugin requests new capability scopes requiring approval".to_string());
-        }
-
-        let approved_permissions = requested_permissions.clone();
-        let perms_json = serde_json::to_string(requested_permissions).map_err(|e| e.to_string())?;
-        let approved_json =
-            serde_json::to_string(&approved_permissions).map_err(|e| e.to_string())?;
-
-        conn.execute(
-            "INSERT INTO _vapor_plugins
-             (plugin_id, version, signer_pubkey_hex, signature_hex, permissions_json, approved_permissions_json, source_ts, enabled, installed_at_secs)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8)
-             ON CONFLICT(plugin_id) DO UPDATE SET
-               version = excluded.version,
-               signer_pubkey_hex = excluded.signer_pubkey_hex,
-               signature_hex = excluded.signature_hex,
-               permissions_json = excluded.permissions_json,
-               approved_permissions_json = excluded.approved_permissions_json,
-               source_ts = excluded.source_ts,
-               installed_at_secs = excluded.installed_at_secs",
-            &[
-                SqlVal::from(plugin_id),
-                SqlVal::from(version),
-                SqlVal::from(signer_pubkey_hex),
-                SqlVal::from(signature_hex),
-                SqlVal::from(perms_json),
-                SqlVal::from(approved_json),
-                SqlVal::from(source_ts),
-                SqlVal::from(now_secs),
-            ],
-        )?;
-
-        let stamp=guard.stamp(now_secs.saturating_mul(1000).max(now_ms_system()))?;
-        offers::queue(conn,package,signer_pubkey_hex,raw,stamp.as_str())?;
-        Ok((
-            RegisteredPluginRecord {
-                plugin_id: plugin_id.to_string(),
-                version: version.to_string(),
-                signer_pubkey_hex: signer_pubkey_hex.to_string(),
-                signature_hex: signature_hex.to_string(),
-                permissions: requested_permissions.clone(),
-                approved_permissions,
-                source_ts: Some(source_ts.to_string()),
-                enabled: true,
-                installed_at_secs: now_secs,
-            },
-            diff,
-        ))
-        })
     }
 
     /// Lists all registered `.vpkg` / TS plugins persisted in `_vapor_plugins`.

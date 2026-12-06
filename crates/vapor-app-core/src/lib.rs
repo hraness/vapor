@@ -78,6 +78,9 @@ impl AppCoreStore {
         let mut ts_engine = TsPluginEngine::new();
         ts_engine.register_ts_plugin("@vapor/bonsai-namer", BONSAI_NAMER_TS)?;
         ts_engine.register_ts_plugin("@vapor/forum", FORUM_PLUGIN_TS)?;
+        for plugin in db.list_registered_plugins()? {
+            ts_engine.register_installed_plugin(&plugin)?;
+        }
 
         Ok(Self {
             db,

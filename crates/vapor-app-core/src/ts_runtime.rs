@@ -307,19 +307,43 @@ impl TsPluginEngine {
         }
         Ok(())
     }
-    pub fn register_approved_plugin(
+    /// Load executable code only when both the stored signature and local grant match.
+    pub fn register_installed_plugin(
         &mut self,
-        id: &str,
-        source: &str,
-        scopes: vapor_proto::PluginPermissions,
+        p: &vapor_store::RegisteredPluginRecord,
     ) -> Result<(), String> {
-        if id.starts_with("@vapor/") {
-            return Err("reserved plugin identity".into());
+        if !p.enabled {
+            return Ok(());
         }
-        self.register_ts_plugin(id, source)?;
-        if let Some(p) = self.plugins.iter_mut().find(|p| p.id == id) {
-            p.permissions = Some(scopes);
+        let source = p
+            .source_ts
+            .as_deref()
+            .ok_or("missing installed plugin code")?;
+        if p.plugin_id.starts_with("@vapor/")
+            && p.signer_pubkey_hex != vapor_store::FIRST_PARTY_PUBLISHER.trim()
+        {
+            return Err("reserved first-party publisher".into());
         }
+        vapor_store::verify_plugin_bundle_ed25519(
+            &p.signer_pubkey_hex,
+            &p.signature_hex,
+            &p.plugin_id,
+            &p.version,
+            source.as_bytes(),
+            &p.permissions,
+        )?;
+        if vapor_store::diff_plugin_permissions(Some(&p.permissions), &p.approved_permissions)
+            .requires_approval()
+        {
+            return Err("grant exceeds signed permissions".into());
+        }
+        self.register_ts_plugin(&p.plugin_id, source)?;
+        let registered = self
+            .plugins
+            .iter_mut()
+            .find(|entry| entry.id == p.plugin_id)
+            .ok_or("missing installed plugin")?;
+        registered.permissions = Some(p.approved_permissions.clone());
         Ok(())
     }
 
@@ -419,14 +443,18 @@ impl TsPluginEngine {
         Err(format!("unknown plugin page {id}"))
     }
     pub fn evaluate_badge_count(&self, id: &str, arg: &Value) -> Result<u64, String> {
-        let Some(p) = self.plugins.iter().find(|p| p.id == id) else {
+        let Some(p) = self
+            .plugins
+            .iter()
+            .find(|p| p.id == id && p.permits("workspace.pages"))
+        else {
             return Ok(0);
         };
         Ok(run(
             p.limits,
             Some(&p.js),
             "__plugin.badgeCount?.(__arg)",
-            arg,
+            &p.input(arg),
             id,
         )?
         .as_u64()

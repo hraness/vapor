@@ -2,6 +2,9 @@
 #[cfg(unix)]
 #[path = "workspace/ejected.rs"]
 mod ejected;
+
+#[path = "workspace/registry.rs"]
+mod registry;
 #[path = "workspace/relay_stream.rs"]
 mod relay_stream;
 #[path = "workspace/sync.rs"]
@@ -15,7 +18,7 @@ fn main() -> Result<(), String> {
     if args == ["--relay-stream"] {
         return relay_stream::run();
     }
-    if !args.is_empty() && args != ["--sync-exchange"] {
+    if !args.is_empty() && args != ["--sync-exchange"] && args != ["--registry-exchange"] {
         return manage_bundle(&args);
     }
     let mut input = Vec::new();
@@ -26,6 +29,9 @@ fn main() -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     if input.len() > limit as usize {
         return Err("projection input too large".into());
+    }
+    if args == ["--registry-exchange"] {
+        return registry::execute(&input);
     }
     if args == ["--sync-exchange"] {
         return sync_worker::execute(&input);
@@ -55,10 +61,8 @@ fn main() -> Result<(), String> {
             engine.register_ts_plugin(&id, builtin)?;
         }
     }
-    for p in request.plugins {
-        if let Some(src) = p.source_ts {
-            engine.register_approved_plugin(&p.plugin_id, &src, p.approved_permissions)?;
-        }
+    for plugin in &request.plugins {
+        engine.register_installed_plugin(plugin)?;
     }
     let out = match request.action {
         RenderAction::Icon { .. } => unreachable!(),
@@ -112,15 +116,6 @@ fn main() -> Result<(), String> {
     serde_json::to_writer(io::stdout().lock(), &out).map_err(|e| e.to_string())
 }
 
-#[derive(serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Bundle {
-    id: String,
-    version: String,
-    permissions: vapor_proto::PluginPermissions,
-    source: String,
-    signature: String,
-}
 fn manage_bundle(args: &[String]) -> Result<(), String> {
     let [action, path, public_key, rest @ ..] = args else {
         return Err(
@@ -142,8 +137,8 @@ fn manage_bundle(args: &[String]) -> Result<(), String> {
     if data.len() > 512 * 1024 {
         return Err("bundle too large".into());
     }
-    let b: Bundle = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
-    if b.id.starts_with("@vapor/") {
+    let b: vapor_store::SignedPackage = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+    if b.id.starts_with("@vapor/") && public_key != vapor_store::FIRST_PARTY_PUBLISHER.trim() {
         return Err("reserved first-party plugin identity".into());
     }
     vapor_store::verify_plugin_bundle_ed25519(

@@ -20,13 +20,13 @@ use vapord::{
 trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
-struct Transport {
+pub(super) struct Transport {
     uri: hyper::Uri,
     tls: Arc<rustls::ClientConfig>,
     token: String,
 }
 impl Transport {
-    fn new(origin: &str, token: &str) -> Result<Self, String> {
+    pub(super) fn new(origin: &str, token: &str) -> Result<Self, String> {
         let uri: hyper::Uri = origin
             .trim_end_matches('/')
             .parse()
@@ -59,7 +59,7 @@ impl Transport {
             token: token.into(),
         })
     }
-    async fn call(
+    pub(super) async fn call(
         &self,
         method: &str,
         path: &str,
@@ -97,17 +97,17 @@ impl Transport {
             tokio::spawn(async move {
                 let _ = conn.await;
             });
-            let req = hyper::Request::builder()
-                .method(method)
-                .uri(path)
-                .header(
-                    "host",
-                    self.uri
-                        .authority()
-                        .ok_or("missing relay authority")?
-                        .as_str(),
-                )
-                .header("authorization", format!("Bearer {}", self.token))
+            let mut builder = hyper::Request::builder().method(method).uri(path).header(
+                "host",
+                self.uri
+                    .authority()
+                    .ok_or("missing relay authority")?
+                    .as_str(),
+            );
+            if !self.token.is_empty() {
+                builder = builder.header("authorization", format!("Bearer {}", self.token));
+            }
+            let req = builder
                 .header("connection", "close")
                 .header("content-type", mime)
                 .body(Full::new(body))

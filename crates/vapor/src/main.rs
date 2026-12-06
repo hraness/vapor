@@ -80,6 +80,7 @@ enum Command {
     },
     PluginReload,
     PluginBundle(Vec<String>),
+    PluginRegistry(String, Option<serde_json::Value>),
     /// Write an editable copy of a built-in into the plugins folder.
     PluginEject {
         builtin: String,
@@ -556,11 +557,20 @@ fn parse_plugin_args<I>(mut iter: I) -> Result<Command, String>
 where
     I: Iterator<Item = String>,
 {
-    const EXPECTED: &str = "expected: ls, test, reload, new, eject, inspect, install";
+    const EXPECTED: &str = "expected: ls, test, reload, new, eject, inspect, install, registry";
     let Some(sub) = iter.next() else {
         return Err(format!("missing `plugin` subcommand ({EXPECTED})"));
     };
     match sub.as_str() {
+        "registry" => {
+            let args = iter.collect::<Vec<_>>();
+            match args.as_slice(){
+                [action] if action=="list"=>Ok(Command::PluginRegistry("list".into(),None)),
+                [action,id,version,sha] if action=="preview"=>Ok(Command::PluginRegistry(action.clone(),Some(serde_json::json!({"id":id,"version":version,"sha256":sha})))),
+                [action,id,version,sha,token,flag] if action=="install" && flag=="--approve" =>Ok(Command::PluginRegistry(action.clone(),Some(serde_json::json!({"id":id,"version":version,"sha256":sha,"approve_permissions":true,"approval_token":token})))),
+                _=>Err("usage: vapor plugin registry list | preview <id> <version> <sha256> | install <id> <version> <sha256> <approval-token> --approve".into()),
+            }
+        }
         "ls" | "list" => Ok(Command::PluginLs),
         "install" | "inspect" => {
             let args = std::iter::once(sub).chain(iter).collect::<Vec<_>>();
@@ -855,6 +865,9 @@ USAGE:
   vapor plugin reload                     Reread the plugins folder now
   vapor plugin new <name> [--capability name_task | --events a,b] [--force]
   vapor plugin inspect <file.vpkg> <publisher-public-key>
+  vapor plugin registry list
+  vapor plugin registry preview <id> <version> <sha256>
+  vapor plugin registry install <id> <version> <sha256> <approval-token> --approve
   vapor plugin install <file.vpkg> <publisher-public-key> [--approve]
   vapor plugin eject session-namer [--force]
       Write an editable copy of the built-in session namer into
@@ -1227,6 +1240,16 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?
+            );
+            Ok(0)
+        }
+        Command::PluginRegistry(action, selector) => {
+            let result = VaporClient::from_env()?
+                .registry(&action, selector.as_ref())
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
             );
             Ok(0)
         }

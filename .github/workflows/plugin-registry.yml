@@ -1,0 +1,60 @@
+name: Stage signed plugin revision
+
+on:
+  pull_request:
+    paths:
+      - "registry/**"
+      - "scripts/verify-plugin-registry.py"
+      - ".github/workflows/plugin-registry.yml"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Stable package version
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+      - if: github.event_name == 'pull_request'
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: prior-revision
+          sparse-checkout: registry
+      - run: python3 scripts/verify-plugin-registry.py --previous prior-revision/registry/index.json
+  sign:
+    needs: verify
+    if: github.ref == 'refs/heads/main'
+    environment: plugin-publisher
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+      - name: Sign the reviewed first-party sources and verify the complete index
+        env:
+          PUBLISHER_KEY: ${{ secrets.VAPOR_PLUGIN_PUBLISHER_KEY }}
+          PACKAGE_VERSION: ${{ inputs.version }}
+        run: |
+          umask 077
+          key="$(mktemp "$RUNNER_TEMP/vapor-plugin-sign.XXXXXX")"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$PUBLISHER_KEY" > "$key"
+          unset PUBLISHER_KEY
+          python3 scripts/verify-plugin-registry.py --version "$PACKAGE_VERSION" --sign "$key"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: signed-plugin-registry
+          path: registry/
+          if-no-files-found: error
