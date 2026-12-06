@@ -233,6 +233,9 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     }
 
+    let selected = ranked[state.selected_account.min(ranked.len() - 1)];
+    let block = block.title_bottom(format!(" Trail · {} ", account_runway(selected)));
+
     let header_cells = [
         "#",
         "Provider",
@@ -280,6 +283,25 @@ fn draw_pool_table(frame: &mut Frame, area: Rect, state: &TuiState) {
     let mut table_state = TableState::default();
     table_state.select(Some(state.selected_account.min(ranked.len() - 1)));
     frame.render_stateful_widget(table, area, &mut table_state);
+}
+
+/// A wall-clock estimate at the last observation, scoped to a single measured meter.
+pub fn account_runway(account: &AccountRecord) -> String {
+    let Some(row) = account.facets.get("vapor-trail-runway") else {
+        return "runway unknown".into();
+    };
+    let bucket = match row["bucket"].as_str() {
+        Some("primary") => "primary meter",
+        Some("weekly") => "weekly meter",
+        _ => return "runway unknown".into(),
+    };
+    if row["reset_first"] == true {
+        return format!("{bucket} resets before projected exhaustion");
+    }
+    match (row["hours"][0].as_f64(), row["hours"][1].as_f64()) {
+        (Some(low), Some(high)) => format!("{bucket} · {low:.1}–{high:.1}h at recent pace"),
+        _ => "runway unknown".into(),
+    }
 }
 
 fn build_account_row<'a>(rank: usize, acc: &'a AccountRecord) -> Row<'a> {

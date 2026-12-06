@@ -24,6 +24,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
+    Trail(Vec<String>),
     Search {
         query: String,
         project: Option<String>,
@@ -128,6 +129,7 @@ where
         "-h" | "--help" | "help" => Ok(Command::Help),
         "-V" | "--version" | "version" => Ok(Command::Version),
         "tui" => parse_tui_args(iter),
+        "trail" => Ok(Command::Trail(iter.collect())),
         "claude" => Ok(Command::RunProvider {
             provider: ProviderKind::Claude,
             extra_args: iter.collect(),
@@ -842,6 +844,8 @@ USAGE:
       Neither happens in a client you have typed into. Switch them off with the flags
       above or VAPOR_AUTO_APPROVE=0 / VAPOR_AUTO_CONTINUE=0.
   vapor dispatch [--host <host-id>] [--project <p>] [--cwd <dir>] [--provider <claude|codex|agy>] <prompt...>
+  vapor trail [ARGS...]                    Run Vapor Trail on this machine
+  vapor trail advise --provider <codex|claude|agy> --fuel <amount> [--model ID]
   vapor tasks
   vapor tasks rename <id> <title...>      Pin a name; automatic renaming leaves it alone
   vapor tasks rename <id> --auto          Unpin: the name follows the work again
@@ -905,6 +909,7 @@ async fn main() -> ExitCode {
 
 async fn run_command(cmd: Command) -> Result<i32, String> {
     match cmd {
+        Command::Trail(args) => vapor::trail::run(args).await,
         Command::Help => {
             print_help();
             Ok(0)
@@ -1214,6 +1219,13 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 snap.accounts.len()
             );
             println!("Active leases:  {}", snap.leases.len());
+            for account in &snap.accounts {
+                println!(
+                    "  {} · {}",
+                    account.label,
+                    vapor_tui::ui::account_runway(account)
+                );
+            }
             Ok(0)
         }
         Command::PoolClaimReset { account_id } => {
@@ -1933,6 +1945,10 @@ mod tests {
 
     #[test]
     fn parses_pool_and_rex_commands() {
+        assert_eq!(
+            parse_args(vec_s(&["trail", "--db", "/tmp/fixture", "status"])).unwrap(),
+            Command::Trail(vec_s(&["--db", "/tmp/fixture", "status"]))
+        );
         assert_eq!(parse_args(vec_s(&["pool", "ls"])).unwrap(), Command::PoolLs);
         assert_eq!(
             parse_args(vec_s(&["pool", "import"])).unwrap(),

@@ -152,6 +152,17 @@ pub struct Lease {
     pub expires_at_secs: u64,
 }
 
+/// Redacted subscription identity observed for a local active lease.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrailLeaseBinding {
+    pub profile_key: String,
+    pub account: String,
+    pub provider: ProviderKind,
+    pub session_id: SessionId,
+    pub acquired_at: u64,
+    pub observed_at: u64,
+}
+
 /// Captured transcript watermark before staging a handoff (used for `NoStaleOriginalStop`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TranscriptWatermark {

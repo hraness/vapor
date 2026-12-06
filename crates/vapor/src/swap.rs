@@ -264,6 +264,7 @@ enum PtyEvent {
 }
 
 struct LivePty {
+    trail_source: Option<crate::trail::NativeSource>,
     master: Box<dyn MasterPty + Send>,
     writer: SharedPtyWriter,
     child: Box<dyn Child + Send + Sync>,
@@ -301,6 +302,22 @@ impl LivePty {
             .map_err(|e| format!("failed to open PTY pair: {e}"))?;
 
         let mut cmd = CommandBuilder::new(&spec.program);
+        let collect = vapor_providers::trail::archive_path().is_ok()
+            && crate::trail::local_subscription(spec, provider);
+        let explicit_id = if collect && provider == ProviderKind::Claude {
+            let options: Vec<_> = spec
+                .argv
+                .iter()
+                .take_while(|s| *s != "--")
+                .cloned()
+                .collect();
+            vapor_providers::trail::new_claude_id(&options)
+        } else {
+            None
+        };
+        if let Some(id) = &explicit_id {
+            cmd.args(["--session-id", id]);
+        }
         cmd.args(&spec.argv);
         cmd.cwd(&spec.cwd);
         for (k, v) in &spec.env {
@@ -348,7 +365,26 @@ impl LivePty {
             }
         });
 
+        let trail_source = if collect {
+            child
+                .process_id()
+                .zip(account.config_dir.as_ref())
+                .and_then(|(pid, profile)| {
+                    Some(crate::trail::NativeSource {
+                        bin: spec.program.clone(),
+                        profile_key: vapor_providers::trail::profile_key(Path::new(profile))?,
+                        kind: provider,
+                        profile: PathBuf::from(profile),
+                        cwd: spec.cwd.clone(),
+                        explicit_id,
+                        pid,
+                    })
+                })
+        } else {
+            None
+        };
         Ok(Self {
+            trail_source,
             master: pair.master,
             writer: Arc::new(Mutex::new(writer)),
             child,
@@ -648,6 +684,8 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
             Duration::from_secs((self.config.lease_ttl_secs / 3).max(1)),
             self.config.lease_ttl_secs,
             initial_lease.token,
+            self.config.session_id.clone(),
+            active.trail_source.clone(),
         );
 
         let mut rotation = InPlaceRotation::new(Some(initial_lease));
@@ -825,7 +863,10 @@ impl<T: PoolTransport + 'static> PtySessionRunner<T> {
                             &router,
                         )?;
 
-                        heartbeat.follow(rotation.active_lease().map(|lease| lease.token));
+                        heartbeat.follow(
+                            rotation.active_lease().map(|lease| lease.token),
+                            active.trail_source.clone(),
+                        );
                         if swapped {
                             suppressed_limit_epoch = None;
                             reset_tried_epoch = None;
@@ -1531,6 +1572,7 @@ struct LeaseHeartbeat {
 }
 
 struct HeartbeatState {
+    source: Option<crate::trail::NativeSource>,
     token: Option<LeaseToken>,
     stop: bool,
 }
@@ -1541,14 +1583,47 @@ impl LeaseHeartbeat {
         every: Duration,
         ttl_secs: u64,
         token: LeaseToken,
+        session: SessionId,
+        source: Option<crate::trail::NativeSource>,
     ) -> Self {
         let shared = Arc::new((
             Mutex::new(HeartbeatState {
                 token: Some(token),
+                source,
                 stop: false,
             }),
             Condvar::new(),
         ));
+        if let Some(mut tracker) = crate::trail::Tracker::new() {
+            let trail_state = Arc::clone(&shared);
+            let trail_client = Arc::clone(&transport);
+            // SQLite, transcript scans, and external processes must never delay renewal
+            // of a routing lease or the user's terminal.
+            std::thread::spawn(move || {
+                let (lock, wake) = &*trail_state;
+                let Ok(mut state) = lock.lock() else { return };
+                loop {
+                    if state.stop {
+                        return;
+                    }
+                    let token = state.token;
+                    let source = state.source.clone();
+                    drop(state);
+                    if let (Some(token), Some(source)) = (token, source) {
+                        tracker.sample(trail_client.as_ref(), token, &session, &source);
+                    }
+                    let Ok(relocked) = lock.lock() else { return };
+                    let Ok((next, _)) =
+                        wake.wait_timeout_while(relocked, Duration::from_secs(15), |s| {
+                            !s.stop && s.token == token
+                        })
+                    else {
+                        return;
+                    };
+                    state = next;
+                }
+            });
+        }
         let worker = Arc::clone(&shared);
         let thread = std::thread::spawn(move || {
             let (lock, wake) = &*worker;
@@ -1578,9 +1653,11 @@ impl LeaseHeartbeat {
     }
 
     /// Renew `token` from now on (the lease changes on every account switch).
-    fn follow(&self, token: Option<LeaseToken>) {
+    fn follow(&self, token: Option<LeaseToken>, source: Option<crate::trail::NativeSource>) {
         if let Ok(mut state) = self.shared.0.lock() {
             state.token = token;
+            state.source = source;
+            self.shared.1.notify_all();
         }
     }
 }

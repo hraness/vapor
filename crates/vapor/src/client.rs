@@ -1280,6 +1280,23 @@ impl VaporClient {
         self.workspace_resource(&format!("/v1/blobs/{sha}")).await
     }
 
+    pub async fn trail_advice(
+        &self,
+        provider: ProviderKind,
+        fuel: f64,
+        model: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let mut path = format!(
+            "/v1/trail/advice?provider={}&fuel={fuel}",
+            provider.as_str()
+        );
+        if let Some(model) = model {
+            path.push_str("&model=");
+            path.push_str(&encode_path_segment(model));
+        }
+        serde_json::from_slice(&self.workspace_resource(&path).await?).map_err(|e| e.to_string())
+    }
+
     async fn workspace_resource(&self, path: &str) -> Result<Vec<u8>, String> {
         let ep = self
             .endpoint
@@ -1500,6 +1517,27 @@ fn parse_plugin_list(body: &[u8]) -> Result<Vec<PluginInfo>, String> {
 }
 
 impl PoolTransport for VaporClient {
+    fn trail_binding(&self, token: LeaseToken) -> Option<vapor_proto::TrailLeaseBinding> {
+        let endpoint = self.endpoint.as_ref()?;
+        if let DaemonEndpoint::Tcp { host, .. } = endpoint
+            && !matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1")
+        {
+            return None;
+        }
+        let res = self
+            .req_sync(
+                endpoint,
+                "GET",
+                &format!("/v1/trail/leases/{}", token.0),
+                None,
+            )
+            .ok()?;
+        if res.status != 200 {
+            return None;
+        }
+        serde_json::from_slice(&res.body).ok()
+    }
+
     fn acquire_lease(&self, req: AcquireLeaseRequest) -> Result<Option<Lease>, String> {
         if let Some(ep) = &self.endpoint {
             let body = serde_json::to_vec(&req)

@@ -10,6 +10,7 @@ pub mod plugin_scaffold;
 pub mod rex;
 pub mod swap;
 pub mod title;
+pub mod trail;
 
 pub use client::{DaemonEndpoint, LocalPoolStore, VaporClient};
 pub use doctor::{DoctorReport, collect_doctor_report, format_doctor_report};

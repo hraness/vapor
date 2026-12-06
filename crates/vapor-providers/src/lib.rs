@@ -10,6 +10,7 @@ pub mod host_identity;
 pub mod import;
 pub mod interrupted;
 pub mod stage;
+pub mod trail;
 
 pub use antigravity::AntigravityAdapter;
 pub use claude::ClaudeAdapter;

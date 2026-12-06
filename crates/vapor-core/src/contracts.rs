@@ -137,6 +137,9 @@ pub trait PoolTransport: Send + Sync {
     fn renew_lease(&self, token: LeaseToken, ttl_secs: u64) -> Result<bool, String>;
     fn release_lease(&self, token: LeaseToken) -> Result<(), String>;
     fn list_accounts(&self) -> Result<Vec<AccountRecord>, String>;
+    fn trail_binding(&self, _token: LeaseToken) -> Option<vapor_proto::TrailLeaseBinding> {
+        None
+    }
 }
 
 /// Spawn specification produced by a `ProviderAdapter`.

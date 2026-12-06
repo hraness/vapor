@@ -46,6 +46,11 @@ pub struct CodexResetCredit {
 pub struct CodexRateLimitsReading {
     pub account_id: Option<String>,
     pub email: Option<String>,
+    /// Confirmed native login at both ends of this read. Never serialized.
+    #[serde(skip)]
+    pub verified_chatgpt: bool,
+    #[serde(default)]
+    pub plan: Option<String>,
     pub ordinary_usage_allowed: bool,
     pub rate_limit_reached: bool,
     pub usage: UsageSnapshot,
@@ -96,31 +101,67 @@ pub fn parse_rate_limits_response(
         })
         .unwrap_or(!rate_limit_reached);
 
-    let five_hour = bucket
-        .and_then(|b| b.get("primary"))
-        .and_then(|w| parse_quota_window(w, DEFAULT_FIVE_HOUR_SECS));
-    let weekly = bucket
-        .and_then(|b| b.get("secondary"))
-        .and_then(|w| parse_quota_window(w, DEFAULT_WEEKLY_SECS));
+    let (five_hour, weekly) = bucket.map(parse_quota_pair).unwrap_or_default();
 
     let available_credits = parse_available_credits(val, observed_at_secs);
 
+    let groups = val
+        .get("rateLimitsByLimitId")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|map| map.iter())
+        .filter(|(id, _)| id.as_str() != "codex")
+        .filter_map(|(id, b)| {
+            let (primary, secondary) = parse_quota_pair(b);
+            if primary.is_none() && secondary.is_none() {
+                return None;
+            }
+            Some(vapor_proto::QuotaGroup {
+                name: id.clone(),
+                models: Vec::new(),
+                five_hour: primary,
+                weekly: secondary,
+            })
+        })
+        .collect();
     let usage = UsageSnapshot {
         observed_at_secs,
         five_hour,
         weekly,
-        groups: Vec::new(),
+        groups,
         earned_reset_available: !available_credits.is_empty(),
     };
 
     Ok(CodexRateLimitsReading {
+        verified_chatgpt: false,
         account_id,
         email,
+        plan: bucket
+            .and_then(|b| non_empty_str(b.get("planType")))
+            .map(str::to_owned),
         ordinary_usage_allowed,
         rate_limit_reached,
         usage,
         available_credits,
     })
+}
+
+fn parse_quota_pair(bucket: &Value) -> (Option<QuotaWindow>, Option<QuotaWindow>) {
+    let primary = bucket
+        .get("primary")
+        .and_then(|w| parse_quota_window(w, DEFAULT_FIVE_HOUR_SECS));
+    let secondary = bucket
+        .get("secondary")
+        .and_then(|w| parse_quota_window(w, DEFAULT_WEEKLY_SECS));
+    if secondary.is_none()
+        && primary
+            .as_ref()
+            .is_some_and(|w| w.window_secs == DEFAULT_WEEKLY_SECS)
+    {
+        (None, primary)
+    } else {
+        (primary, secondary)
+    }
 }
 
 fn parse_quota_window(val: &Value, default_window_secs: u64) -> Option<QuotaWindow> {
@@ -229,8 +270,34 @@ pub fn probe_codex_usage_sync(
     timeout: Duration,
 ) -> Result<CodexRateLimitsReading, String> {
     let deadline = Instant::now() + timeout;
-    let mut client = AppServerClient::spawn(codex_bin, config_dir, deadline)?;
+    read_usage(
+        AppServerClient::spawn(codex_bin, config_dir, deadline, None)?,
+        observed_at_secs,
+        deadline,
+    )
+}
 
+/// Qualifies a wrapped child's actual native configuration, including project-local options.
+/// This call is read-only and never redeems credits.
+pub fn probe_codex_child_usage(
+    bin: &str,
+    profile: &Path,
+    cwd: &Path,
+    now: u64,
+) -> Result<CodexRateLimitsReading, String> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    read_usage(
+        AppServerClient::spawn(bin, Some(profile), deadline, Some(cwd))?,
+        now,
+        deadline,
+    )
+}
+
+fn read_usage(
+    mut client: AppServerClient,
+    observed_at_secs: u64,
+    deadline: Instant,
+) -> Result<CodexRateLimitsReading, String> {
     let before_val = client.call("account/read", json!({ "refreshToken": false }), deadline)?;
     let before = parse_account_identity(&before_val);
     verify_chatgpt_account(&before)?;
@@ -243,6 +310,37 @@ pub fn probe_codex_usage_sync(
     verify_chatgpt_account(&after)?;
     verify_account_stable(&before, &after)?;
 
+    if before
+        .account_id
+        .as_ref()
+        .zip(reading.account_id.as_ref())
+        .is_some_and(|(a, b)| a != b)
+        || before
+            .email
+            .as_ref()
+            .zip(reading.email.as_ref())
+            .is_some_and(|(a, b)| !a.eq_ignore_ascii_case(b))
+    {
+        return Err("Codex quota subject differs from signed-in account".into());
+    }
+    let before_plan = before_val
+        .pointer("/account/planType")
+        .and_then(Value::as_str);
+    let after_plan = after_val
+        .pointer("/account/planType")
+        .and_then(Value::as_str);
+    reading.verified_chatgpt = before.account_type.as_deref() == Some("chatgpt")
+        && after.account_type.as_deref() == Some("chatgpt")
+        && before_plan == after_plan
+        && !before_plan
+            .zip(reading.plan.as_deref())
+            .is_some_and(|(a, b)| a != b);
+    if reading.plan.is_none() {
+        reading.plan = before_val
+            .pointer("/account/planType")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+    }
     if reading.account_id.is_none() {
         reading.account_id = before.account_id;
     }
@@ -267,7 +365,7 @@ pub fn claim_codex_reset_sync(
     let _lock = JournalLockGuard::acquire(journal_path, deadline)?;
     let mut journal = ResetJournal::load(journal_path)?;
 
-    let mut client = AppServerClient::spawn(codex_bin, config_dir, deadline)?;
+    let mut client = AppServerClient::spawn(codex_bin, config_dir, deadline, None)?;
 
     let account_val = client.call("account/read", json!({ "refreshToken": false }), deadline)?;
     let identity = parse_account_identity(&account_val);
@@ -444,10 +542,7 @@ fn verify_chatgpt_account(identity: &AccountIdentity) -> Result<(), String> {
 
 fn verify_account_stable(before: &AccountIdentity, after: &AccountIdentity) -> Result<(), String> {
     if before.account_id != after.account_id || before.email != after.email {
-        return Err(format!(
-            "Codex account identity changed mid-read (before: {:?}/{:?}, after: {:?}/{:?})",
-            before.account_id, before.email, after.account_id, after.email
-        ));
+        return Err("Codex account identity changed mid-read".into());
     }
     Ok(())
 }
@@ -464,10 +559,15 @@ impl AppServerClient {
         codex_bin: &str,
         config_dir: Option<&Path>,
         deadline: Instant,
+        child_cwd: Option<&Path>,
     ) -> Result<Self, String> {
         let mut cmd = Command::new(codex_bin);
-        cmd.args(CODEX_PROFILE_PINS)
-            .args(["app-server", "--listen", "stdio://"])
+        if let Some(cwd) = child_cwd {
+            cmd.current_dir(cwd);
+        } else {
+            cmd.args(CODEX_PROFILE_PINS);
+        }
+        cmd.args(["app-server", "--listen", "stdio://"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -1065,6 +1165,20 @@ mod tests {
         perms.set_mode(0o755);
         fs::set_permissions(&path, perms).expect("chmod +x");
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn weekly_only_primary_is_a_weekly_meter() {
+        let raw = json!({"rateLimitsByLimitId":{"codex":{"primary":{"usedPercent":5,"windowDurationMins":10080}},"spark":{"primary":{"usedPercent":9,"windowDurationMins":10080}}}});
+        let usage = parse_rate_limits_response(&raw, 1).unwrap().usage;
+        assert!(usage.five_hour.is_none());
+        assert_eq!(usage.weekly.unwrap().used, BasisPoints(500));
+        assert!(usage.groups[0].five_hour.is_none());
+        assert_eq!(
+            usage.groups[0].weekly.as_ref().unwrap().used,
+            BasisPoints(900)
+        );
     }
 
     #[cfg(unix)]

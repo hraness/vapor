@@ -1,10 +1,6 @@
 <p align="center">
   <a href="https://vapor.town">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://vapor.town/brand/vapor-mark-dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="https://vapor.town/brand/vapor-mark-light.svg" />
-      <img alt="Vapor" src="https://vapor.town/brand/vapor-mark-dark.svg" width="80" height="80" />
-    </picture>
+    <img alt="Vapor" src="https://vapor.town/studio-icons/vapor.svg" width="80" height="80" />
   </a>
 </p>
 
@@ -127,6 +123,8 @@ Use one or all of them.
 | `vapor dispatch [--project <p>] [--cwd <dir>] [--provider <claude\|codex\|agy>] <prompt>` | Send a task into its own Rex pane. Needs Rex. |
 | `vapor tasks` | List tasks and their state, including sessions you started by hand. |
 | `vapor tasks rename <id> <name>` · `rename <id> --auto` | Give a session a name that sticks, or let its name follow the work again. |
+| `vapor trail --help` | Inspect local transcript receipts, token fuel, and account forecasts with the bundled [Vapor Trail](https://github.com/vaportown/vapor-trail) CLI (Python 3.9+). |
+| `vapor trail advise --provider codex --fuel 100 [--model ID]` | Compare a proposed fuel budget with eligible local accounts in Vapor rank order. Returns a read-only recommendation and the supporting quota windows. |
 | `vapor plugin ls` · `vapor plugin reload` · `vapor plugin test <name>` | See installed plugins and built-ins, reread the plugins folder, and try one. |
 | `vapor plugin new <name>` · `vapor plugin eject session-namer` | Start a plugin, or get an editable copy of a built-in. |
 | `vapor daemon install\|start\|restart\|stop\|status` | Manage the local service on a Mac. On Linux, run `vapord --state ~/.config/vapor/pool.json` yourself. |
@@ -134,6 +132,10 @@ Use one or all of them.
 | `vapor doctor [--json]` | Check the service, Rex, Vapor Browser and your sign-ins. |
 
 The CLI talks to `vapord` at `http://127.0.0.1:7845`. Point it elsewhere with `VAPOR_DAEMON_URL` (HTTP, HTTPS or a Unix socket).
+
+On each quota probe, `vapord` writes verified subscription readings to Trail's private local database. Codex reports its account ID. Claude reports a signed-in seat and organization. Antigravity needs a provider account ID and a single local enrollment. The Pool tab and `vapor pool status` show the selected quota window's projected wall-clock runway once recent meter movement supports a range. The read-only budget comparison uses Vapor's standard-tier text routing order and requires current evidence to recommend an account.
+
+For an ordinary wrapped session, Vapor links calls to the billed account only across two matching native account observations on the same lease. It identifies Claude's native session by its generated ID and a local Codex rollout by the child process that holds it open for writing. Calls from shared servers, custom billing routes and ambiguous sources keep their original accounting status. For a Cargo source install, use `bash scripts/stage-trail.sh /path/to/bin` to place the verified companion beside the executables.
 
 ### While a session runs
 

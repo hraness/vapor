@@ -160,7 +160,7 @@ pub fn rank_accounts<'a>(accounts: &'a [AccountRecord], now_secs: u64) -> Vec<&'
 }
 
 /// Returns `true` if `account` satisfies basic eligibility constraints for a request.
-pub(crate) fn is_account_eligible(
+pub fn is_account_eligible(
     account: &AccountRecord,
     host_id: &HostId,
     exclude: &[AccountId],

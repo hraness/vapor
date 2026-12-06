@@ -101,6 +101,8 @@ pub fn router_with_auth(state: DaemonState, auth_token: Option<String>) -> Route
         .route("/v1/plugins/reload", post(reload_plugins))
         .route("/v1/plugins/{name}/test", post(test_plugin))
         .route("/v1/routing", get(routing_status))
+        .route("/v1/trail/advice", get(trail_advice))
+        .route("/v1/trail/leases/{token}", get(trail_lease_binding))
         .route("/v1/dispatch", post(dispatch_task))
         .merge(crate::workspace_http::routes())
         .merge(crate::registry::routes())
@@ -251,8 +253,45 @@ async fn health() -> Json<HealthResponse> {
     })
 }
 
+async fn trail_lease_binding(
+    State(state): State<DaemonState>,
+    Path(token): Path<u64>,
+) -> Result<Json<vapor_proto::TrailLeaseBinding>, StatusCode> {
+    state
+        .trail_lease_binding(LeaseToken(token))
+        .await
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+#[derive(Deserialize)]
+struct TrailQuestion {
+    model: Option<String>,
+    provider: vapor_proto::ProviderKind,
+    fuel: f64,
+}
+
+async fn trail_advice(
+    State(state): State<DaemonState>,
+    axum::extract::Query(q): axum::extract::Query<TrailQuestion>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !q.fuel.is_finite()
+        || q.fuel <= 0.0
+        || q.model
+            .as_ref()
+            .is_some_and(|m| !vapor_providers::trail::model_id(m))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(Json(
+        state
+            .trail_advice(q.provider, q.fuel, q.model.as_deref())
+            .await,
+    ))
+}
+
 async fn snapshot(State(state): State<DaemonState>) -> Json<PoolSnapshot> {
-    Json(state.snapshot().await)
+    Json(state.local_snapshot().await)
 }
 
 async fn upsert_account(

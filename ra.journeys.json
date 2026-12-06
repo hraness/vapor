@@ -1,6 +1,17 @@
 {
   "version": 1,
   "journeys": {
+    "trail-budget": {
+      "title": "Check a task budget against a verified account meter",
+      "start": "A temporary local daemon has an enrolled synthetic Codex seat with one native meter.",
+      "steps": [
+        {"action":"Probe the seat and request a budget forecast.","expect":"The CLI reports the native 25% meter. Pool status projects the reset before exhaustion from the previous readings. The task budget remains unknown until priced calls have enough coverage."},
+        {"action":"Acquire and release a local lease.","expect":"The lease exposes a verified opaque account until release."},
+        {"action":"Change the enrollment to a different profile.","expect":"The earlier account identity is unavailable until another successful probe."}
+      ],
+      "run": ["python3","scripts/test-trail.py","target/debug"],
+      "sources": ["crates/vapord/src/trail.rs","crates/vapor/src/trail.rs","scripts/test-trail.py"]
+    },
     "find-session": {
       "title": "Find and read a session on wide and narrow terminals",
       "start": "The real terminal renderer shows two synthetic sessions in a Ratatui TestBackend.",
