@@ -66,11 +66,8 @@ impl SurfaceCore {
             .map_err(|message| SurfaceError::Invalid { message })
     }
     pub fn apply_event(&self, json: String) -> Result<(), SurfaceError> {
-        let event = serde_json::from_str(&json).map_err(|e| SurfaceError::Invalid {
-            message: e.to_string(),
-        })?;
         self.store
-            .apply_event(event)
+            .apply_event_json(&json)
             .map_err(|message| SurfaceError::Invalid { message })
     }
     pub fn evaluate_slot(
@@ -244,5 +241,189 @@ mod registry_tests {
         assert!(right.evaluate_page("sample".into(), "{}".into()).is_err());
         drop(reopened);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// Fold the paired host's projects using the same repository/worktree grouping as Rust clients.
+#[uniffi::export]
+pub fn fold_projects_json(projects_json: String) -> Result<String, SurfaceError> {
+    let projects: Vec<vapor_proto::ProjectInfo> =
+        serde_json::from_str(&projects_json).map_err(|e| invalid(e.to_string()))?;
+    serde_json::to_string(&crate::fold_project_worktrees(&projects))
+        .map_err(|e| invalid(e.to_string()))
+}
+
+/// Reduce an event without opening a database or running package code on the UI thread.
+#[uniffi::export]
+pub fn reduce_pool_event_json(
+    snapshot_json: String,
+    event_json: String,
+    host_id: Option<String>,
+) -> Result<String, SurfaceError> {
+    let mut snapshot: vapor_proto::PoolSnapshot =
+        serde_json::from_str(&snapshot_json).map_err(|e| invalid(e.to_string()))?;
+    let (event, host) =
+        crate::pool_projection::decode(&event_json, host_id.map(vapor_proto::HostId))
+            .map_err(invalid)?;
+    crate::pool_projection::apply(&mut snapshot, event, host.as_ref()).map_err(invalid)?;
+    serde_json::to_string(&snapshot).map_err(|e| invalid(e.to_string()))
+}
+
+#[cfg(test)]
+mod native_projection_tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn reduce(snapshot: &Value, event: Value, host: Option<&str>) -> Value {
+        let output = reduce_pool_event_json(
+            snapshot.to_string(),
+            event.to_string(),
+            host.map(str::to_owned),
+        )
+        .unwrap();
+        serde_json::from_str(&output).unwrap()
+    }
+
+    #[test]
+    fn paired_events_preserve_host_identity_and_old_snapshots() {
+        let account = |host: &str| json!({"id":"same","label":host,"provider":"codex","host_id":host,"readiness":"ready","active_sessions":0,"active_frontier_sessions":0,"supports_images":true});
+        let lease = |host: &str| json!({"token":1,"host_id":host,"session_id":"session","account_id":"same","provider":"codex","tier":"standard","acquired_at_secs":1,"expires_at_secs":2});
+        let mut state = json!({"generated_at_secs":42,"metadata":{"scope":"paired"},"accounts":[account("a"),account("b")],"leases":[lease("a"),lease("b")]});
+        let mut update = account("b");
+        update["type"] = json!("account_updated");
+        update["label"] = json!("Updated");
+        state = reduce(&state, update, Some("b"));
+        assert_eq!(state["accounts"][0]["label"], "a");
+        assert_eq!(state["accounts"][1]["label"], "Updated");
+        let usage = json!({"observed_at_secs":1,"groups":[],"earned_reset_available":false,"five_hour":{"used":25,"resets_at_secs":77,"window_secs":18000}});
+        state = reduce(
+            &state,
+            json!({"type":"usage_observed","account_id":"same","provider":"codex","usage":usage}),
+            Some("b"),
+        );
+        state = reduce(
+            &state,
+            json!({"type":"limit_hit","session_id":"session","account_id":"same","provider":"codex","reason":"usage"}),
+            Some("b"),
+        );
+        assert_eq!(state["accounts"][0]["readiness"], "ready");
+        assert_eq!(
+            state["accounts"][1]["readiness"]["limited"]["resets_at_secs"],
+            77
+        );
+        state = reduce(
+            &state,
+            json!({"type":"lease_released","token":1,"session_id":"session"}),
+            Some("a"),
+        );
+        assert_eq!(state["leases"].as_array().unwrap().len(), 1);
+        assert_eq!(state["leases"][0]["host_id"], "b");
+        assert_eq!(state["generated_at_secs"], 42);
+        assert_eq!(state["metadata"], json!({"scope":"paired"}));
+        let mut legacy = account("a");
+        legacy.as_object_mut().unwrap().remove("host_id");
+        let snapshot = reduce(
+            &state,
+            json!({"type":"snapshot","generated_at_secs":1,"accounts":[legacy],"leases":[],"metadata":{}}),
+            None,
+        );
+        assert!(snapshot["accounts"][0].get("host_id").is_none());
+    }
+
+    #[test]
+    fn stateful_relay_events_update_only_the_originating_host() {
+        let core = SurfaceCore::open("mobile".into(), None).unwrap();
+        let event = |value: Value| core.apply_event(value.to_string()).unwrap();
+        let account = |host: &str| json!({"host_id":host,"id":"shared","label":host,"provider":"codex","readiness":"ready","active_sessions":0,"active_frontier_sessions":0,"supports_images":true});
+        let lease = |host: &str| json!({"host_id":host,"token":17,"session_id":"s","account_id":"shared","provider":"codex","tier":"standard","acquired_at_secs":1,"expires_at_secs":2});
+        let aggregate = json!({"type":"snapshot","accounts":[account("a"),account("b")],"leases":[lease("a"),lease("b")],"generated_at_secs":2,"metadata":{}});
+        event(aggregate.clone());
+        event(
+            json!({"type":"limit_hit","host_id":"b","session_id":"s","account_id":"shared","provider":"codex","reason":"limited"}),
+        );
+        event(
+            json!({"type":"usage_observed","host_id":"b","account_id":"shared","provider":"codex","usage":{"observed_at_secs":1,"groups":[],"earned_reset_available":false}}),
+        );
+        event(json!({"type":"lease_released","host_id":"b","token":17,"session_id":"s"}));
+        let state = core.store.snapshot();
+        assert_eq!(
+            state.accounts[0].readiness,
+            vapor_proto::AccountReadiness::Ready
+        );
+        assert!(state.accounts[0].usage.is_none());
+        assert!(matches!(
+            state.accounts[1].readiness,
+            vapor_proto::AccountReadiness::Limited { .. }
+        ));
+        assert!(state.accounts[1].usage.is_some());
+        assert_eq!(state.leases.len(), 1);
+        assert_eq!(state.leases[0].host_id.0, "a");
+
+        for host in ["a", "b", "b"] {
+            event(
+                json!({"type":"task_updated","host_id":host,"id":"shared","prompt":"hello","title":host,"provider":"codex","cwd":"/tmp","project":"demo","rex_session":"s","state":"working","headline":"Working","created_at_secs":1,"updated_at_secs":1}),
+            );
+        }
+        let sessions = || {
+            serde_json::from_str::<crate::SessionPresentation>(&core.sessions(360.).unwrap())
+                .unwrap()
+        };
+        assert_eq!(sessions().total_matching, 2);
+        event(json!({"type":"task_removed","host_id":"b","task_id":"shared"}));
+        let presentation = sessions();
+        assert_eq!(presentation.total_matching, 1);
+        assert_eq!(
+            presentation
+                .sections
+                .iter()
+                .flat_map(|section| &section.rows)
+                .next()
+                .unwrap()
+                .task
+                .title,
+            "a"
+        );
+
+        for (kind, mut row) in [
+            ("account_updated", account("a")),
+            ("lease_acquired", lease("a")),
+        ] {
+            row["type"] = json!(kind);
+            assert!(
+                reduce_pool_event_json(aggregate.to_string(), row.to_string(), Some("b".into()))
+                    .is_err()
+            );
+        }
+        let mut foreign = aggregate.clone();
+        foreign["host_id"] = json!("b");
+        assert!(core.apply_event(foreign.to_string()).is_err());
+        assert_eq!(core.store.snapshot(), state);
+        event(
+            json!({"type":"snapshot","host_id":"b","accounts":[],"leases":[],"metadata":{},"generated_at_secs":7}),
+        );
+        let remaining = core.store.snapshot();
+        assert_eq!(remaining.accounts.len(), 1);
+        assert_eq!(remaining.accounts[0].label, "a");
+        assert_eq!(remaining.leases, state.leases);
+    }
+
+    #[test]
+    fn project_groups_keep_distinct_hosts_and_orphan_worktrees() {
+        let project = |host, name, parent| json!({"name":name,"path":format!("/{host}/{name}"),"active_rex_session":false,"host_id":host,"worktree_of":parent});
+        let projects = json!([
+            project("a", "repo", None),
+            project("b", "repo", None),
+            project("b", "fix", Some("repo")),
+            project("b", "notes", Some("other"))
+        ]);
+        let output = fold_projects_json(projects.to_string()).unwrap();
+        let groups: Vec<crate::FoldedProjectGroup> = serde_json::from_str(&output).unwrap();
+        assert_eq!(groups.len(), 3);
+        assert_eq!(groups[0].repo_name, "other");
+        assert_eq!(groups[0].worktrees[0].name, "notes");
+        assert_eq!(groups[1].primary.path, "/a/repo");
+        assert!(groups[1].worktrees.is_empty());
+        assert_eq!(groups[2].primary.path, "/b/repo");
+        assert_eq!(groups[2].worktrees[0].name, "fix");
     }
 }

@@ -822,6 +822,7 @@ mod tests {
                 id: AccountId("claude:work".to_string()),
                 label: "work@example.com".to_string(),
                 provider: ProviderKind::Claude,
+                host_id: None,
                 pinned_host: None,
                 config_dir: Some("/private/provider-credentials".to_string()),
                 readiness: AccountReadiness::Ready,

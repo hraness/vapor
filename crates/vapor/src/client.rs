@@ -2020,6 +2020,7 @@ mod tests {
             id: AccountId(id.to_string()),
             label: id.to_string(),
             provider: ProviderKind::Claude,
+            host_id: None,
             pinned_host: None,
             config_dir: None,
             readiness: AccountReadiness::Ready,

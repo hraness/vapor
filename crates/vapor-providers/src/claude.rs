@@ -304,6 +304,7 @@ mod tests {
             id: AccountId(id.to_string()),
             label: id.to_string(),
             provider: ProviderKind::Claude,
+            host_id: None,
             pinned_host: None,
             config_dir: config_dir.map(|p| p.to_string_lossy().into_owned()),
             readiness: AccountReadiness::Ready,

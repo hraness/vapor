@@ -1086,6 +1086,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                 id: AccountId(id),
                 label,
                 provider,
+                host_id: None,
                 pinned_host: host.map(HostId),
                 config_dir,
                 readiness: AccountReadiness::Ready,
