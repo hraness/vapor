@@ -1,0 +1,394 @@
+//! Isolated QuickJS-NG interpreters for user-authored TypeScript presentations.
+use crate::{
+    icons::generate_procedural_icon_png, ts_strip::strip_typescript,
+    wasm_compute::WasmComputeInstance,
+};
+use rquickjs::{Context, Function, Module, Runtime};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::time::{Duration, Instant};
+use vapor_proto::{NameTaskOutput, SlotAdviceMode, StackAxis, ViewNode};
+
+/// Default instruction-fuel cap per UI slot evaluation (`<= 50 ms`).
+pub const DEFAULT_SLOT_FUEL: u64 = 40_000;
+/// Default wall-clock deadline per UI slot evaluation (`50 ms`).
+pub const DEFAULT_SLOT_TIMEOUT: Duration = Duration::from_millis(50);
+/// Default heap memory cap per isolate (`64 MB`).
+pub const DEFAULT_MAX_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Execution budget enforced on every TypeScript plugin invocation.
+#[derive(Debug, Clone, Copy)]
+pub struct TsSandboxLimits {
+    pub max_fuel: u64,
+    pub timeout: Duration,
+    pub max_memory_bytes: usize,
+}
+
+impl Default for TsSandboxLimits {
+    fn default() -> Self {
+        Self {
+            max_fuel: DEFAULT_SLOT_FUEL,
+            timeout: DEFAULT_SLOT_TIMEOUT,
+            max_memory_bytes: DEFAULT_MAX_MEMORY_BYTES,
+        }
+    }
+}
+
+/// Composes a plugin's `lens_node` with the host's `default_node` according to [`SlotAdviceMode`].
+#[must_use]
+pub fn compose_slot_advice(
+    mode: SlotAdviceMode,
+    lens_node: ViewNode,
+    default_node: ViewNode,
+) -> ViewNode {
+    match mode {
+        SlotAdviceMode::Replace => lens_node,
+        SlotAdviceMode::Before => ViewNode::Stack {
+            axis: StackAxis::Horizontal,
+            gap_pt: 6,
+            children: vec![lens_node, default_node],
+        },
+        SlotAdviceMode::After => ViewNode::Stack {
+            axis: StackAxis::Horizontal,
+            gap_pt: 6,
+            children: vec![default_node, lens_node],
+        },
+        SlotAdviceMode::Around => {
+            let mut substituted = false;
+            let out = substitute_default_slot(lens_node, &default_node, &mut substituted);
+            if substituted {
+                out
+            } else {
+                ViewNode::Stack {
+                    axis: StackAxis::Horizontal,
+                    gap_pt: 6,
+                    children: vec![out, default_node],
+                }
+            }
+        }
+    }
+}
+
+fn substitute_default_slot(
+    node: ViewNode,
+    default_node: &ViewNode,
+    substituted: &mut bool,
+) -> ViewNode {
+    match node {
+        ViewNode::DefaultSlot => {
+            *substituted = true;
+            default_node.clone()
+        }
+        ViewNode::IconTile {
+            icon_sha256,
+            fallback_glyph,
+            accent_hex,
+            size_pt,
+            child,
+        } => ViewNode::IconTile {
+            icon_sha256,
+            fallback_glyph,
+            accent_hex,
+            size_pt,
+            child: child.map(|c| Box::new(substitute_default_slot(*c, default_node, substituted))),
+        },
+        ViewNode::Stack {
+            axis,
+            gap_pt,
+            children,
+        } => ViewNode::Stack {
+            axis,
+            gap_pt,
+            children: children
+                .into_iter()
+                .map(|c| substitute_default_slot(c, default_node, substituted))
+                .collect(),
+        },
+        other => other,
+    }
+}
+
+#[derive(Debug)]
+struct Plugin {
+    id: String,
+    js: String,
+    limits: TsSandboxLimits,
+    permissions: Option<vapor_proto::PluginPermissions>,
+}
+
+impl Plugin {
+    fn input<'a>(&self, raw: &'a Value) -> std::borrow::Cow<'a, Value> {
+        let Some(scopes) = &self.permissions else {
+            return std::borrow::Cow::Borrowed(raw);
+        };
+        fn filter(value: &mut Value, allowed: &[String]) {
+            match value {
+                Value::Object(object) => {
+                    if let Some(facets) = object.get_mut("facets").and_then(Value::as_object_mut) {
+                        facets.retain(|name, _| {
+                            allowed.iter().any(|scope| scope == "*" || scope == name)
+                        });
+                    }
+                    for value in object.values_mut() {
+                        filter(value, allowed);
+                    }
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        filter(item, allowed);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut input = raw.clone();
+        filter(&mut input, &scopes.facets_read);
+        std::borrow::Cow::Owned(input)
+    }
+}
+
+#[derive(Default, Debug)]
+pub struct TsPluginEngine {
+    plugins: Vec<Plugin>,
+    limits: TsSandboxLimits,
+}
+
+const HOST_JS: &str = r#"
+globalThis.definePlugin = descriptor => descriptor;
+globalThis.Vapor = Object.freeze({iconMeta: seed => JSON.parse(__iconMeta(String(seed)))});
+globalThis.WebAssembly = Object.freeze({instantiate(bytes) {
+    const id=__wasmLoad(Array.from(bytes));
+    return {instance:{exports:new Proxy(Object.create(null), {
+        get: (_,name) => (...args) => __wasmCall(id,String(name),args)
+    })}};
+}});
+"#;
+
+fn run(
+    limits: TsSandboxLimits,
+    plugin: Option<&str>,
+    expression: &str,
+    arg: &Value,
+    key: &str,
+) -> Result<Value, String> {
+    let rt = Runtime::new().map_err(|e| e.to_string())?;
+    rt.set_memory_limit(limits.max_memory_bytes.min(DEFAULT_MAX_MEMORY_BYTES));
+    rt.set_max_stack_size(256 * 1024);
+    let until = Instant::now() + limits.timeout.min(DEFAULT_SLOT_TIMEOUT);
+    let mut interrupts = limits.max_fuel.div_ceil(10_000).max(1);
+    let exhausted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let hit = exhausted.clone();
+    rt.set_interrupt_handler(Some(Box::new(move || {
+        interrupts = interrupts.saturating_sub(1);
+        let stop = interrupts == 0 || Instant::now() >= until;
+        if stop {
+            hit.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        stop
+    })));
+    let ctx = Context::full(&rt).map_err(|_| "QuickJS memory limit exceeded".to_owned())?;
+    let result = ctx.with(|ctx| -> rquickjs::Result<String> {
+        let globals=ctx.globals();
+        let failures=|msg: String|rquickjs::Exception::throw_message(&ctx,&msg);
+        globals.set("__arg",ctx.json_parse(arg.to_string())?)?;
+        globals.set("__key",key)?;
+        globals.set("__iconMeta", Function::new(ctx.clone(),|ctx_err:rquickjs::Ctx,seed:String| {
+            if seed.len()>4096 {return Err(rquickjs::Exception::throw_message(&ctx_err,"icon seed too long"))}
+            generate_procedural_icon_png(&seed,None,128).map(|i|json!({"icon_sha256":i.sha256,"fallback_glyph":i.fallback_glyph,"accent_hex":i.accent_hex}).to_string()).map_err(|e|rquickjs::Exception::throw_message(&ctx_err,&e))
+        })?)?;
+        let kernels=std::rc::Rc::new(std::cell::RefCell::new(Vec::<WasmComputeInstance>::new()));
+        let loads=kernels.clone();
+        globals.set("__wasmLoad",Function::new(ctx.clone(),move |err_ctx:rquickjs::Ctx,bytes:Vec<u8>| {
+            let mut kernels=loads.borrow_mut();
+            if kernels.len()>=2 {return Err(rquickjs::Exception::throw_message(&err_ctx,"WASM instance limit"))}
+            let kernel=WasmComputeInstance::instantiate(&bytes).map_err(|e|rquickjs::Exception::throw_message(&err_ctx,&e))?;
+            kernels.push(kernel);
+            Ok(kernels.len()-1)
+        })?)?;
+        globals.set("__wasmCall",Function::new(ctx.clone(),move |err_ctx:rquickjs::Ctx,id:usize,name:String,args:Vec<i32>| {
+            kernels.borrow_mut().get_mut(id).ok_or_else(||rquickjs::Exception::throw_message(&err_ctx,"unknown WASM instance"))?.call(&name,&args).map_err(|e|rquickjs::Exception::throw_message(&err_ctx,&e))
+        })?)?;
+        ctx.eval::<(),_>(HOST_JS)?;
+        if let Some(src)=plugin {
+            let module=Module::declare(ctx.clone(),"plugin",src)?;
+            let (module,promise)=module.eval()?;
+            promise.finish::<()>()?;
+            let desc: rquickjs::Object=module.get("default")?;
+            globals.set("__plugin",desc)?;
+        }
+        let value:rquickjs::Value=ctx.eval(expression)?;
+        let raw=ctx.json_stringify(value)?.map(|s|s.to_string()).transpose()?.unwrap_or_else(||"null".into());
+        if raw.len()>512*1024{return Err(failures("plugin result too large".into()))}
+        Ok(raw)
+    });
+    result
+        .map_err(|e| {
+            if exhausted.load(std::sync::atomic::Ordering::Relaxed) {
+                return "plugin fuel limit or deadline exceeded".into();
+            }
+            let reason = ctx.with(|ctx| {
+                if e.is_exception() {
+                    let exception = ctx.catch();
+                    if let Some(err) = exception.as_exception() {
+                        return err.message().unwrap_or_else(|| "script exception".into());
+                    }
+                }
+                e.to_string()
+            });
+            if reason.to_ascii_lowercase().contains("out of memory") {
+                "QuickJS memory limit exceeded".into()
+            } else {
+                format!("plugin evaluation failed: {reason}")
+            }
+        })
+        .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
+}
+
+impl TsPluginEngine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn with_limits(limits: TsSandboxLimits) -> Self {
+        Self {
+            limits,
+            ..Self::default()
+        }
+    }
+    pub fn plugin_ids(&self) -> Vec<String> {
+        self.plugins.iter().map(|p| p.id.clone()).collect()
+    }
+    pub fn register_ts_plugin(&mut self, id: &str, src: &str) -> Result<(), String> {
+        self.register_ts_plugin_with_limits(id, src, self.limits)
+    }
+    pub fn register_ts_plugin_with_limits(
+        &mut self,
+        id: &str,
+        src: &str,
+        limits: TsSandboxLimits,
+    ) -> Result<(), String> {
+        let js = strip_typescript(src)?;
+        let declared = run(limits, Some(&js), "__plugin.id", &Value::Null, "")?;
+        if declared.as_str() != Some(id) {
+            return Err("plugin identity mismatch".into());
+        }
+        let p = Plugin {
+            id: id.into(),
+            js,
+            limits,
+            permissions: None,
+        };
+        if let Some(entry) = self.plugins.iter_mut().find(|p| p.id == id) {
+            *entry = p
+        } else {
+            self.plugins.push(p)
+        }
+        Ok(())
+    }
+    pub fn register_approved_plugin(
+        &mut self,
+        id: &str,
+        source: &str,
+        scopes: vapor_proto::PluginPermissions,
+    ) -> Result<(), String> {
+        if id.starts_with("@vapor/") {
+            return Err("reserved plugin identity".into());
+        }
+        self.register_ts_plugin(id, source)?;
+        if let Some(p) = self.plugins.iter_mut().find(|p| p.id == id) {
+            p.permissions = Some(scopes);
+        }
+        Ok(())
+    }
+
+    pub fn eval_ts_to_json(src: &str, limits: TsSandboxLimits) -> Result<Value, String> {
+        run(limits, None, &strip_typescript(src)?, &Value::Null, "")
+    }
+    pub fn evaluate_name_task(&self, arg: &Value) -> Result<Option<NameTaskOutput>, String> {
+        for p in self.plugins.iter().rev() {
+            let Ok(out) = run(
+                p.limits,
+                Some(&p.js),
+                "__plugin.nameTask?.(__arg)",
+                &p.input(arg),
+                "",
+            ) else {
+                continue;
+            };
+            if out.is_null() {
+                continue;
+            }
+            let mut result = if let Some(title) = out.as_str() {
+                NameTaskOutput {
+                    title: Some(title.to_owned()),
+                    facets: BTreeMap::new(),
+                }
+            } else {
+                serde_json::from_value(out).map_err(|e| e.to_string())?
+            };
+            if let Some(scopes) = &p.permissions {
+                result.facets.retain(|key, _| {
+                    scopes
+                        .facets_write
+                        .iter()
+                        .any(|scope| scope == "*" || scope == key)
+                });
+            }
+            result.title = result.title.as_deref().and_then(vapor_core::tidy_title);
+            return Ok(Some(result));
+        }
+        Ok(None)
+    }
+    pub fn evaluate_slot(
+        &self,
+        id: &str,
+        arg: &Value,
+        mut node: ViewNode,
+    ) -> Result<ViewNode, String> {
+        for p in &self.plugins {
+            let Ok(out) = run(
+                p.limits,
+                Some(&p.js),
+                "(() => {const s=__plugin.slots?.[__key];return s ? [s.mode ?? 'around', s.render(__arg,{slotId:__key})] : null})()",
+                &p.input(arg),
+                id,
+            ) else {
+                continue;
+            };
+            if let Ok((mode, next)) = serde_json::from_value::<(SlotAdviceMode, ViewNode)>(out) {
+                node = compose_slot_advice(mode, next, node)
+            }
+        }
+        Ok(node)
+    }
+    pub fn evaluate_page(&self, id: &str, arg: &Value) -> Result<ViewNode, String> {
+        for p in self.plugins.iter().rev() {
+            let Ok(value) = run(
+                p.limits,
+                Some(&p.js),
+                "__plugin.pages?.[__key]?.render(__arg)",
+                &p.input(arg),
+                id,
+            ) else {
+                continue;
+            };
+            if !value.is_null() {
+                return serde_json::from_value(value).map_err(|e| e.to_string());
+            }
+        }
+        Err(format!("unknown plugin page {id}"))
+    }
+    pub fn evaluate_badge_count(&self, id: &str, arg: &Value) -> Result<u64, String> {
+        let Some(p) = self.plugins.iter().find(|p| p.id == id) else {
+            return Ok(0);
+        };
+        Ok(run(
+            p.limits,
+            Some(&p.js),
+            "__plugin.badgeCount?.(__arg)",
+            arg,
+            id,
+        )?
+        .as_u64()
+        .unwrap_or(0))
+    }
+}

@@ -16,16 +16,16 @@ use crate::{
 };
 
 // Sleek dark modern palette.
-const BG_SURFACE: Color = Color::Rgb(0x0f, 0x11, 0x17);
-const BG_PANEL: Color = Color::Rgb(0x16, 0x19, 0x25);
-const BG_SELECTED: Color = Color::Rgb(0x23, 0x28, 0x3b);
-const BORDER_DIM: Color = Color::Rgb(0x2a, 0x30, 0x45);
-const ACCENT: Color = Color::Rgb(0x7a, 0xa2, 0xf7);
+const BG_SURFACE: Color = Color::Rgb(0x10, 0x10, 0x10);
+const BG_PANEL: Color = Color::Rgb(0x14, 0x14, 0x14);
+const BG_SELECTED: Color = Color::Rgb(0x24, 0x24, 0x24);
+const BORDER_DIM: Color = Color::Rgb(0x26, 0x26, 0x26);
+const ACCENT: Color = Color::Rgb(0xe8, 0x5d, 0x2a);
 const READY: Color = Color::Rgb(0x9e, 0xce, 0x6a);
 const WARN: Color = Color::Rgb(0xe0, 0xaf, 0x68);
 const LIMITED: Color = Color::Rgb(0xf7, 0x76, 0x8e);
-const TEXT_PRIMARY: Color = Color::Rgb(0xc0, 0xca, 0xf5);
-const TEXT_MUTED: Color = Color::Rgb(0x78, 0x7c, 0x99);
+const TEXT_PRIMARY: Color = Color::Rgb(0xf2, 0xf2, 0xf0);
+const TEXT_MUTED: Color = Color::Rgb(0x8c, 0x8c, 0x88);
 const PILL_CLAUDE: Color = Color::Rgb(0xd9, 0x77, 0x57);
 const PILL_CODEX: Color = Color::Rgb(0x73, 0xda, 0xca);
 const PILL_AGY: Color = Color::Rgb(0xbb, 0x9a, 0xf7);
@@ -51,7 +51,11 @@ pub fn draw_frame(frame: &mut Frame, state: &TuiState) {
         .split(area);
 
     draw_header(frame, root[0], state);
-    draw_main_split(frame, root[1], state);
+    if state.workspace == vapor_app_core::WorkspaceTab::Pool {
+        draw_main_split(frame, root[1], state);
+    } else {
+        crate::workspace::draw(frame, root[1], state);
+    }
     draw_footer(frame, root[2], state);
 }
 
@@ -62,8 +66,18 @@ pub fn render_kitty_overlay(state: &TuiState, area: Rect) -> Option<String> {
         return None;
     }
 
+    if state.workspace != vapor_app_core::WorkspaceTab::Pool {
+        let mut out = String::new();
+        for (col, row, sha) in crate::workspace::visible_icons(state, area) {
+            if let Some(encoded) = state.icons.get(sha) {
+                use std::fmt::Write;
+                let _ = write!(out, "\x1b[s\x1b[{row};{col}H{encoded}\x1b[u");
+            }
+        }
+        return (!out.is_empty()).then_some(out);
+    }
     let pooled_used_bps = compute_pooled_usage_bps(&state.snapshot.accounts);
-    let pixmap = render_capacity_gauge_pixmap(220, 22, pooled_used_bps, [0x7a, 0xa2, 0xf7])?;
+    let pixmap = render_capacity_gauge_pixmap(220, 22, pooled_used_bps, [0xe8, 0x5d, 0x2a])?;
     let encoded = encode_kitty_png(KITTY_HEADER_GAUGE_ID, &pixmap, KITTY_GAUGE_COLS, 1).ok()?;
 
     // Place inside the right side of the 3-row header border (1-based ANSI cursor coordinates).
@@ -77,6 +91,24 @@ pub fn render_kitty_overlay(state: &TuiState, area: Rect) -> Option<String> {
 }
 
 fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState) {
+    if state.workspace != vapor_app_core::WorkspaceTab::Pool {
+        let text = format!(
+            " VAPOR   {}    {} sessions",
+            state.workspace.label(),
+            state.tasks.len()
+        );
+        frame.render_widget(
+            Paragraph::new(text)
+                .style(Style::default().fg(TEXT_PRIMARY).bg(BG_PANEL))
+                .block(
+                    Block::default()
+                        .borders(Borders::BOTTOM)
+                        .border_style(Style::default().fg(ACCENT)),
+                ),
+            area,
+        );
+        return;
+    }
     let total_accounts = state.snapshot.accounts.len();
     let ready_accounts = state
         .snapshot
@@ -400,10 +432,29 @@ fn draw_footer(frame: &mut Frame, area: Rect, state: &TuiState) {
         .constraints([Constraint::Length(1), Constraint::Length(1)])
         .split(area);
 
+    if state.workspace != vapor_app_core::WorkspaceTab::Pool {
+        let help = match state.workspace {
+            vapor_app_core::WorkspaceTab::Sessions => {
+                "/ search · n dispatch · r rename · Enter detail · Esc back"
+            }
+            vapor_app_core::WorkspaceTab::Forum => "j/k select thread · Enter open · Esc back",
+            _ => "1 Sessions · 2 Pool · 3 Forum · 4 Plugins",
+        };
+        frame.render_widget(
+            Paragraph::new(state.status_message.as_deref().unwrap_or(help)),
+            rows[0],
+        );
+        frame.render_widget(
+            Paragraph::new("1 Sessions   2 Pool   3 Forum   4 Plugins   q Quit")
+                .style(Style::default().fg(ACCENT)),
+            rows[1],
+        );
+        return;
+    }
     let status_text = state
         .status_message
         .as_deref()
-        .unwrap_or("Ready · Live pool snapshot synchronized");
+        .unwrap_or("1 Sessions   2 Pool   3 Forum   4 Plugins");
     let status_line = Paragraph::new(Line::from(vec![
         Span::styled(" ● ", Style::default().fg(READY)),
         Span::styled(status_text, Style::default().fg(TEXT_PRIMARY)),

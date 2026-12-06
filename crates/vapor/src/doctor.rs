@@ -1086,7 +1086,7 @@ mod tests {
     use std::collections::BTreeMap;
     use vapor_proto::{
         AccountId, AccountRecord, HostId, Lease, LeaseToken, ModelTier, ProviderKind, SessionId,
-        TaskOrigin, UsageSnapshot,
+        UsageSnapshot,
     };
 
     fn sample_account(
@@ -1193,8 +1193,9 @@ mod tests {
             tier: None,
             model: None,
             attention: None,
-            origin: TaskOrigin::Dispatch,
+            origin: vapor_proto::TaskOrigin::Dispatch,
             title_pinned: false,
+            facets: std::collections::BTreeMap::new(),
         };
         let tasks = vec![
             mk("1", TaskState::Launching),

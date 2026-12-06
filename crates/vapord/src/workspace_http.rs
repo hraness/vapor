@@ -1,0 +1,503 @@
+//! Authenticated native workspace endpoints. SQLite and plugin evaluation run outside Tokio workers.
+use crate::DaemonState;
+use axum::{
+    Json, Router,
+    body::{Body, Bytes},
+    extract::{Path, Query, State},
+    http::{StatusCode, header::CONTENT_TYPE},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use vapor_proto::{ForumPost, ForumQuestion, ForumSnapshot, ForumThread, ViewNode};
+use vapor_store::VaporStore;
+
+pub(crate) fn routes() -> Router<DaemonState> {
+    Router::new()
+        .route("/v1/ui/session-visuals", post(session_visuals))
+        .route("/v1/forum", get(page))
+        .route("/v1/forum/snapshot", get(snapshot))
+        .route("/v1/forum/threads", get(threads))
+        .route("/v1/forum/posts", post(create_post))
+        .route("/v1/forum/questions/{id}/answer", post(answer))
+        .route("/v1/blobs/{sha}", get(blob))
+        .route("/v1/ml/{capability}", post(ml))
+}
+
+type Error = (StatusCode, String);
+
+#[derive(Default, Deserialize)]
+struct Scope {
+    #[serde(default)]
+    project: String,
+    thread: Option<String>,
+    #[serde(alias = "host")]
+    host_id: Option<String>,
+}
+
+async fn stored<T: Send + 'static>(
+    state: DaemonState,
+    scope: &Scope,
+    f: impl FnOnce(VaporStore) -> Result<T, String> + Send + 'static,
+) -> Result<T, Error> {
+    if scope
+        .host_id
+        .as_deref()
+        .is_some_and(|id| id != state.host_id().0)
+    {
+        return Err((StatusCode::NOT_FOUND, "Unknown host".into()));
+    }
+    tokio::task::spawn_blocking(move || {
+        let store = state.vapor_store().map_err(|error| error.to_string())?;
+        f(store)
+    })
+    .await
+    .map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Workspace worker failed".into(),
+        )
+    })?
+    .map_err(|err| match err.as_str() {
+        "thread not found" | "question not found" => (StatusCode::NOT_FOUND, err),
+        "question already answered" => (StatusCode::CONFLICT, err),
+        _ => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Workspace storage unavailable".into(),
+        ),
+    })
+}
+
+async fn snapshot(
+    State(state): State<DaemonState>,
+    Query(scope): Query<Scope>,
+) -> Result<Json<ForumSnapshot>, Error> {
+    let project = scope.project.clone();
+    stored(state, &scope, move |db| db.forum_snapshot(&project))
+        .await
+        .map(Json)
+}
+
+async fn threads(
+    state: State<DaemonState>,
+    scope: Query<Scope>,
+) -> Result<Json<Vec<ForumThread>>, Error> {
+    Ok(Json(snapshot(state, scope).await?.0.threads))
+}
+
+async fn page(
+    State(state): State<DaemonState>,
+    Query(scope): Query<Scope>,
+) -> Result<Json<ViewNode>, Error> {
+    let project = scope.project.clone();
+    let thread = scope.thread.clone();
+    stored(state, &scope, move |db| {
+        let mut state =
+            serde_json::to_value(db.forum_snapshot(&project)?).map_err(|e| e.to_string())?;
+        state["focused_thread_id"] = thread.into();
+        crate::plugin_host::plugin_page(&db, "forum", state)
+    })
+    .await
+    .map(Json)
+}
+
+async fn session_visuals(
+    State(state): State<DaemonState>,
+    Json(ids): Json<Vec<String>>,
+) -> Result<Json<BTreeMap<String, ViewNode>>, Error> {
+    if ids.len() > 128 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Request up to 128 visible sessions".into(),
+        ));
+    }
+    stored(state, &Scope::default(), move |db| {
+        let mut keys = Vec::new();
+        let mut rows = Vec::new();
+        for id in ids {
+            if let Some(task) = db.get_task(&id)? {
+                keys.push(id);
+                rows.push((
+                    serde_json::to_value(task).map_err(|e| e.to_string())?,
+                    ViewNode::DefaultSlot,
+                ));
+            }
+        }
+        let nodes = crate::plugin_host::plugin_slots(
+            &db,
+            vapor_proto::UiSlotId::SESSION_ROW_LEADING_VISUAL,
+            rows,
+        )?;
+        Ok(keys.into_iter().zip(nodes).collect())
+    })
+    .await
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+struct PostRequest {
+    thread_id: Option<String>,
+    #[serde(default)]
+    title: String,
+    author_label: String,
+    body_md: String,
+}
+
+async fn create_post(
+    State(state): State<DaemonState>,
+    Query(scope): Query<Scope>,
+    Json(input): Json<PostRequest>,
+) -> Result<Json<ForumPost>, Error> {
+    if input.body_md.trim().is_empty()
+        || input.author_label.trim().is_empty()
+        || (input.thread_id.is_none() && scope.project.trim().is_empty())
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Supply an author, body and project or thread".into(),
+        ));
+    }
+    let project = scope.project.clone();
+    stored(state, &scope, move |db| {
+        db.forum_post(
+            &project,
+            input.thread_id.as_deref(),
+            &input.title,
+            &input.author_label,
+            &input.body_md,
+            DaemonState::now_secs(),
+        )
+        .map(|(_, post)| post)
+    })
+    .await
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+struct Answer {
+    answer: String,
+    #[serde(default)]
+    keep_decision: bool,
+}
+
+async fn answer(
+    State(state): State<DaemonState>,
+    Query(scope): Query<Scope>,
+    Path(id): Path<String>,
+    Json(input): Json<Answer>,
+) -> Result<Json<ForumQuestion>, Error> {
+    if input.answer.trim().is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Supply an answer".into()));
+    }
+    stored(state, &scope, move |db| {
+        db.forum_answer_question(
+            &id,
+            "owner",
+            &input.answer,
+            input.keep_decision,
+            DaemonState::now_secs(),
+        )
+        .map(|(q, _)| q)
+    })
+    .await
+    .map(Json)
+}
+
+async fn blob(
+    State(state): State<DaemonState>,
+    Query(scope): Query<Scope>,
+    Path(sha): Path<String>,
+) -> Result<Response, Error> {
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err((StatusCode::BAD_REQUEST, "Invalid SHA-256".into()));
+    }
+    let blob = stored(state, &scope, move |db| db.get_blob(&sha))
+        .await?
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "Blob not found".into()))?;
+    if blob.mime != "image/png" {
+        return Err((StatusCode::UNSUPPORTED_MEDIA_TYPE, "Expected a PNG".into()));
+    }
+    Ok(([(CONTENT_TYPE, "image/png")], blob.data).into_response())
+}
+
+/// Forward only supported JSON capabilities to the current user's fixed local service socket.
+async fn ml(Path(cap): Path<String>, body: Bytes) -> Result<Response, StatusCode> {
+    if !matches!(
+        cap.as_str(),
+        "embed" | "decide" | "transcribe" | "complete" | "icon"
+    ) {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    #[cfg(unix)]
+    {
+        local_ml(&cap, body).await
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = body;
+        Err(StatusCode::SERVICE_UNAVAILABLE)
+    }
+}
+
+#[cfg(unix)]
+async fn local_ml(cap: &str, body: Bytes) -> Result<Response, StatusCode> {
+    let socket = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
+        .join(".local/state/vapor/ml.sock");
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        ml_request(&socket, cap, body),
+    )
+    .await
+    .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
+}
+
+#[cfg(unix)]
+pub(crate) async fn ml_icon(db: &VaporStore, seed: &str, title: &str) -> Option<serde_json::Value> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    #[derive(Deserialize)]
+    struct Icon {
+        sha256: String,
+        png_base64: String,
+        width: u16,
+        height: u16,
+        generator: String,
+    }
+    let request =
+        serde_json::json!({"seed_key":seed,"prompt":title,"provider_slot":0,"size_px":128});
+    let response = local_ml("icon", serde_json::to_vec(&request).ok()?.into())
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let bytes = axum::body::to_bytes(response.into_body(), 256 * 1024)
+        .await
+        .ok()?;
+    let icon: Icon = serde_json::from_slice(&bytes).ok()?;
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(icon.png_base64)
+        .ok()?;
+    if (icon.width, icon.height) != (128, 128)
+        || data.len() > 128 * 1024
+        || data.get(..8) != Some(b"\x89PNG\r\n\x1a\n")
+        || data.get(12..24) != Some(b"IHDR\0\0\0\x80\0\0\0\x80")
+        || format!("{:x}", Sha256::digest(&data)) != icon.sha256
+    {
+        return None;
+    }
+    let db = db.clone();
+    let sha = tokio::task::spawn_blocking(move || {
+        db.put_blob("image/png", &data, DaemonState::now_secs())
+    })
+    .await
+    .ok()?
+    .ok()?;
+    Some(
+        serde_json::json!({"icon_sha256":sha, "generator":icon.generator, "fallback_glyph":"◆","accent_hex":"#e85d2a"}),
+    )
+}
+
+#[cfg(not(unix))]
+pub(crate) async fn ml_icon(_: &VaporStore, _: &str, _: &str) -> Option<serde_json::Value> {
+    None
+}
+
+#[cfg(unix)]
+pub(crate) async fn ml_request(
+    socket: &std::path::Path,
+    cap: &str,
+    body: Bytes,
+) -> Result<Response, StatusCode> {
+    use http_body_util::{BodyExt, Full, Limited};
+    use hyper_util::rt::TokioIo;
+    let stream = tokio::net::UnixStream::connect(socket)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+    let req = hyper::Request::post(format!("/v1/ml/{cap}"))
+        .header("host", "localhost")
+        .header("connection", "close")
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(body))
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
+    let response = sender
+        .send_request(req)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let status = response.status();
+    let data = Limited::new(response.into_body(), 8 * 1024 * 1024)
+        .collect()
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?
+        .to_bytes();
+    Ok((
+        status,
+        [(CONTENT_TYPE, "application/json")],
+        Body::from(data),
+    )
+        .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::Request;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+    use vapor_core::RoutingPolicy;
+
+    async fn call(app: &Router, path: &str, input: Option<Value>) -> (StatusCode, Bytes) {
+        let mut request = Request::builder()
+            .uri(path)
+            .header("authorization", "Bearer local-test");
+        let body = if let Some(value) = input {
+            request = request
+                .method("POST")
+                .header(CONTENT_TYPE, "application/json");
+            Body::from(value.to_string())
+        } else {
+            Body::empty()
+        };
+        let response = app
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        (
+            response.status(),
+            axum::body::to_bytes(response.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn authenticated_workspace_mutations_are_visible_to_other_clients() {
+        let state = DaemonState::new(RoutingPolicy::default(), None, None);
+        let db = state.vapor_store().unwrap();
+        let question = db
+            .forum_ask_question(
+                "demo",
+                vapor_proto::ForumQuestionAudience::Owner,
+                "tester",
+                "Keep this decision?",
+                1,
+            )
+            .unwrap();
+        let app = crate::http::router_with_auth(state, Some("local-test".into()));
+        let path = "/v1/forum/posts?project=demo";
+        let unauthorized = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/forum/snapshot")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        let (status, bytes) = call(
+            &app,
+            path,
+            Some(json!({"title":"Scope","author_label":"owner","body_md":"Initial text"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let post: ForumPost = serde_json::from_slice(&bytes).unwrap();
+        let reply = json!({"thread_id":post.thread_id,"author_label":"agent","body_md":"Reply"});
+        let (status, bytes) = call(&app, path, Some(reply)).await;
+        assert_eq!(status, StatusCode::OK);
+        let second: ForumPost = serde_json::from_slice(&bytes).unwrap();
+        assert_ne!(second.id, post.id);
+        assert_eq!(second.thread_id, post.thread_id);
+        let missing = json!({"thread_id":"missing","author_label":"agent","body_md":"Orphan"});
+        assert_eq!(
+            call(&app, path, Some(missing)).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let answer_path = format!("/v1/forum/questions/{}/answer", question.id);
+        let answer = json!({"answer":"Keep it","keep_decision":true});
+        assert_eq!(
+            call(&app, &answer_path, Some(answer.clone())).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, &answer_path, Some(answer)).await.0,
+            StatusCode::CONFLICT
+        );
+        let (status, bytes) = call(&app, "/v1/forum/snapshot?project=demo", None).await;
+        assert_eq!(status, StatusCode::OK);
+        let snapshot: ForumSnapshot = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            (
+                snapshot.threads.len(),
+                snapshot.posts.len(),
+                snapshot.decisions.len()
+            ),
+            (1, 2, 1)
+        );
+        assert_eq!(snapshot.unanswered_owner_questions, 0);
+        assert_eq!(
+            call(&app, "/v1/forum/snapshot?host_id=foreign-host", None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        let blob = b"test-only PNG bytes";
+        let sha = db.put_blob("image/png", blob, 2).unwrap();
+        let (status, bytes) = call(&app, &format!("/v1/blobs/{sha}"), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(bytes, blob.as_slice());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn native_socket_accepts_http_json_and_preserves_model_failure_status() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("vml-{id:x}.sock"));
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut received = Vec::new();
+            let mut buf = [0; 256];
+            while !received.ends_with(b"{\"inputs\":[\"hello\"]}") {
+                let count = stream.read(&mut buf).await.unwrap();
+                assert!(count > 0 && received.len() < 2048);
+                received.extend_from_slice(&buf[..count]);
+            }
+            assert!(received.starts_with(b"POST /v1/ml/embed HTTP/1.1\r\n"));
+            stream.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 19\r\nConnection: close\r\n\r\n{\"error\":\"missing\"}").await.unwrap();
+        });
+        let response = ml_request(
+            &path,
+            "embed",
+            Bytes::from_static(br#"{"inputs":["hello"]}"#),
+        )
+        .await;
+        server.await.unwrap();
+        std::fs::remove_file(path).unwrap();
+        let response = response.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            axum::body::to_bytes(response.into_body(), 1024)
+                .await
+                .unwrap()
+                .as_ref(),
+            br#"{"error":"missing"}"#
+        );
+    }
+}

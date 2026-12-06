@@ -1,0 +1,107 @@
+//! Replays keypresses against the production reducer and Ratatui renderer.
+use crossterm::event::KeyCode;
+use ratatui::{Terminal, backend::TestBackend, style::Color};
+use vapor_proto::{PoolSnapshot, TaskRecord};
+use vapor_tui::{GraphicsMode, TuiAction, TuiState, ui};
+
+fn task(id: &str, title: &str, state: &str) -> TaskRecord {
+    serde_json::from_value(serde_json::json!({
+        "id": id, "title": title, "state": state, "provider":"codex", "project":"Terminal",
+        "prompt":"Check the session browser on two screens.", "cwd":"/demo/terminal",
+        "rex_session":"demo", "headline":"Read the search results", "created_at_secs":12, "updated_at_secs":20
+    })).unwrap()
+}
+
+fn checkpoint(state: &TuiState, cols: u16, name: &str) -> String {
+    use std::fmt::Write;
+    let mut terminal = Terminal::new(TestBackend::new(cols, 22)).unwrap();
+    terminal.draw(|f| ui::draw_frame(f, state)).unwrap();
+    let buffer = terminal.backend().buffer();
+    let mut text = String::new();
+    let mut svg = format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="396"><rect width="100%" height="100%" fill="#101010"/><g font-family="monospace" font-size="14">"##,
+        cols * 9
+    );
+    let rgb = |c: Color, default: &str| match c {
+        Color::Rgb(r, g, b) => format!("#{r:02x}{g:02x}{b:02x}"),
+        Color::DarkGray => "#606060".into(),
+        _ => default.to_owned(),
+    };
+    for y in 0..22 {
+        for x in 0..cols {
+            let cell = &buffer[(x, y)];
+            text.push_str(cell.symbol());
+            let glyph = cell
+                .symbol()
+                .replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;");
+            let _ = write!(
+                svg,
+                r#"<rect x="{}" y="{}" width="9" height="18" fill="{}"/><text x="{}" y="{}" fill="{}">{glyph}</text>"#,
+                x * 9,
+                y * 18,
+                rgb(cell.bg, "#101010"),
+                x * 9,
+                y * 18 + 14,
+                rgb(cell.fg, "#f2f2f0")
+            );
+        }
+        text.push('\n');
+    }
+    if let Some(dir) = std::env::var_os("RA_WALK_DIR") {
+        svg.push_str("</g></svg>");
+        std::fs::write(std::path::Path::new(&dir).join(name), svg).unwrap();
+    }
+    text
+}
+
+#[test]
+fn find_session_then_recover_from_empty_search() {
+    let mut state = TuiState::new(
+        PoolSnapshot::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "Rex",
+        "Local",
+    );
+    state.update_tasks(vec![
+        task("a", "Review sidebar", "working"),
+        task("b", "Search receipts", "waiting"),
+    ]);
+    state.handle_key(KeyCode::Char('1'));
+    let regular = checkpoint(&state, 110, "regular.svg");
+    assert!(regular.contains("Session detail"));
+    assert!(regular.find("Needs you") < regular.find("Working"));
+    state.handle_key(KeyCode::Char('/'));
+    for c in "terminal receipts".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    state.handle_key(KeyCode::Enter);
+    assert_eq!(state.selected_task().unwrap().id, "b");
+    state.handle_key(KeyCode::Enter);
+    assert!(checkpoint(&state, 54, "compact.svg").contains("Read the search results"));
+    state.handle_key(KeyCode::Esc);
+    state.handle_key(KeyCode::Char('/'));
+    state.handle_key(KeyCode::Char('z'));
+    state.handle_key(KeyCode::Enter);
+    assert!(checkpoint(&state, 54, "empty.svg").contains("No matching sessions"));
+    state.handle_key(KeyCode::Esc);
+    assert!(checkpoint(&state, 54, "recovered.svg").contains("Review sidebar"));
+    state.handle_key(KeyCode::Char('n'));
+    for c in "Build".chars() {
+        state.handle_key(KeyCode::Char(c));
+    }
+    assert_eq!(
+        state.handle_key(KeyCode::Enter),
+        Some(TuiAction::Dispatch("Build".into()))
+    );
+    // A failed dispatch retains the editable prompt and never retries on a refresh.
+    assert_eq!(state.draft, "Build");
+    state.handle_key(KeyCode::Esc);
+    state.handle_key(KeyCode::Char('r'));
+    let target = state.selected_task().unwrap().id.clone();
+    state.update_tasks(vec![task("x", "New session", "waiting")]);
+    assert!(
+        matches!(state.handle_key(KeyCode::Enter),Some(TuiAction::Rename{id,..}) if id == target)
+    );
+}

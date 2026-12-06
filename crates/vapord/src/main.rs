@@ -34,6 +34,7 @@ struct CliConfig {
     probe_interval_secs: Option<u64>,
     auth_token: Option<String>,
     relay: bool,
+    sync: bool,
     relay_url: Option<String>,
     relay_token: Option<String>,
     show_help: bool,
@@ -98,6 +99,10 @@ where
                     .ok_or_else(|| "--auth-token requires a <token> argument".to_string())?;
                 cfg.auth_token = Some(val);
             }
+            "--sync" => {
+                cfg.sync = true;
+                cfg.relay = true;
+            }
             "--relay" => {
                 cfg.relay = true;
             }
@@ -135,6 +140,7 @@ fn print_help() {
              --probe-interval-secs <secs>  Background usage probe interval in seconds (default: {DEFAULT_PROBE_INTERVAL_SECS}, 0 disables)\n    \
              --auth-token <token>          Require Authorization: Bearer <token> on /v1/* endpoints (env: VAPOR_AUTH_TOKEN)\n    \
              --relay                       Connect outbound to Vapor Cloud Relay (auto-reads ~/.config/vapor/cloud.json)\n    \
+             --sync                        Replicate local tasks and Forum data to your linked Pro account\n    \
              --relay-url <url>             Cloud Relay base URL (env: VAPOR_RELAY_URL, default: {DEFAULT_RELAY_URL})\n    \
              --relay-token <token>         Cloud Relay Bearer token (env: VAPOR_RELAY_TOKEN)\n    \
              -h, --help                    Print help\n    \
@@ -270,12 +276,22 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         None
     };
 
-    let mut state = DaemonState::load_or_new(RoutingPolicy::default(), cfg.state, cfg.reset_hook)
-        .map_err(|err| format!("failed to initialize daemon state: {err}"))?;
-    state = state.with_host_id(install_host_id);
+    let mut state = DaemonState::load_for_host(
+        RoutingPolicy::default(),
+        cfg.state,
+        cfg.reset_hook,
+        install_host_id.clone(),
+    )
+    .map_err(|err| format!("failed to initialize daemon state: {err}"))?;
+
     if let Some(ref relay) = relay_config {
         state = state.with_host_id(HostId(relay.host_id.clone()));
     }
+    vapord::plugin_host::set_local_directory(
+        cfg.plugins_dir
+            .clone()
+            .unwrap_or_else(|| vapord::plugins::default_plugins_dir(&home)),
+    );
     if let Some(plugins_dir) = cfg.plugins_dir {
         state = state.with_plugins(PluginRegistry::load_from_dir(&plugins_dir));
     }
@@ -406,6 +422,16 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         None
     };
 
+    let sync_handle = if cfg.sync {
+        Some(tokio::spawn(vapord::sync::run(
+            relay_config.clone().ok_or("sync requires a linked relay")?,
+            state.clone(),
+            shutdown_rx.clone(),
+        )))
+    } else {
+        None
+    };
+
     let relay_handle = relay_config.map(|relay_cfg| {
         let state_clone = state.clone();
         let rx = shutdown_rx.clone();
@@ -421,6 +447,9 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
     if let Some(prober) = prober {
         prober.abort();
     }
+    if let Some(sync) = sync_handle {
+        let _ = sync.await;
+    }
     if let Some(relay) = relay_handle {
         let _ = tokio::time::timeout(Duration::from_secs(2), relay).await;
     }
@@ -433,6 +462,9 @@ async fn run(cfg: CliConfig) -> Result<(), String> {
         }
     }
 
+    if let Err(err) = state.persist_tasks().await {
+        eprintln!("vapord: failed to persist task state: {err}");
+    }
     if let Err(err) = state.persist().await {
         eprintln!("vapord: failed to persist state on shutdown: {err}");
     }

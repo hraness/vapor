@@ -1,0 +1,156 @@
+//! Single-request desktop host for approved TypeScript workspace presenters.
+#[path = "workspace/relay_stream.rs"]
+mod relay_stream;
+#[path = "workspace/sync.rs"]
+mod sync_worker;
+use std::io::{self, Read};
+use vapor_app_core::TsPluginEngine;
+use vapord::plugin_host::{RenderAction, RenderRequest};
+
+fn main() -> Result<(), String> {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args == ["--relay-stream"] {
+        return relay_stream::run();
+    }
+    if !args.is_empty() && args != ["--sync-exchange"] {
+        return manage_bundle(&args);
+    }
+    let mut input = Vec::new();
+    let limit = 4 * 1024 * 1024;
+    io::stdin()
+        .take(limit + 1)
+        .read_to_end(&mut input)
+        .map_err(|e| e.to_string())?;
+    if input.len() > limit as usize {
+        return Err("projection input too large".into());
+    }
+    if args == ["--sync-exchange"] {
+        return sync_worker::execute(&input);
+    }
+    let request: RenderRequest = serde_json::from_slice(&input).map_err(|e| e.to_string())?;
+    if let RenderAction::Icon { seed } = &request.action {
+        use base64::Engine;
+        let icon = vapor_app_core::generate_procedural_icon_png(seed, None, 128)?;
+        let result = serde_json::json!({"png":base64::engine::general_purpose::STANDARD.encode(&icon.png_bytes),
+            "accent_hex":icon.accent_hex,"fallback_glyph":icon.fallback_glyph,"generator":"procedural"});
+        return serde_json::to_writer(io::stdout().lock(), &result).map_err(|e| e.to_string());
+    }
+    let mut engine = TsPluginEngine::new();
+    for (name, builtin) in [
+        ("bonsai-namer", vapor_app_core::BONSAI_NAMER_TS),
+        ("forum", vapor_app_core::FORUM_PLUGIN_TS),
+    ] {
+        let id = format!("@vapor/{name}");
+        let local = std::env::var_os("VAPOR_LOCAL_PLUGIN_DIR").and_then(|dir| {
+            let file = std::fs::File::open(std::path::Path::new(&dir).join(name).join("plugin.ts"))
+                .ok()?;
+            let mut source = String::new();
+            file.take(256 * 1024 + 1).read_to_string(&mut source).ok()?;
+            Some(source)
+        });
+        if local.is_none_or(|source| engine.register_ts_plugin(&id, &source).is_err()) {
+            engine.register_ts_plugin(&id, builtin)?;
+        }
+    }
+    for p in request.plugins {
+        if let Some(src) = p.source_ts {
+            engine.register_approved_plugin(&p.plugin_id, &src, p.approved_permissions)?;
+        }
+    }
+    let out = match request.action {
+        RenderAction::Icon { .. } => unreachable!(),
+        RenderAction::Name { context } => {
+            serde_json::to_value(engine.evaluate_name_task(&context)?)
+        }
+        RenderAction::Page { page, state } => {
+            serde_json::to_value(engine.evaluate_page(&page, &state)?)
+        }
+        RenderAction::Slots { slot, rows } => {
+            if rows.len() > 128 {
+                return Err("slot batch too large".into());
+            }
+            let nodes = rows
+                .into_iter()
+                .map(|(entity, default)| engine.evaluate_slot(&slot, &entity, default))
+                .collect::<Result<Vec<_>, _>>()?;
+            serde_json::to_value(nodes)
+        }
+    }
+    .map_err(|e| e.to_string())?;
+    serde_json::to_writer(io::stdout().lock(), &out).map_err(|e| e.to_string())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Bundle {
+    id: String,
+    version: String,
+    permissions: vapor_proto::PluginPermissions,
+    source: String,
+    signature: String,
+}
+fn manage_bundle(args: &[String]) -> Result<(), String> {
+    let [action, path, public_key, rest @ ..] = args else {
+        return Err(
+            "usage: vapor plugin <inspect|install> <file.vpkg> <publisher-public-key> [--approve]"
+                .into(),
+        );
+    };
+    if !matches!(action.as_str(), "install" | "inspect")
+        || !(rest.is_empty() || (action == "install" && rest == ["--approve"]))
+    {
+        return Err("invalid bundle command".into());
+    }
+    let mut data = Vec::new();
+    std::fs::File::open(path)
+        .map_err(|e| e.to_string())?
+        .take(512 * 1024 + 1)
+        .read_to_end(&mut data)
+        .map_err(|e| e.to_string())?;
+    if data.len() > 512 * 1024 {
+        return Err("bundle too large".into());
+    }
+    let b: Bundle = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+    if b.id.starts_with("@vapor/") {
+        return Err("reserved first-party plugin identity".into());
+    }
+    vapor_store::verify_plugin_bundle_ed25519(
+        public_key,
+        &b.signature,
+        &b.id,
+        &b.version,
+        b.source.as_bytes(),
+        &b.permissions,
+    )?;
+    TsPluginEngine::new().register_ts_plugin(&b.id, &b.source)?;
+    let home = std::env::var_os("HOME").ok_or("missing home directory")?;
+    let path = vapor_store::default_vapor_db_path(std::path::Path::new(&home));
+    let db = vapor_store::VaporStore::open(&path, "bundle-installer")?;
+    let current = db
+        .list_registered_plugins()?
+        .into_iter()
+        .find(|p| p.plugin_id == b.id);
+    if current
+        .as_ref()
+        .is_some_and(|p| !p.signer_pubkey_hex.eq_ignore_ascii_case(public_key))
+    {
+        return Err("publisher mismatch".into());
+    }
+    let diff = vapor_store::diff_plugin_permissions(
+        current.as_ref().map(|p| &p.approved_permissions),
+        &b.permissions,
+    );
+    println!(
+        "{}",
+        serde_json::json!({"id":b.id,"version":b.version,"publisher":public_key,"added_permissions":diff})
+    );
+    if action == "install" {
+        db.install_signed_package(
+            &data,
+            public_key,
+            !rest.is_empty(),
+            vapord::DaemonState::now_secs(),
+        )?;
+    }
+    Ok(())
+}

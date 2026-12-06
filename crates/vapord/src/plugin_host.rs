@@ -1,0 +1,170 @@
+//! Desktop projection process. The daemon ships this executable beside vapord so the
+//! TypeScript compiler and JS interpreter stay outside the latency-sensitive daemon.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::process::Stdio;
+use std::time::Duration;
+use vapor_proto::ViewNode;
+use vapor_store::{RegisteredPluginRecord, VaporStore};
+
+static LOCAL_SOURCES: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+pub fn set_local_directory(path: std::path::PathBuf) {
+    let _ = LOCAL_SOURCES.set(path);
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RenderRequest {
+    pub action: RenderAction,
+    pub plugins: Vec<RegisteredPluginRecord>,
+}
+#[derive(Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RenderAction {
+    Icon {
+        seed: String,
+    },
+    Name {
+        context: Value,
+    },
+    Page {
+        page: String,
+        state: Value,
+    },
+    Slots {
+        slot: String,
+        rows: Vec<(Value, ViewNode)>,
+    },
+}
+pub fn plugin_page(db: &VaporStore, page: &str, state: Value) -> Result<ViewNode, String> {
+    let value = invoke(
+        db,
+        RenderAction::Page {
+            page: page.into(),
+            state,
+        },
+    )?;
+    serde_json::from_value(value).map_err(|e| e.to_string())
+}
+pub fn plugin_slots(
+    db: &VaporStore,
+    slot: &str,
+    rows: Vec<(Value, ViewNode)>,
+) -> Result<Vec<ViewNode>, String> {
+    if rows.len() > 128 {
+        return Err("maximum 128 rows per projection".into());
+    }
+    let value = invoke(
+        db,
+        RenderAction::Slots {
+            slot: slot.into(),
+            rows,
+        },
+    )?;
+    serde_json::from_value(value).map_err(|e| e.to_string())
+}
+pub fn plugin_name(
+    db: &VaporStore,
+    context: Value,
+) -> Result<Option<vapor_proto::NameTaskOutput>, String> {
+    let value = invoke(db, RenderAction::Name { context })?;
+    serde_json::from_value(value).map_err(|e| e.to_string())
+}
+
+pub fn procedural_icon(db: &VaporStore, seed: String) -> Result<Value, String> {
+    use base64::Engine;
+    let mut icon = invoke(db, RenderAction::Icon { seed })?;
+    let encoded = icon
+        .as_object_mut()
+        .and_then(|obj| obj.remove("png"))
+        .ok_or("missing procedural PNG")?;
+    let data = base64::engine::general_purpose::STANDARD
+        .decode(encoded.as_str().ok_or("malformed PNG")?)
+        .map_err(|e| e.to_string())?;
+    let sha = db.put_blob("image/png", &data, crate::DaemonState::now_secs())?;
+    icon["icon_sha256"] = Value::String(sha);
+    Ok(icon)
+}
+
+fn invoke(db: &VaporStore, action: RenderAction) -> Result<Value, String> {
+    let scope = match &action {
+        RenderAction::Icon { .. } => "",
+        RenderAction::Name { .. } => "name_task",
+        RenderAction::Page { .. } => "workspace.pages",
+        RenderAction::Slots { slot, .. } => slot.as_str(),
+    };
+    let plugins = db
+        .list_registered_plugins()?
+        .into_iter()
+        .filter(|p| {
+            p.enabled
+                && p.approved_permissions
+                    .ui_slots
+                    .iter()
+                    .any(|s| s == scope || s == "*")
+        })
+        .collect();
+    let input =
+        serde_json::to_string(&RenderRequest { action, plugins }).map_err(|e| e.to_string())?;
+    if input.len() > 4 * 1024 * 1024 {
+        return Err("projection input exceeds 4 MiB".into());
+    }
+    let stdout = tokio::runtime::Handle::try_current()
+        .map_err(|e| e.to_string())?
+        .block_on(async {
+            static HOSTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+            let _permit = HOSTS.try_acquire().map_err(|_| "plugin hosts busy")?;
+            run_helper(None, &input, Duration::from_secs(3), LOCAL_SOURCES.get()).await
+        })?;
+    serde_json::from_str(&stdout).map_err(|e| e.to_string())
+}
+
+pub(crate) fn helper_command() -> Result<tokio::process::Command, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut dir = exe.parent().ok_or("unknown installation directory")?;
+    if cfg!(debug_assertions) && dir.ends_with("deps") {
+        dir = dir.parent().ok_or("missing debug directory")?;
+    }
+    let path = dir.join("vapor-plugin-host");
+    let mut cmd = tokio::process::Command::new(path);
+    cmd.env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    Ok(cmd)
+}
+
+pub(crate) async fn run_helper(
+    mode: Option<&str>,
+    input: &str,
+    timeout: Duration,
+    local_sources: Option<&std::path::PathBuf>,
+) -> Result<String, String> {
+    let mut cmd = helper_command()?;
+    if let Some(dir) = local_sources {
+        cmd.env("VAPOR_LOCAL_PLUGIN_DIR", dir);
+    }
+    if let Some(mode) = mode {
+        cmd.arg(mode);
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let output = crate::plugins::collect_bounded_output(
+        &mut child,
+        input,
+        tokio::time::Instant::now() + timeout,
+        "vapor-plugin-host",
+        if mode == Some("--sync-exchange") {
+            9 * 1024 * 1024
+        } else {
+            1024 * 1024
+        },
+    )
+    .await?;
+    if !output.status.success() {
+        return Err("workspace helper exited unsuccessfully".into());
+    }
+    Ok(output.stdout)
+}

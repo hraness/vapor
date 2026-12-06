@@ -5,7 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// The built-ins that can be ejected, by the name after `builtin:`.
-pub const EJECTABLE: &[&str] = &["session-namer"];
+pub const EJECTABLE: &[&str] = &["session-namer", "bonsai-namer", "forum"];
 
 /// Events a plugin can subscribe to in `events = [...]`.
 pub const KNOWN_EVENTS: &[&str] = &[
@@ -229,6 +229,15 @@ pub fn eject_files(builtin: &str) -> Result<Vec<ScaffoldFile>, String> {
                 executable: true,
             },
         ]),
+        name @ ("forum" | "bonsai-namer") => Ok(vec![ScaffoldFile {
+            name: "plugin.ts",
+            executable: false,
+            contents: match name {
+                "forum" => include_str!("../../vapor-app-core/plugins/forum-plugin.ts"),
+                _ => include_str!("../../vapor-app-core/plugins/bonsai-namer.ts"),
+            }
+            .into(),
+        }]),
         other => Err(format!(
             "`{other}` is not a built-in that can be ejected (built-ins: {})",
             EJECTABLE.join(", ")

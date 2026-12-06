@@ -75,6 +75,7 @@ enum Command {
         name: String,
     },
     PluginReload,
+    PluginBundle(Vec<String>),
     /// Write an editable copy of a built-in into the plugins folder.
     PluginEject {
         builtin: String,
@@ -536,12 +537,19 @@ fn parse_plugin_args<I>(mut iter: I) -> Result<Command, String>
 where
     I: Iterator<Item = String>,
 {
-    const EXPECTED: &str = "expected: ls, test, reload, new, eject";
+    const EXPECTED: &str = "expected: ls, test, reload, new, eject, inspect, install";
     let Some(sub) = iter.next() else {
         return Err(format!("missing `plugin` subcommand ({EXPECTED})"));
     };
     match sub.as_str() {
         "ls" | "list" => Ok(Command::PluginLs),
+        "install" | "inspect" => {
+            let args = std::iter::once(sub).chain(iter).collect::<Vec<_>>();
+            if args.len() < 3 || args.len() > 4 {
+                return Err("usage: vapor plugin <inspect|install> <file.vpkg> <publisher-public-key> [--approve]".into());
+            }
+            Ok(Command::PluginBundle(args))
+        }
         "reload" => match iter.next() {
             None => Ok(Command::PluginReload),
             Some(extra) => Err(format!(
@@ -827,6 +835,8 @@ USAGE:
   vapor plugin test <name>
   vapor plugin reload                     Reread the plugins folder now
   vapor plugin new <name> [--capability name_task | --events a,b] [--force]
+  vapor plugin inspect <file.vpkg> <publisher-public-key>
+  vapor plugin install <file.vpkg> <publisher-public-key> [--approve]
   vapor plugin eject session-namer [--force]
       Write an editable copy of the built-in session namer into
       ~/.config/vapor/plugins/session-namer/. See docs/extensions.md.
@@ -921,7 +931,72 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                             state.status_message = Some(format!("Open URL failed: {err}"));
                         }
                     },
+                    Some(TuiAction::LoadVisuals(ids)) => {
+                        state.visuals = handle
+                            .block_on(client.session_visuals(&ids))
+                            .unwrap_or_default();
+                    }
+                    Some(TuiAction::LoadIcons(shas)) => {
+                        for sha in shas {
+                            if let Ok(png) = handle.block_on(client.session_icon(&sha)) {
+                                state.cache_icon(sha, &png);
+                            }
+                        }
+                    }
+                    Some(TuiAction::LoadForum) => {
+                        let project = state
+                            .selected_task()
+                            .map_or("", |task| task.project.as_str());
+                        match handle
+                            .block_on(client.forum_page(project, state.forum_thread.as_deref()))
+                        {
+                            Ok(page) => {
+                                state.forum = Some(page);
+                                state.status_message = None;
+                            }
+                            Err(error) => {
+                                state.forum = None;
+                                state.status_message = Some(error);
+                            }
+                        }
+                    }
+                    Some(TuiAction::LoadPlugins) => match handle.block_on(client.list_plugins()) {
+                        Ok(plugins) => {
+                            state.plugins = plugins;
+                            state.status_message = None;
+                        }
+                        Err(error) => state.status_message = Some(error),
+                    },
+                    Some(TuiAction::Dispatch(prompt)) => {
+                        let req = DispatchRequest {
+                            prompt,
+                            project: None,
+                            cwd: None,
+                            provider: None,
+                            host_id: None,
+                        };
+                        match handle.block_on(client.dispatch_task(&req)) {
+                            Ok(resp) => {
+                                state.accept_task(resp.task);
+                                state.status_message = Some("Task dispatched".into());
+                            }
+                            Err(err) => state.status_message = Some(err),
+                        }
+                    }
+                    Some(TuiAction::Rename { id, title }) => {
+                        match handle.block_on(client.rename_task(&id, Some(&title))) {
+                            Ok(task) => {
+                                state.accept_task(task);
+                                state.status_message = Some("Session renamed".into());
+                            }
+                            Err(err) => state.status_message = Some(err),
+                        }
+                    }
                     None => {
+                        match handle.block_on(client.list_tasks()) {
+                            Ok(tasks) => state.update_tasks(tasks),
+                            Err(error) => state.status_message = Some(error),
+                        }
                         if let Ok(snap) = handle.block_on(client.snapshot()) {
                             state.update_snapshot(snap);
                         }
@@ -1180,6 +1255,18 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             println!("Reloaded: {loaded} plugin(s). Run `vapor plugin ls` to see them.");
             Ok(0)
         }
+        Command::PluginBundle(args) => {
+            let host = env::current_exe()
+                .map_err(|e| e.to_string())?
+                .with_file_name("vapor-plugin-host");
+            Ok(tokio::process::Command::new(host)
+                .args(args)
+                .status()
+                .await
+                .map_err(|e| e.to_string())?
+                .code()
+                .unwrap_or(1))
+        }
         Command::PluginEject {
             builtin,
             force,
@@ -1192,9 +1279,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             for file in &files {
                 println!("  {}", file.name);
             }
-            println!(
-                "Vapor now asks this copy instead of builtin:{builtin}. Edit name.sh: the next rename uses it.\nDelete the folder to go back to the built-in."
-            );
+            println!("Edits to the local plugin take effect on the next invocation.");
             reload_after_scaffold().await;
             Ok(0)
         }

@@ -12,10 +12,6 @@ vapor-providers = { workspace = true }
 vapor-tui = { workspace = true }
 portable-pty = { workspace = true }
 tokio = { workspace = true }
-rustls = { workspace = true }
-tokio-rustls = { workspace = true }
-webpki-roots = { workspace = true }
-rustls-pki-types = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

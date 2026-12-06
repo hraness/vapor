@@ -102,6 +102,7 @@ pub fn router_with_auth(state: DaemonState, auth_token: Option<String>) -> Route
         .route("/v1/plugins/{name}/test", post(test_plugin))
         .route("/v1/routing", get(routing_status))
         .route("/v1/dispatch", post(dispatch_task))
+        .merge(crate::workspace_http::routes())
         .route("/v1/tasks", get(list_tasks))
         .route("/v1/tasks/{id}", get(get_task).delete(dismiss_task))
         .route("/v1/tasks/{id}/attach", post(attach_task))

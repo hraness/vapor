@@ -1,8 +1,13 @@
 //! TUI state model, pane navigation, and keybinding actions.
 
-use crossterm::event::KeyCode;
+use crossterm::event::{KeyCode, KeyModifiers};
+use vapor_app_core::{
+    InputMode, KeyIntent, KeyStroke, SessionBrowser, SessionPresentation, WorkspaceTab,
+    resolve_key_intent,
+};
 use vapor_core::rank_accounts;
 use vapor_proto::{AccountRecord, PoolSnapshot, ProviderKind};
+use vapor_proto::{PluginInfo, TaskRecord, ViewNode, ViewportClass};
 
 use crate::graphics::GraphicsMode;
 
@@ -18,6 +23,15 @@ pub enum ActivePane {
 pub enum TuiAction {
     /// Request an immediate quota probe across the pool.
     ProbeNow,
+    LoadForum,
+    LoadIcons(Vec<String>),
+    LoadVisuals(Vec<String>),
+    LoadPlugins,
+    Dispatch(String),
+    Rename {
+        id: String,
+        title: String,
+    },
     /// Open the earned-reset claim URL for the selected account.
     OpenResetUrl(String),
 }
@@ -26,6 +40,20 @@ pub enum TuiAction {
 #[derive(Debug, Clone)]
 pub struct TuiState {
     pub snapshot: PoolSnapshot,
+    pub workspace: WorkspaceTab,
+    pub editor: InputMode,
+    pub draft: String,
+    pub detail_open: bool,
+    pub forum: Option<ViewNode>,
+    pub forum_thread: Option<String>,
+    pub forum_selection: usize,
+    pub plugins: Vec<PluginInfo>,
+    pub(crate) tasks: Vec<TaskRecord>,
+    browser: SessionBrowser,
+    pub sessions: SessionPresentation,
+    editing_task: Option<String>,
+    pub visuals: std::collections::BTreeMap<String, ViewNode>,
+    pub(crate) icons: std::collections::HashMap<String, String>,
     pub active_pane: ActivePane,
     pub selected_account: usize,
     pub selected_session: usize,
@@ -46,6 +74,20 @@ impl TuiState {
     ) -> Self {
         Self {
             snapshot,
+            workspace: WorkspaceTab::Pool,
+            editor: InputMode::Normal,
+            draft: String::new(),
+            detail_open: false,
+            forum: None,
+            forum_thread: None,
+            forum_selection: 0,
+            plugins: Vec::new(),
+            tasks: Vec::new(),
+            browser: SessionBrowser::new(),
+            sessions: SessionBrowser::new().present(&[], ViewportClass::Regular),
+            editing_task: None,
+            icons: Default::default(),
+            visuals: Default::default(),
             active_pane: ActivePane::Pool,
             selected_account: 0,
             selected_session: 0,
@@ -93,6 +135,238 @@ impl TuiState {
 
     /// Processes a terminal keypress, mutating state and optionally emitting a [`TuiAction`].
     pub fn handle_key(&mut self, key: KeyCode) -> Option<TuiAction> {
+        self.handle_modified_key(key, KeyModifiers::empty())
+    }
+
+    pub fn update_tasks(&mut self, tasks: Vec<TaskRecord>) {
+        self.tasks = tasks;
+        self.present();
+    }
+
+    fn present(&mut self) {
+        self.sessions = self.browser.present(&self.tasks, ViewportClass::Regular);
+    }
+
+    /// Check the content address and dimensions before forwarding an icon to the terminal.
+    pub fn cache_icon(&mut self, sha: String, png: &[u8]) {
+        use sha2::{Digest, Sha256};
+        if png.len() > 128 * 1024
+            || png.len() < 24
+            || !png.starts_with(b"\x89PNG\r\n\x1a\n")
+            || png[12..16] != *b"IHDR"
+            || png[16..24] != [0, 0, 0, 128, 0, 0, 0, 128]
+            || format!("{:x}", Sha256::digest(png)) != sha
+        {
+            return;
+        }
+        let Ok(image) = tiny_skia::Pixmap::decode_png(png) else {
+            return;
+        };
+        let id = u32::from_str_radix(&sha[..8], 16).unwrap_or(2).max(2);
+        if let Ok(encoded) = crate::graphics::encode_kitty_png(id, &image, 2, 1) {
+            if self.icons.len() >= 128 {
+                self.icons.clear();
+            }
+            self.icons.insert(sha, encoded);
+        }
+    }
+
+    pub fn missing_icons(&self, area: ratatui::layout::Rect) -> Vec<String> {
+        if self.graphics_mode != GraphicsMode::KittyGraphics {
+            return vec![];
+        }
+        crate::workspace::visible_icons(self, area)
+            .into_iter()
+            .map(|(_, _, sha)| sha)
+            .filter(|sha| {
+                sha.len() == 64
+                    && sha.bytes().all(|c| c.is_ascii_hexdigit())
+                    && !self.icons.contains_key(*sha)
+            })
+            .take(8)
+            .map(str::to_owned)
+            .collect()
+    }
+
+    pub fn selected_task(&self) -> Option<&TaskRecord> {
+        self.tasks
+            .iter()
+            .find(|task| Some(&task.id) == self.sessions.selected_task_id.as_ref())
+    }
+
+    pub fn accept_task(&mut self, task: TaskRecord) {
+        self.browser.select_task_id(Some(task.id.clone()));
+        self.tasks.retain(|row| row.id != task.id);
+        self.tasks.push(task);
+        self.editor = InputMode::Normal;
+        self.draft.clear();
+        self.present();
+    }
+
+    pub fn forum_threads(&self) -> &[vapor_proto::ViewListItem] {
+        if let Some(ViewNode::SectionList { sections }) = &self.forum {
+            return sections
+                .iter()
+                .find(|s| s.id == "threads")
+                .map_or(&[], |s| &s.items);
+        }
+        &[]
+    }
+
+    pub fn handle_modified_key(
+        &mut self,
+        key: KeyCode,
+        modifiers: KeyModifiers,
+    ) -> Option<TuiAction> {
+        let name = match key {
+            KeyCode::Char(c) => c.to_string(),
+            KeyCode::Backspace => "Backspace".into(),
+            KeyCode::Enter => "Enter".into(),
+            KeyCode::Esc => "Esc".into(),
+            KeyCode::Tab => "Tab".into(),
+            KeyCode::Down => "Down".into(),
+            KeyCode::Up => "Up".into(),
+            _ => return None,
+        };
+        let intent = resolve_key_intent(&KeyStroke {
+            key: name,
+            mode: self.editor,
+            ctrl: modifiers.contains(KeyModifiers::CONTROL),
+            meta: modifiers.contains(KeyModifiers::SUPER),
+            alt: modifiers.contains(KeyModifiers::ALT),
+            shift: modifiers.contains(KeyModifiers::SHIFT),
+        });
+        if self.editor != InputMode::Normal {
+            match intent {
+                KeyIntent::Dismiss => {
+                    if self.editor == InputMode::Search {
+                        self.browser.set_query("");
+                        self.present();
+                    }
+                    self.editor = InputMode::Normal;
+                    self.draft.clear();
+                }
+                KeyIntent::Confirm => match self.editor {
+                    InputMode::Search => self.editor = InputMode::Normal,
+                    InputMode::Composer if !self.draft.trim().is_empty() => {
+                        return Some(TuiAction::Dispatch(self.draft.trim().to_owned()));
+                    }
+                    InputMode::Rename => {
+                        return Some(TuiAction::Rename {
+                            id: self.editing_task.clone()?,
+                            title: self.draft.trim().to_owned(),
+                        });
+                    }
+                    InputMode::ContextMenu => self.begin_rename(),
+                    _ => {}
+                },
+                KeyIntent::SelectNext | KeyIntent::SelectPrev
+                    if self.editor == InputMode::Search =>
+                {
+                    self.browser.move_selection(
+                        &self.tasks,
+                        if intent == KeyIntent::SelectNext {
+                            1
+                        } else {
+                            -1
+                        },
+                    );
+                    self.present();
+                }
+                KeyIntent::Backspace => {
+                    self.draft.pop();
+                }
+                KeyIntent::InsertText(c) => self.draft.push_str(&c),
+                _ => {}
+            }
+            if self.editor == InputMode::Search {
+                self.browser.set_query(&self.draft);
+                self.present();
+            }
+            return None;
+        }
+        match intent {
+            KeyIntent::SwitchTab(tab) => {
+                self.workspace = tab;
+                return match tab {
+                    WorkspaceTab::Forum => Some(TuiAction::LoadForum),
+                    WorkspaceTab::Plugins => Some(TuiAction::LoadPlugins),
+                    _ => None,
+                };
+            }
+            KeyIntent::OpenComposer | KeyIntent::OpenSearch => {
+                self.workspace = WorkspaceTab::Sessions;
+                self.editor = if intent == KeyIntent::OpenSearch {
+                    InputMode::Search
+                } else {
+                    InputMode::Composer
+                };
+                self.draft = if self.editor == InputMode::Search {
+                    self.browser.query().to_string()
+                } else {
+                    String::new()
+                };
+                return None;
+            }
+            _ => {}
+        }
+        if self.workspace != WorkspaceTab::Pool {
+            match intent {
+                KeyIntent::SelectNext | KeyIntent::SelectPrev => {
+                    let delta = if intent == KeyIntent::SelectNext {
+                        1
+                    } else {
+                        -1
+                    };
+                    if self.workspace == WorkspaceTab::Sessions {
+                        self.browser.move_selection(&self.tasks, delta);
+                        self.present();
+                    } else if self.workspace == WorkspaceTab::Forum {
+                        self.forum_selection = self
+                            .forum_selection
+                            .saturating_add_signed(delta)
+                            .min(self.forum_threads().len().saturating_sub(1));
+                    }
+                }
+                KeyIntent::Confirm if self.workspace == WorkspaceTab::Forum => {
+                    self.forum_thread =
+                        Some(self.forum_threads().get(self.forum_selection)?.id.clone());
+                    return Some(TuiAction::LoadForum);
+                }
+                KeyIntent::Dismiss
+                    if self.workspace == WorkspaceTab::Forum && self.forum_thread.is_some() =>
+                {
+                    self.forum_thread = None;
+                    return Some(TuiAction::LoadForum);
+                }
+                KeyIntent::Confirm | KeyIntent::CyclePane
+                    if self.workspace == WorkspaceTab::Sessions =>
+                {
+                    self.detail_open = !self.detail_open
+                }
+                KeyIntent::Dismiss if self.detail_open => self.detail_open = false,
+                KeyIntent::Dismiss
+                    if self.workspace == WorkspaceTab::Sessions
+                        && !self.browser.query().is_empty() =>
+                {
+                    self.browser.set_query("");
+                    self.present();
+                }
+                KeyIntent::RenameSelected if self.workspace == WorkspaceTab::Sessions => {
+                    self.begin_rename()
+                }
+                KeyIntent::OpenContextMenu
+                    if self.workspace == WorkspaceTab::Sessions
+                        && self.selected_task().is_some() =>
+                {
+                    self.editor = InputMode::ContextMenu
+                }
+                KeyIntent::ToggleGraphics => self.toggle_graphics(),
+                KeyIntent::Dismiss | KeyIntent::Quit => self.should_quit = true,
+                _ => {}
+            }
+            return None;
+        }
         match key {
             KeyCode::Char('j') | KeyCode::Down => {
                 self.move_selection_down();
@@ -115,14 +389,7 @@ impl TuiState {
             }
             KeyCode::Char('r') => self.try_open_reset_url(),
             KeyCode::Char('g') => {
-                self.graphics_mode = match self.graphics_mode {
-                    GraphicsMode::KittyGraphics => GraphicsMode::UnicodeTruecolor,
-                    GraphicsMode::UnicodeTruecolor => GraphicsMode::KittyGraphics,
-                };
-                self.status_message = Some(format!(
-                    "Switched graphics mode to {}",
-                    self.graphics_mode.badge()
-                ));
+                self.toggle_graphics();
                 None
             }
             KeyCode::Char('q') | KeyCode::Esc => {
@@ -131,6 +398,26 @@ impl TuiState {
             }
             _ => None,
         }
+    }
+
+    fn begin_rename(&mut self) {
+        if let Some(task) = self.selected_task() {
+            let (id, title) = (task.id.clone(), task.title.clone());
+            self.editing_task = Some(id);
+            self.draft = title;
+            self.editor = InputMode::Rename;
+        }
+    }
+
+    fn toggle_graphics(&mut self) {
+        self.graphics_mode = match self.graphics_mode {
+            GraphicsMode::KittyGraphics => GraphicsMode::UnicodeTruecolor,
+            GraphicsMode::UnicodeTruecolor => GraphicsMode::KittyGraphics,
+        };
+        self.status_message = Some(format!(
+            "Switched graphics mode to {}",
+            self.graphics_mode.badge()
+        ));
     }
 
     fn move_selection_down(&mut self) {

@@ -1,19 +1,16 @@
 //! Zero-dependency HTTP/1.1 client for `vapord` (TCP + Unix domain socket)
 //! with optional standalone `LocalPoolStore` fallback (`~/.config/vapor/pool.json`).
 
-use rustls::pki_types::ServerName;
-use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::net::TcpStream as StdTcpStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
 use vapor_core::contracts::{PoolTransport, RoutingPolicy};
 use vapor_core::lease::{PoolLedger, RemoveAccountError};
 use vapor_proto::{
@@ -1174,6 +1171,57 @@ impl VaporClient {
             .map_err(|e| format!("invalid tasks JSON from vapord: {e}"))
     }
 
+    pub async fn forum_page(
+        &self,
+        project: &str,
+        thread: Option<&str>,
+    ) -> Result<vapor_proto::ViewNode, String> {
+        let mut path = format!("/v1/forum?project={}", encode_path_segment(project));
+        if let Some(thread) = thread {
+            path.push_str("&thread=");
+            path.push_str(&encode_path_segment(thread));
+        }
+        let body = self.workspace_resource(&path).await?;
+        serde_json::from_slice(&body).map_err(|err| format!("Invalid Forum page: {err}"))
+    }
+
+    pub async fn session_visuals(
+        &self,
+        ids: &[String],
+    ) -> Result<BTreeMap<String, vapor_proto::ViewNode>, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .ok_or("vapord daemon not configured")?;
+        let body = serde_json::to_vec(ids).map_err(|e| e.to_string())?;
+        let resp = self
+            .req_async(ep, "POST", "/v1/ui/session-visuals", Some(&body))
+            .await?;
+        if resp.status != 200 {
+            return Err(format!("Session visuals returned HTTP {}", resp.status));
+        }
+        serde_json::from_slice(&resp.body).map_err(|e| e.to_string())
+    }
+
+    pub async fn session_icon(&self, sha: &str) -> Result<Vec<u8>, String> {
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("Invalid icon digest".into());
+        }
+        self.workspace_resource(&format!("/v1/blobs/{sha}")).await
+    }
+
+    async fn workspace_resource(&self, path: &str) -> Result<Vec<u8>, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .ok_or_else(|| "vapord daemon not configured".to_owned())?;
+        let resp = self.req_async(ep, "GET", path, None).await?;
+        if resp.status != 200 {
+            return Err(format!("vapord returned HTTP {}", resp.status));
+        }
+        Ok(resp.body)
+    }
+
     /// Fetches a single tracked task by ID (`GET /v1/tasks/{id}`).
     pub async fn get_task(&self, id: &str) -> Result<TaskRecord, String> {
         let ep = self
@@ -1526,23 +1574,56 @@ fn resolve_env_bearer_token(endpoint: &DaemonEndpoint) -> Option<String> {
     None
 }
 
-// ring retains vetted classical TLS algorithms; do not pull a C++ build toolchain
-// into the CLI merely to enable the alternative post-quantum default provider.
-#[allow(deprecated)]
-fn shared_tls_config() -> Arc<ClientConfig> {
-    static TLS_CFG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    Arc::clone(TLS_CFG.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
-        let mut root_store = RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let cfg =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .expect("default TLS protocol versions")
-                .with_root_certificates(root_store)
-                .with_no_client_auth();
-        Arc::new(cfg)
-    }))
+/// Both executables ship with this sibling transport, so certificate verification and
+/// TLS versions match the daemon. The helper receives credentials only after its handshake.
+async fn exchange_https(
+    endpoint: &DaemonEndpoint,
+    request: &[u8],
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<HttpResponse, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut dir = exe.parent().ok_or("invalid installation directory")?;
+    if cfg!(debug_assertions) && dir.ends_with("deps") {
+        dir = dir.parent().ok_or("invalid test directory")?;
+    }
+    let mut child = tokio::process::Command::new(dir.join("vapor-plugin-host"))
+        .arg("--relay-stream")
+        .env_clear()
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| format!("could not start the installed Vapor TLS helper: {e}"))?;
+    let mut input = child.stdin.take().ok_or("missing TLS writer")?;
+    let mut output = child.stdout.take().ok_or("missing TLS reader")?;
+    let origin = format!("https://{}\n", endpoint.host_header());
+    tokio::time::timeout(connect_timeout, async {
+        input.write_all(origin.as_bytes()).await?;
+        let ready = output.read_u8().await?;
+        if ready != 1 {
+            return Err(std::io::Error::other("invalid TLS handshake response"));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| "TLS handshake timed out")?
+    .map_err(|e| format!("TLS handshake failed: {e}"))?;
+    let response = tokio::time::timeout(
+        io_timeout,
+        exchange_http_async(tokio::io::join(output, input), request),
+    )
+    .await
+    .map_err(|_| "TLS request timed out")??;
+    let status = tokio::time::timeout(io_timeout, child.wait())
+        .await
+        .map_err(|_| "TLS helper shutdown timed out")?
+        .map_err(|e| e.to_string())?;
+    if !status.success() {
+        return Err("TLS response was interrupted".into());
+    }
+    Ok(response)
 }
 
 #[derive(Debug)]
@@ -1624,28 +1705,17 @@ pub(crate) async fn http_request_async_with_auth(
         DaemonEndpoint::Tcp {
             host, port, tls, ..
         } => {
-            let addr = format!("{host}:{port}");
-            let stream = tokio::time::timeout(connect_timeout, TcpStream::connect(&addr))
-                .await
-                .map_err(|_| format!("connect timeout to {addr}"))?
-                .map_err(|e| format!("failed to connect to {addr}: {e}"))?;
             if *tls {
-                let server_name = ServerName::try_from(host.clone())
-                    .map_err(|e| format!("invalid TLS server name `{host}`: {e}"))?;
-                let connector = TlsConnector::from(shared_tls_config());
-                let tls_stream =
-                    tokio::time::timeout(connect_timeout, connector.connect(server_name, stream))
-                        .await
-                        .map_err(|_| format!("TLS handshake timeout to {addr}"))?
-                        .map_err(|e| format!("TLS handshake failed for {addr}: {e}"))?;
-                tokio::time::timeout(io_timeout, exchange_http_async(tls_stream, &raw_req))
-                    .await
-                    .map_err(|_| format!("I/O timeout talking to {addr}"))?
-            } else {
-                tokio::time::timeout(io_timeout, exchange_http_async(stream, &raw_req))
-                    .await
-                    .map_err(|_| format!("I/O timeout talking to {addr}"))?
+                return exchange_https(endpoint, &raw_req, connect_timeout, io_timeout).await;
             }
+            let stream =
+                tokio::time::timeout(connect_timeout, TcpStream::connect((host.as_str(), *port)))
+                    .await
+                    .map_err(|_| format!("connect timeout to {host}:{port}"))?
+                    .map_err(|e| e.to_string())?;
+            tokio::time::timeout(io_timeout, exchange_http_async(stream, &raw_req))
+                .await
+                .map_err(|_| "HTTP request timed out".to_string())?
         }
         #[cfg(unix)]
         DaemonEndpoint::Unix {
@@ -1698,21 +1768,32 @@ fn http_request_sync_with_auth(
         DaemonEndpoint::Tcp {
             host, port, tls, ..
         } => {
-            let addr = format!("{host}:{port}");
-            let mut stream = StdTcpStream::connect(&addr)
-                .map_err(|e| format!("failed to connect to vapord at {addr}: {e}"))?;
+            if *tls {
+                // Blocking clients also run inside async applications. Own this runtime on a
+                // scoped thread rather than nesting a Tokio runtime on the calling thread.
+                return std::thread::scope(|scope| {
+                    scope
+                        .spawn(|| {
+                            tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .map_err(|e| e.to_string())?
+                                .block_on(exchange_https(
+                                    endpoint,
+                                    &raw_req,
+                                    CONNECT_TIMEOUT,
+                                    IO_TIMEOUT,
+                                ))
+                        })
+                        .join()
+                        .map_err(|_| "TLS worker exited unexpectedly")?
+                });
+            }
+            let mut stream = StdTcpStream::connect((host.as_str(), *port))
+                .map_err(|e| format!("failed to connect to {host}:{port}: {e}"))?;
             let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
             let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-            if *tls {
-                let server_name = ServerName::try_from(host.clone())
-                    .map_err(|e| format!("invalid TLS server name `{host}`: {e}"))?;
-                let conn = ClientConnection::new(shared_tls_config(), server_name)
-                    .map_err(|e| format!("TLS init failed for {addr}: {e}"))?;
-                let mut tls_stream = StreamOwned::new(conn, stream);
-                exchange_http_sync(&mut tls_stream, &raw_req)
-            } else {
-                exchange_http_sync(&mut stream, &raw_req)
-            }
+            exchange_http_sync(&mut stream, &raw_req)
         }
         #[cfg(unix)]
         DaemonEndpoint::Unix {
@@ -1875,6 +1956,34 @@ mod tests {
             active_sessions: 0,
             active_frontier_sessions: 0,
             supports_images: true,
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the installed sibling TLS helper and public Vapor health endpoint"]
+    async fn installed_tls_transport_reaches_public_health_from_async_and_blocking_clients() {
+        let endpoint = DaemonEndpoint::parse("https://vapor.town").unwrap();
+        let asynchronous = http_request_async_with_auth(
+            &endpoint,
+            "GET",
+            "/api/health",
+            None,
+            None,
+            Duration::from_secs(15),
+            Duration::from_secs(20),
+        )
+        .await
+        .unwrap();
+        assert_eq!(asynchronous.status, 200);
+        let blocking =
+            http_request_sync_with_auth(&endpoint, "GET", "/api/health", None, None).unwrap();
+        assert_eq!(blocking.status, 200);
+        for response in [asynchronous, blocking] {
+            assert!(
+                serde_json::from_slice::<serde_json::Value>(&response.body)
+                    .unwrap()
+                    .is_object()
+            );
         }
     }
 
