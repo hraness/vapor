@@ -138,6 +138,7 @@ pub struct IndexedDoc {
     pub title: String,
     pub body: String,
     pub is_kept_decision: bool,
+    pub query_space: bool,
     pub vec_int8: [i8; 256],
     pub vec_bits: [u8; 32],
 }
@@ -162,6 +163,7 @@ pub fn fuse_two_pass_and_fts(
     let mut coarse: Vec<(usize, u32)> = docs
         .iter()
         .enumerate()
+        .filter(|(_, d)| d.query_space)
         .map(|(idx, d)| (idx, hamming_distance_256(query_bits, &d.vec_bits)))
         .collect();
     coarse.sort_by(|a, b| {

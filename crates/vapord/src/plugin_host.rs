@@ -31,11 +31,23 @@ pub enum RenderAction {
         page: String,
         state: Value,
     },
+    SessionSlots {
+        slots: Vec<String>,
+        rows: Vec<(String, Value)>,
+    },
     Slots {
         slot: String,
         rows: Vec<(Value, ViewNode)>,
     },
 }
+pub fn session_slots(
+    db: &VaporStore,
+    slots: Vec<String>,
+    rows: Vec<(String, Value)>,
+) -> Result<Value, String> {
+    invoke(db, RenderAction::SessionSlots { slots, rows })
+}
+
 pub fn plugin_page(db: &VaporStore, page: &str, state: Value) -> Result<ViewNode, String> {
     let value = invoke(
         db,
@@ -87,11 +99,12 @@ pub fn procedural_icon(db: &VaporStore, seed: String) -> Result<Value, String> {
 }
 
 fn invoke(db: &VaporStore, action: RenderAction) -> Result<Value, String> {
-    let scope = match &action {
-        RenderAction::Icon { .. } => "",
-        RenderAction::Name { .. } => "name_task",
-        RenderAction::Page { .. } => "workspace.pages",
-        RenderAction::Slots { slot, .. } => slot.as_str(),
+    let scopes: Vec<&str> = match &action {
+        RenderAction::Icon { .. } => vec![],
+        RenderAction::Name { .. } => vec!["name_task"],
+        RenderAction::Page { .. } => vec!["workspace.pages"],
+        RenderAction::Slots { slot, .. } => vec![slot.as_str()],
+        RenderAction::SessionSlots { slots, .. } => slots.iter().map(String::as_str).collect(),
     };
     let plugins = db
         .list_registered_plugins()?
@@ -101,7 +114,7 @@ fn invoke(db: &VaporStore, action: RenderAction) -> Result<Value, String> {
                 && p.approved_permissions
                     .ui_slots
                     .iter()
-                    .any(|s| s == scope || s == "*")
+                    .any(|s| !scopes.is_empty() && (s == "*" || scopes.contains(&s.as_str())))
         })
         .collect();
     let input =

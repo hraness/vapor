@@ -15,10 +15,12 @@ use vapor_store::VaporStore;
 
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
+        .route("/v1/ui/session-slots", post(session_slots))
         .route("/v1/ui/session-visuals", post(session_visuals))
         .route("/v1/forum", get(page))
         .route("/v1/forum/snapshot", get(snapshot))
         .route("/v1/forum/threads", get(threads))
+        .route("/v1/forum/search", get(search))
         .route("/v1/forum/posts", post(create_post))
         .route("/v1/forum/questions/{id}/answer", post(answer))
         .route("/v1/blobs/{sha}", get(blob))
@@ -97,6 +99,49 @@ async fn page(
             serde_json::to_value(db.forum_snapshot(&project)?).map_err(|e| e.to_string())?;
         state["focused_thread_id"] = thread.into();
         crate::plugin_host::plugin_page(&db, "forum", state)
+    })
+    .await
+    .map(Json)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SlotBatch {
+    ids: Vec<String>,
+    slots: Vec<String>,
+}
+
+async fn session_slots(
+    State(state): State<DaemonState>,
+    Query(scope): Query<Scope>,
+    Json(mut batch): Json<SlotBatch>,
+) -> Result<Json<serde_json::Value>, Error> {
+    use vapor_proto::UiSlotId;
+    if batch.ids.len() > 128
+        || batch.slots.len() > UiSlotId::SESSION_SLOTS.len()
+        || batch.ids.iter().any(|s| s.is_empty() || s.len() > 256)
+        || batch
+            .slots
+            .iter()
+            .any(|s| !UiSlotId::SESSION_SLOTS.contains(&s.as_str()))
+    {
+        return Err((StatusCode::BAD_REQUEST, "Invalid session slot batch".into()));
+    }
+    batch.ids.sort();
+    batch.ids.dedup();
+    batch.slots.sort();
+    batch.slots.dedup();
+    stored(state, &scope, move |db| {
+        let mut rows = Vec::new();
+        for id in batch.ids {
+            if let Some(task) = db.get_task(&id)? {
+                rows.push((id, serde_json::to_value(task).map_err(|e| e.to_string())?));
+            }
+        }
+        if batch.slots.iter().any(|s| s.starts_with("composer.")) {
+            rows.push((String::new(), serde_json::json!({"new_draft":true})));
+        }
+        crate::plugin_host::session_slots(&db, batch.slots, rows)
     })
     .await
     .map(Json)
@@ -221,6 +266,147 @@ async fn blob(
     Ok(([(CONTENT_TYPE, "image/png")], blob.data).into_response())
 }
 
+#[derive(Deserialize)]
+struct Search {
+    #[serde(alias = "host")]
+    host_id: Option<String>,
+    #[serde(default)]
+    project: String,
+    q: String,
+    limit: Option<usize>,
+}
+
+#[cfg(unix)]
+async fn embed_texts(inputs: &[String], purpose: &str) -> Option<Vec<([i8; 256], [u8; 32])>> {
+    #[derive(Deserialize)]
+    struct Embeddings {
+        model_id: String,
+        dimensions: usize,
+        embeddings: Vec<Item>,
+    }
+    #[derive(Deserialize)]
+    struct Item {
+        vec_int8: Vec<i8>,
+        vec_bits_hex: String,
+    }
+    let request = serde_json::json!({"inputs":inputs,"dimensions":256,"purpose":purpose});
+    let res = local_ml("embed", serde_json::to_vec(&request).ok()?.into())
+        .await
+        .ok()?;
+    if !res.status().is_success() {
+        return None;
+    }
+    let bytes = axum::body::to_bytes(res.into_body(), 256 * 1024)
+        .await
+        .ok()?;
+    let reply: Embeddings = serde_json::from_slice(&bytes).ok()?;
+    if reply.model_id != "embeddinggemma-2"
+        || reply.dimensions != 256
+        || inputs.len() != reply.embeddings.len()
+    {
+        return None;
+    }
+    reply
+        .embeddings
+        .into_iter()
+        .map(|item| {
+            let digits = item.vec_bits_hex.as_bytes();
+            if digits.len() != 64 {
+                return None;
+            }
+            let mut bits = [0u8; 32];
+            for (out, pair) in bits.iter_mut().zip(digits.as_chunks::<2>().0) {
+                *out = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+            }
+            let vector: [i8; 256] = item.vec_int8.try_into().ok()?;
+            if vector.iter().all(|&v| v == 0) {
+                return None;
+            }
+            Some((vector, bits))
+        })
+        .collect()
+}
+
+#[cfg(not(unix))]
+async fn embed_texts(_: &[String], _: &str) -> Option<Vec<([i8; 256], [u8; 32])>> {
+    None
+}
+
+async fn search(
+    State(state): State<DaemonState>,
+    Query(search): Query<Search>,
+) -> Result<Json<serde_json::Value>, Error> {
+    if search
+        .host_id
+        .as_deref()
+        .is_some_and(|id| id != state.host_id().0)
+    {
+        return Err((StatusCode::NOT_FOUND, "Unknown host".into()));
+    }
+    let query = search.q.trim().to_owned();
+    let limit = search.limit.unwrap_or(20);
+    if query.is_empty() || query.len() > 4096 || !(1..=100).contains(&limit) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Supply a query and a limit between 1 and 100".into(),
+        ));
+    }
+    let embedded = embed_texts(std::slice::from_ref(&query), "query")
+        .await
+        .and_then(|mut items| items.pop());
+    let model = if embedded.is_some() {
+        "embeddinggemma-2"
+    } else {
+        "vapor-hash-256d-v1"
+    };
+    let hits = stored(state, &Scope::default(), move |db| {
+        let project = (!search.project.is_empty()).then_some(search.project.as_str());
+        match embedded {
+            Some((v, b)) => db.hybrid_search_with_embedding(project, &query, &v, &b, limit),
+            None => db.hybrid_search(project, &query, limit),
+        }
+    })
+    .await?;
+    Ok(Json(serde_json::json!({"model_id":model,"hits":hits})))
+}
+
+#[cfg(target_os = "macos")]
+pub async fn index_local_embeddings(
+    state: DaemonState,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    use std::time::Duration;
+    let mut delay = Duration::from_secs(3);
+    loop {
+        tokio::select! {
+            _ = shutdown.changed()=>return,
+            _ = tokio::time::sleep(delay)=>{}
+        }
+        delay = Duration::from_secs(60);
+        let jobs = stored(state.clone(), &Scope::default(), |db| {
+            db.pending_embeddings(None, 8)
+        })
+        .await;
+        let Ok(jobs) = jobs else { continue };
+        if jobs.is_empty() {
+            continue;
+        }
+        let (hashes, text): (Vec<_>, Vec<_>) = jobs.into_iter().unzip();
+        let Some(vectors) = embed_texts(&text, "document").await else {
+            continue;
+        };
+        let result = stored(state.clone(), &Scope::default(), move |db| {
+            for (hash, (v, b)) in hashes.into_iter().zip(vectors) {
+                db.store_local_embedding(&hash, &v, &b)?;
+            }
+            Ok(())
+        })
+        .await;
+        if result.is_ok() {
+            delay = Duration::from_secs(2);
+        }
+    }
+}
 /// Forward only supported JSON capabilities to the current user's fixed local service socket.
 async fn ml(Path(cap): Path<String>, body: Bytes) -> Result<Response, StatusCode> {
     if !matches!(
@@ -246,8 +432,12 @@ async fn local_ml(cap: &str, body: Bytes) -> Result<Response, StatusCode> {
         .map(std::path::PathBuf::from)
         .ok_or(StatusCode::SERVICE_UNAVAILABLE)?
         .join(".local/state/vapor/ml.sock");
+    let timeout = match cap {
+        "complete" | "decide" => 180,
+        _ => 60,
+    };
     tokio::time::timeout(
-        std::time::Duration::from_secs(60),
+        std::time::Duration::from_secs(timeout),
         ml_request(&socket, cap, body),
     )
     .await
@@ -449,6 +639,12 @@ mod tests {
         assert_eq!(snapshot.unanswered_owner_questions, 0);
         assert_eq!(
             call(&app, "/v1/forum/snapshot?host_id=foreign-host", None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(&app, "/v1/forum/search?q=hello&host_id=foreign-host", None)
                 .await
                 .0,
             StatusCode::NOT_FOUND

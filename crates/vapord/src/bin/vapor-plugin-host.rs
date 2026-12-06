@@ -65,6 +65,35 @@ fn main() -> Result<(), String> {
         RenderAction::Page { page, state } => {
             serde_json::to_value(engine.evaluate_page(&page, &state)?)
         }
+        RenderAction::SessionSlots { slots, rows } => {
+            use vapor_proto::{UiSlotId, ViewNode};
+            if rows.len() > 129
+                || slots.len() > UiSlotId::SESSION_SLOTS.len()
+                || slots
+                    .iter()
+                    .any(|s| !UiSlotId::SESSION_SLOTS.contains(&s.as_str()))
+            {
+                return Err("invalid session slot batch".into());
+            }
+            let mut projected = serde_json::Map::new();
+            for (id, entity) in rows {
+                let mut lenses = serde_json::Map::new();
+                for slot in &slots {
+                    if id.is_empty() && !slot.starts_with("composer.") {
+                        continue;
+                    }
+                    let node = engine.evaluate_slot(slot, &entity, ViewNode::DefaultSlot)?;
+                    if node != ViewNode::DefaultSlot {
+                        lenses.insert(
+                            slot.clone(),
+                            serde_json::to_value(node).map_err(|e| e.to_string())?,
+                        );
+                    }
+                }
+                projected.insert(id, lenses.into());
+            }
+            Ok(projected.into())
+        }
         RenderAction::Slots { slot, rows } => {
             if rows.len() > 128 {
                 return Err("slot batch too large".into());

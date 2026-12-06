@@ -8,7 +8,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 use vapor_app_core::{InputMode, WorkspaceTab};
-use vapor_proto::{ViewNode, ViewportClass};
+use vapor_proto::{UiSlotId as S, ViewNode, ViewportClass};
 
 const PANEL: Color = Color::Rgb(20, 20, 20);
 const INK: Color = Color::Rgb(242, 242, 240);
@@ -20,6 +20,98 @@ fn block(title: &str) -> Block<'_> {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::DarkGray))
         .style(Style::default().fg(INK).bg(PANEL))
+}
+
+fn slot<'a>(state: &'a TuiState, id: &str, name: &str) -> Option<&'a ViewNode> {
+    state.slots.get(id)?.get(name)
+}
+
+/// Readable terminal equivalents for the same declarative nodes used by Apple clients.
+fn caption(node: &ViewNode, default: &str) -> String {
+    match node {
+        ViewNode::DefaultSlot => default.into(),
+        ViewNode::BadgePill { label, .. } | ViewNode::ActionButton { label, .. } => label.clone(),
+        ViewNode::StatusBanner { message, .. } => message.clone(),
+        ViewNode::IconTile {
+            fallback_glyph,
+            child,
+            ..
+        } => [
+            fallback_glyph.clone(),
+            child
+                .as_deref()
+                .map(|n| caption(n, default))
+                .unwrap_or_default(),
+        ]
+        .join(" ")
+        .trim()
+        .to_owned(),
+        ViewNode::KeyValueCard { title, rows } => std::iter::once(title.clone())
+            .chain(rows.iter().map(|(k, v)| format!("{k} {v}")))
+            .collect::<Vec<_>>()
+            .join(" · "),
+        ViewNode::Stack { axis, children, .. } => children
+            .iter()
+            .map(|n| caption(n, default))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(if *axis == vapor_proto::StackAxis::Horizontal {
+                "  "
+            } else {
+                "
+"
+            }),
+        ViewNode::ThreadView { title, posts, .. } => std::iter::once(title.clone())
+            .chain(posts.iter().map(|p| format!("{}  {}", p.author, p.body)))
+            .collect::<Vec<_>>()
+            .join(
+                "
+",
+            ),
+        ViewNode::SectionList { sections } => sections
+            .iter()
+            .flat_map(|s| {
+                std::iter::once(s.title.as_str()).chain(s.items.iter().map(|r| r.title.as_str()))
+            })
+            .collect::<Vec<_>>()
+            .join(" · "),
+        ViewNode::Canvas2D { width, height, .. } => format!("▧ {width}×{height}"),
+    }
+}
+fn projected(state: &TuiState, id: &str, name: &str, default: &str) -> String {
+    slot(state, id, name).map_or_else(|| default.to_owned(), |n| caption(n, default))
+}
+
+pub(crate) fn menu_items(state: &TuiState) -> Vec<(String, String)> {
+    fn actions(node: &ViewNode, out: &mut Vec<(String, String)>) {
+        match node {
+            ViewNode::DefaultSlot => out.push(("session.rename".into(), "Rename session".into())),
+            ViewNode::ActionButton { id, label, .. }
+                if matches!(
+                    id.as_str(),
+                    "session.open" | "session.rename" | "composer.open"
+                ) =>
+            {
+                out.push((id.clone(), label.clone()))
+            }
+            ViewNode::Stack { children, .. } => {
+                for child in children {
+                    actions(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    let id = state.selected_task().map_or("", |t| t.id.as_str());
+    actions(
+        slot(state, id, S::SESSION_ROW_CONTEXT_MENU).unwrap_or(&ViewNode::DefaultSlot),
+        &mut out,
+    );
+    if out.is_empty() {
+        actions(&ViewNode::DefaultSlot, &mut out);
+    }
+    out
 }
 
 pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
@@ -49,18 +141,53 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
         InputMode::Normal => {}
         mode => {
             let width = area.width.saturating_sub(4).min(72);
-            let height = area.height.min(5);
+            let text = match mode {
+                InputMode::ContextMenu => menu_items(state)
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (_, label))| {
+                        format!(
+                            "{} {label}",
+                            if i == state.menu_selection {
+                                "›"
+                            } else {
+                                " "
+                            }
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(
+                        "
+",
+                    ),
+                InputMode::Composer => [
+                    projected(state, "", S::COMPOSER_CHIPS, ""),
+                    state.draft.clone(),
+                    projected(state, "", S::COMPOSER_TOOLS, ""),
+                ]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(
+                    "
+",
+                ),
+                _ => state.draft.clone(),
+            };
+            let height = area
+                .height
+                .min((text.lines().count().min(10) as u16 + 2).max(5));
             let rect = Rect::new(
                 area.x + (area.width - width) / 2,
                 area.y + (area.height - height) / 2,
                 width,
                 height,
             );
-            let (title, text) = match mode {
-                InputMode::Search => ("Search sessions", state.draft.as_str()),
-                InputMode::Composer => ("Dispatch prompt · Enter to send", state.draft.as_str()),
-                InputMode::Rename => ("Rename session · Enter to save", state.draft.as_str()),
-                InputMode::ContextMenu => ("Session actions", "Enter  Rename session"),
+            let title = match mode {
+                InputMode::Search => "Search sessions",
+                InputMode::Composer => "Dispatch prompt · F2 dictate · Enter send",
+                InputMode::Rename => "Rename session · Enter to save",
+                InputMode::ContextMenu => "Session actions",
                 InputMode::Normal => unreachable!(),
             };
             frame.render_widget(Clear, rect);
@@ -101,9 +228,7 @@ fn row_visual<'a>(
             _ => None,
         }
     }
-    state
-        .visuals
-        .get(&row.task.id)
+    slot(state, &row.task.id, S::SESSION_ROW_LEADING_VISUAL)
         .and_then(leading)
         .unwrap_or_else(|| {
             (
@@ -129,11 +254,21 @@ fn session_lines(state: &TuiState) -> (Vec<ListItem<'_>>, Option<usize>) {
             if row.selected {
                 selected = Some(lines.len());
             }
-            lines.push(ListItem::new(format!(
-                "{}  {}",
-                row_visual(state, row).0,
-                row.task.title
-            )));
+            let id = &row.task.id;
+            let parts = [
+                row_visual(state, row).0.to_owned(),
+                projected(state, id, S::SESSION_ROW_TITLE, &row.task.title),
+                projected(state, id, S::SESSION_ROW_BADGES, ""),
+                projected(state, id, S::SESSION_ROW_META, ""),
+                projected(state, id, S::SESSION_ROW_TRAILING_ACTIONS, ""),
+            ];
+            lines.push(ListItem::new(
+                parts
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("  "),
+            ));
         }
     }
     (lines, selected)
@@ -226,12 +361,17 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
         return;
     };
     let body = format!(
-        "{}\n{} · {}\n\n{}\n\n{}",
-        t.title,
+        "{}
+{} · {}
+
+{}
+
+{}",
+        projected(state, &t.id, S::SESSION_DETAIL_HEADER_VISUAL, &t.title),
         t.project,
         t.provider.as_str(),
-        t.headline,
-        t.prompt
+        projected(state, &t.id, S::SESSION_DETAIL_ATTENTION_CARD, &t.headline),
+        projected(state, &t.id, S::SESSION_DETAIL_BODY_CARDS, &t.prompt)
     );
     frame.render_widget(
         Paragraph::new(body)

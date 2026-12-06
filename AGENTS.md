@@ -55,3 +55,8 @@ Run the pinned `ra map` and `ra walk find-session` from this directory with
 `bunx --package https://github.com/vaportown/ra/releases/download/v0.4.1/hraness-ra-0.4.1.tgz ra`.
 The headless Rust test uses the normal key handler and renderer. It saves cell-grid SVG
 checkpoints for regular, compact, empty-search and recovery states in the walk directory.
+
+Replay terminal voice review and microphone recovery with the same pinned command and
+`ra walk dictate-prompt`. The recorder events are synthetic and require no microphone.
+
+Use the pinned `ra walk session-lens` to replay a custom badge, menu action and recovery after disabling the lens.

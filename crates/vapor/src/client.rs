@@ -1171,6 +1171,35 @@ impl VaporClient {
             .map_err(|e| format!("invalid tasks JSON from vapord: {e}"))
     }
 
+    pub async fn search(
+        &self,
+        query: &str,
+        project: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .ok_or("vapord daemon not configured")?;
+        let path = format!(
+            "/v1/forum/search?q={}&project={}",
+            encode_path_segment(query),
+            encode_path_segment(project.unwrap_or(""))
+        );
+        let response = http_request_async_with_auth(
+            ep,
+            "GET",
+            &path,
+            None,
+            self.bearer_token.as_deref(),
+            CONNECT_TIMEOUT,
+            Duration::from_secs(65),
+        )
+        .await?;
+        if response.status != 200 {
+            return Err(format!("Search returned HTTP {}", response.status));
+        }
+        serde_json::from_slice(&response.body).map_err(|e| e.to_string())
+    }
     pub async fn forum_page(
         &self,
         project: &str,
@@ -1185,17 +1214,20 @@ impl VaporClient {
         serde_json::from_slice(&body).map_err(|err| format!("Invalid Forum page: {err}"))
     }
 
-    pub async fn session_visuals(
+    pub async fn session_slots(
         &self,
         ids: &[String],
-    ) -> Result<BTreeMap<String, vapor_proto::ViewNode>, String> {
+    ) -> Result<BTreeMap<String, BTreeMap<String, vapor_proto::ViewNode>>, String> {
         let ep = self
             .endpoint
             .as_ref()
             .ok_or("vapord daemon not configured")?;
-        let body = serde_json::to_vec(ids).map_err(|e| e.to_string())?;
+        let body = serde_json::to_vec(
+            &serde_json::json!({"ids":ids,"slots":vapor_proto::UiSlotId::SESSION_SLOTS}),
+        )
+        .map_err(|e| e.to_string())?;
         let resp = self
-            .req_async(ep, "POST", "/v1/ui/session-visuals", Some(&body))
+            .req_async(ep, "POST", "/v1/ui/session-slots", Some(&body))
             .await?;
         if resp.status != 200 {
             return Err(format!("Session visuals returned HTTP {}", resp.status));

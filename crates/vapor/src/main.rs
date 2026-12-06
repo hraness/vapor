@@ -24,6 +24,10 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
+    Search {
+        query: String,
+        project: Option<String>,
+    },
     Help,
     Version,
     Tui {
@@ -146,6 +150,21 @@ where
             Some("rename") => parse_task_rename_args(iter),
             Some(flag) => Err(format!("unexpected argument `{flag}` for `vapor tasks`")),
         },
+        "search" => {
+            let query = iter
+                .next()
+                .filter(|q| !q.trim().is_empty())
+                .ok_or("usage: vapor search <query> [--project <name>]")?;
+            let project = match iter.next().as_deref() {
+                None => None,
+                Some("--project") => Some(iter.next().ok_or("missing project name")?),
+                Some(_) => return Err("usage: vapor search <query> [--project <name>]".into()),
+            };
+            if iter.next().is_some() {
+                return Err("usage: vapor search <query> [--project <name>]".into());
+            }
+            Ok(Command::Search { query, project })
+        }
         "doctor" => parse_doctor_args(iter),
         "login" => parse_login_args(iter),
         "logout" => {
@@ -841,6 +860,7 @@ USAGE:
       Write an editable copy of the built-in session namer into
       ~/.config/vapor/plugins/session-namer/. See docs/extensions.md.
   vapor rex status
+  vapor search <query> [--project <name>]
   vapor doctor [--json]
   vapor --help | --version
 
@@ -932,9 +952,9 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                         }
                     },
                     Some(TuiAction::LoadVisuals(ids)) => {
-                        state.visuals = handle
-                            .block_on(client.session_visuals(&ids))
-                            .unwrap_or_default();
+                        if let Ok(slots) = handle.block_on(client.session_slots(&ids)) {
+                            state.slots = slots;
+                        }
                     }
                     Some(TuiAction::LoadIcons(shas)) => {
                         for sha in shas {
@@ -1197,6 +1217,16 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
             if let Some(url) = &resp.claim_url {
                 println!("Claim URL: {url}");
             }
+            Ok(0)
+        }
+        Command::Search { query, project } => {
+            let response = VaporClient::from_env()?
+                .search(&query, project.as_deref())
+                .await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&response).map_err(|e| e.to_string())?
+            );
             Ok(0)
         }
         Command::PluginLs => {

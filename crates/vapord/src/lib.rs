@@ -10,6 +10,8 @@ pub mod state;
 pub mod sync;
 pub mod tasks;
 mod workspace_http;
+#[cfg(target_os = "macos")]
+pub use workspace_http::index_local_embeddings;
 
 pub use rex_client::{CliRexClient, RexClient, RexSpawnResult};
 pub use state::DaemonState;

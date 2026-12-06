@@ -760,6 +760,20 @@ impl UiSlotId {
     pub const COMPOSER_TOOLS: &'static str = "composer.tools";
     pub const WORKSPACE_PAGES: &'static str = "workspace.pages";
 
+    pub const SESSION_SLOTS: [&'static str; 11] = [
+        Self::SESSION_ROW_LEADING_VISUAL,
+        Self::SESSION_ROW_TITLE,
+        Self::SESSION_ROW_BADGES,
+        Self::SESSION_ROW_META,
+        Self::SESSION_ROW_TRAILING_ACTIONS,
+        Self::SESSION_ROW_CONTEXT_MENU,
+        Self::SESSION_DETAIL_HEADER_VISUAL,
+        Self::SESSION_DETAIL_ATTENTION_CARD,
+        Self::SESSION_DETAIL_BODY_CARDS,
+        Self::COMPOSER_CHIPS,
+        Self::COMPOSER_TOOLS,
+    ];
+
     #[must_use]
     pub fn new(id: impl Into<String>) -> Self {
         Self(id.into())
