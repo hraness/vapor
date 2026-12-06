@@ -3430,3 +3430,42 @@ async fn entity_facets_routes_project_account_and_immutable_forum_posts() {
     server.abort();
     std::fs::remove_dir_all(home).unwrap();
 }
+
+#[tokio::test]
+async fn history_is_scoped_to_the_addressed_host_and_rejects_partial_cursors() {
+    let dir = unique_temp_dir("history-http");
+    let state = DaemonState::new(RoutingPolicy::default(), Some(dir.join("pool.json")), None);
+    let (addr, server) = spawn_test_server(state).await;
+    let (status, body) = http_request(addr, "GET", "/v1/history/tasks?q=old&limit=1", None).await;
+    assert_eq!(status, 200, "{body}");
+    let page: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(page["tasks"], serde_json::json!([]));
+    assert!(page["next_cursor"].is_null());
+    for query in [
+        "limit=51",
+        "before_id=without-clock",
+        "before_updated_at=99",
+        "limit=1&limit=2",
+        "unexpected=1",
+    ] {
+        assert_eq!(
+            http_request(addr, "GET", &format!("/v1/history/tasks?{query}"), None)
+                .await
+                .0,
+            400,
+            "{query}"
+        );
+    }
+    assert_eq!(
+        http_request(
+            addr,
+            "GET",
+            "/v1/history/tasks?host_id=some-other-host",
+            None
+        )
+        .await
+        .0,
+        404
+    );
+    server.abort();
+}

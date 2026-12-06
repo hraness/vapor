@@ -507,7 +507,7 @@ async fn list_plugins(State(state): State<DaemonState>) -> Json<Vec<PluginInfo>>
 }
 
 async fn reload_plugins(State(state): State<DaemonState>) -> Json<Vec<PluginInfo>> {
-    let plugins = tokio::task::spawn_blocking(move || state.reload_plugins())
+    let plugins = crate::blocking::run(move || state.reload_plugins())
         .await
         .unwrap_or_default();
     Json(plugins)
