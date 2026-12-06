@@ -93,16 +93,36 @@ async fn task_history(
     .map(Json)
 }
 
+// Keep Tokio's blocking task and join/error machinery shared across the workspace routes.
+// Each caller supplies and recovers the same concrete result type at this private boundary.
+type StoredResult = Box<dyn std::any::Any + Send>;
+type StoredOperation = Box<dyn FnOnce(VaporStore) -> Result<StoredResult, String> + Send>;
+
 async fn stored<T: Send + 'static>(
     state: DaemonState,
     scope: &Scope,
     f: impl FnOnce(VaporStore) -> Result<T, String> + Send + 'static,
 ) -> Result<T, Error> {
-    if scope
-        .host_id
-        .as_deref()
-        .is_some_and(|id| id != state.host_id().0)
-    {
+    let value = stored_work(
+        state,
+        scope.host_id.as_deref(),
+        Box::new(move |db| f(db).map(|value| Box::new(value) as StoredResult)),
+    )
+    .await?;
+    value.downcast::<T>().map(|value| *value).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Workspace worker failed".into(),
+        )
+    })
+}
+
+async fn stored_work(
+    state: DaemonState,
+    host_id: Option<&str>,
+    f: StoredOperation,
+) -> Result<StoredResult, Error> {
+    if host_id.is_some_and(|id| id != state.host_id().0) {
         return Err((StatusCode::NOT_FOUND, "Unknown host".into()));
     }
     tokio::task::spawn_blocking(move || {
