@@ -76,3 +76,8 @@ opt-level = 3
 
 [profile.release.package.vapor-vt]
 opt-level = 3
+
+# The daemon dispatches I/O and stores local records. Keep its executable within the
+# installation budget as routes grow. CPU-bound routing and parsing stay tuned above.
+[profile.release.package.vapord]
+opt-level = "z"

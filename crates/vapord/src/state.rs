@@ -19,8 +19,8 @@ use vapor_proto::{
     AccountId, AccountReadiness, AccountRecord, AcquireLeaseRequest, AdoptSessionRequest,
     AttachTaskRequest, ClaimResetResponse, ClaimResetStatus, DispatchRequest, DispatchResponse,
     FocusTaskResponse, HandoffReceipt, HostId, ImportAccountsResponse, Lease, LeaseToken,
-    PluginActionRequest, PluginInfo, PoolEvent, PoolSnapshot, ProjectInfo, ProviderKind,
-    TaskOrigin, TaskRecord, TaskState,
+    NameTaskOutput, PluginActionRequest, PluginInfo, PoolEvent, PoolSnapshot, ProjectInfo,
+    ProviderKind, TaskOrigin, TaskRecord, TaskState,
 };
 
 use crate::plugins::{PluginRegistry, default_plugins_dir, parse_name_answer, task_env, wire_word};
@@ -305,6 +305,9 @@ struct NamingNote {
     /// Monotonic counter bumped on every manual pin/unpin so a slow unpin plugin cannot
     /// overwrite a pin or rename that arrived while it was running.
     rename_epoch: u64,
+    /// Most recent automatic evaluation, including a newer terminal-title signal.
+    auto_generation: u64,
+    art_generation: u64,
 }
 
 /// How a task last looked to plugins, to tell what changed.
@@ -829,15 +832,17 @@ impl DaemonState {
         if transitions.is_empty() {
             return;
         }
-        // A plugin that names tasks gets asked when a task appears and each time a turn
-        // ends; the built-in namer only has something new when the terminal title changes.
+        // Ask on creation and turn completion. Restoration and remote updates never schedule
+        // model work for another host's session.
         if transitions.iter().any(|t| matches!(*t, "created" | "idle"))
             && !task.title_pinned
-            && self
-                .inner
-                .plugins
-                .active_capability_plugin("name_task")
-                .is_some()
+            && task.host_id.as_ref().is_none_or(|id| id == self.host_id())
+            && (!task.prompt.trim().is_empty()
+                || self
+                    .inner
+                    .plugins
+                    .active_capability_plugin("name_task")
+                    .is_some())
         {
             let reason = if transitions.contains(&"created") {
                 "created"
@@ -929,7 +934,7 @@ impl DaemonState {
 
     /// The name the namer gives `task` now: a `name_task` plugin's answer, or the built-in
     /// namer's when there is no such plugin or it failed. `None` keeps the current name.
-    async fn propose_task_name(&self, task: &TaskRecord, reason: &str) -> Option<String> {
+    async fn propose_task_name(&self, task: &TaskRecord, reason: &str) -> NameTaskOutput {
         let signals = NameSignals {
             terminal_title: self.terminal_title_of(&task.id),
             prompt: task.prompt.clone(),
@@ -957,7 +962,12 @@ impl DaemonState {
                 .await
             {
                 Some(Ok((plugin, stdout))) => match parse_name_answer(&stdout) {
-                    Ok(answer) => return answer,
+                    Ok(title) => {
+                        return NameTaskOutput {
+                            title,
+                            ..Default::default()
+                        };
+                    }
                     Err(err) => {
                         let err = format!("plugin '{plugin}' gave an unusable name: {err}");
                         self.inner.plugins.record_failure(&plugin, &err);
@@ -972,14 +982,51 @@ impl DaemonState {
         }
         if let Ok(db) = self.vapor_store()
             && let Ok(context) = serde_json::to_value(request)
-            && let Ok(Ok(Some(answer))) =
-                tokio::task::spawn_blocking(move || crate::plugin_host::plugin_name(&db, context))
-                    .await
-            && answer.title.is_some()
         {
-            return answer.title;
+            let result = tokio::task::spawn_blocking(move || {
+                let mut answer = crate::plugin_host::plugin_name(&db, context)?.unwrap_or_default();
+                // The generator persists its own bytes before publishing metadata. For an
+                // existing plugin-supplied reference, accept only an available PNG.
+                if answer.use_local_icon
+                    || answer
+                        .facets
+                        .get("session-art")
+                        .and_then(|art| art["icon_sha256"].as_str())
+                        .is_some_and(|sha| {
+                            !db.get_blob(sha)
+                                .ok()
+                                .flatten()
+                                .is_some_and(|b| b.mime == "image/png")
+                        })
+                {
+                    answer.facets.remove("session-art");
+                }
+                Ok::<_, String>(answer)
+            })
+            .await;
+            if let Ok(Ok(mut answer)) = result {
+                if answer.use_local_title
+                    && !signals.prompt.trim().is_empty()
+                    && builtin_session_name(&signals).is_none()
+                    && (reason == "unpinned"
+                        || task.title.is_empty()
+                        || task.title == base_title(task))
+                {
+                    let socket = self.effective_home_dir().join(".local/state/vapor/ml.sock");
+                    if let Some(title) =
+                        crate::workspace_http::ml_title(&socket, &signals.prompt).await
+                    {
+                        answer.title = Some(title);
+                    }
+                }
+                answer.title = answer.title.or_else(|| builtin_session_name(&signals));
+                return answer;
+            }
         }
-        builtin_session_name(&signals)
+        NameTaskOutput {
+            title: builtin_session_name(&signals),
+            ..Default::default()
+        }
     }
 
     /// Renames a task to follow its work, unless a person pinned its name. At most one
@@ -1021,78 +1068,151 @@ impl DaemonState {
             return;
         }
 
-        let Some(title) = self.propose_task_name(&task, reason).await else {
-            return;
+        let epoch = {
+            let Ok(mut notes) = self.inner.runtime.naming.lock() else {
+                return;
+            };
+            let note = notes.entry(task_id.to_owned()).or_default();
+            note.auto_generation = note.auto_generation.wrapping_add(1);
+            (note.rename_epoch, note.auto_generation)
         };
-        let renamed = {
+        let answer = self.propose_task_name(&task, reason).await;
+        let (renamed, generate_art, title_changed) = {
             let Ok(mut store) = self.inner.tasks.write() else {
                 return;
             };
-            // The task may have been pinned, renamed or dismissed while the namer ran.
-            match store.get(task_id) {
-                Some(mut current) if !current.title_pinned && current.title != title => {
-                    current.title = title;
-                    current.updated_at_secs = Self::now_secs();
-                    store.upsert(current.clone());
-                    self.publish(PoolEvent::TaskUpdated(current.clone()));
-                    Some(current)
-                }
-                _ => None,
+            let Some(mut current) = store.get(task_id) else {
+                return;
+            };
+            let Ok(mut notes) = self.inner.runtime.naming.lock() else {
+                return;
+            };
+            let Some(note) = notes.get_mut(task_id) else {
+                return;
+            };
+            if current.title_pinned
+                || (note.rename_epoch, note.auto_generation) != epoch
+                || current.title != task.title
+            {
+                return;
             }
+            let changed_title = answer
+                .title
+                .as_ref()
+                .is_some_and(|title| title != &current.title);
+            let changed_facets = answer
+                .facets
+                .iter()
+                .any(|(key, value)| current.facets.get(key) != Some(value));
+            let owns_art = answer.facets.contains_key("session-art");
+            let generate_art = !owns_art
+                && (changed_title
+                    || (answer.use_local_icon && !current.facets.contains_key("session-art")));
+            if !changed_title && !changed_facets && !generate_art {
+                return;
+            }
+            if let Some(title) = answer.title {
+                current.title = title;
+            }
+            current.facets.extend(answer.facets);
+            current.updated_at_secs = Self::now_secs();
+            note.last_auto_rename = Some(Instant::now());
+            drop(notes);
+            if changed_title || changed_facets {
+                store.upsert(current.clone());
+                self.publish(PoolEvent::TaskUpdated(current.clone()));
+            }
+            (
+                current,
+                generate_art.then_some(answer.use_local_icon),
+                changed_title,
+            )
         };
-        let Some(renamed) = renamed else {
-            return;
-        };
-        if let Ok(mut naming) = self.inner.runtime.naming.lock() {
-            naming
-                .entry(task_id.to_string())
-                .or_default()
-                .last_auto_rename = Some(Instant::now());
-        }
-        self.after_rename(renamed).await;
+        self.after_rename(renamed, generate_art, title_changed)
+            .await;
     }
 
-    /// Persists a renamed task, relabels its Rex pane and tells subscribers.
-    async fn after_rename(&self, task: TaskRecord) {
+    /// Persists a renamed task, relabels its Rex pane and refreshes requested art.
+    async fn after_rename(
+        &self,
+        task: TaskRecord,
+        generate_art: Option<bool>,
+        title_changed: bool,
+    ) {
+        let generation = generate_art.map(|allow_model| {
+            let mut notes = self
+                .inner
+                .runtime
+                .naming
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let note = notes.entry(task.id.clone()).or_default();
+            note.art_generation = note.art_generation.wrapping_add(1);
+            (allow_model, note.art_generation)
+        });
         if let Err(err) = self.persist_tasks().await {
             eprintln!("vapord: failed to persist vapor.db after a rename: {err}");
         }
-        self.relabel_rex_block(&task);
-        let for_art = task;
-        let state = self.clone();
-        tokio::spawn(async move {
-            state.update_art(for_art).await;
-        });
+        if title_changed {
+            self.relabel_rex_block(&task);
+        }
+        if let Some((allow_model, generation)) = generation {
+            let state = self.clone();
+            tokio::spawn(async move {
+                state.update_art(task, allow_model, generation).await;
+            });
+        }
     }
 
-    async fn update_art(&self, task: TaskRecord) {
+    async fn update_art(&self, task: TaskRecord, allow_model: bool, generation: u64) {
         let Ok(db) = self.vapor_store() else { return };
         let seed = format!("{}:{}", task.project, task.title);
-        let art = if let Some(art) = crate::workspace_http::ml_icon(&db, &seed, &task.title).await {
+        let art = if allow_model
+            && let Some(art) = crate::workspace_http::ml_icon(
+                &self.effective_home_dir().join(".local/state/vapor/ml.sock"),
+                &seed,
+                &task.title,
+            )
+            .await
+        {
             art
         } else {
             let db = db.clone();
-            let Ok(Ok(art)) =
-                tokio::task::spawn_blocking(move || crate::plugin_host::procedural_icon(&db, seed))
-                    .await
+            let Ok(Ok(art)) = tokio::task::spawn_blocking(move || {
+                crate::plugin_host::generate_procedural_art(&db, seed)
+            })
+            .await
             else {
                 return;
             };
             art
         };
-        {
-            let Ok(mut tasks) = self.inner.tasks.write() else {
-                return;
-            };
-            let Some(mut current) = tasks.get(&task.id) else {
-                return;
-            };
-            if current.title != task.title || current.facets.get("session-art") == Some(&art) {
-                return;
+        let state = self.clone();
+        // Take the same cache-before-SQLite lock order used by persist_tasks/merge_remote_tasks.
+        // The generated bytes remain unreferenced until the task's update wins.
+        let committed = tokio::task::spawn_blocking(move || {
+            let mut tasks = state.inner.tasks.write().ok()?;
+            let mut current = tasks.get(&task.id)?;
+            let notes = state.inner.runtime.naming.lock().ok()?;
+            if notes.get(&task.id)?.art_generation != generation
+                || current.title != task.title
+                || current.project != task.project
+                || current.title_pinned != task.title_pinned
+                || current.facets.get("session-art") != task.facets.get("session-art")
+            {
+                return None;
             }
-            current.facets.insert("session-art".into(), art);
+            let facet = art.store(&db, current.facets.get("session-art")).ok()?;
+            current.facets.insert("session-art".into(), facet);
             tasks.upsert(current.clone());
-            self.publish(PoolEvent::TaskUpdated(current));
+            drop(notes);
+            drop(tasks);
+            state.publish(PoolEvent::TaskUpdated(current));
+            Some(())
+        })
+        .await;
+        if !matches!(committed, Ok(Some(()))) {
+            return;
         }
         if let Err(error) = self.persist_tasks().await {
             eprintln!("vapord: session art persistence failed: {error}");
@@ -1169,16 +1289,20 @@ impl DaemonState {
             note.rename_epoch = note.rename_epoch.wrapping_add(1);
             note.rename_epoch
         };
-        let title = match &pinned {
-            Some(title) => title.clone(),
+        let answer = match &pinned {
+            Some(title) => NameTaskOutput {
+                title: Some(title.clone()),
+                use_local_icon: true,
+                ..Default::default()
+            },
             None => {
                 let mut unpinned = task.clone();
                 unpinned.title_pinned = false;
-                self.propose_task_name(&unpinned, "unpinned")
-                    .await
-                    .unwrap_or_else(|| base_title(&task))
+                self.propose_task_name(&unpinned, "unpinned").await
             }
         };
+        let generate_art =
+            (!answer.facets.contains_key("session-art")).then_some(answer.use_local_icon);
         let renamed = {
             let mut store = self
                 .inner
@@ -1201,14 +1325,15 @@ impl DaemonState {
                     return Ok(Some(current));
                 }
             }
-            current.title = title;
+            current.title = answer.title.unwrap_or_else(|| base_title(&task));
+            current.facets.extend(answer.facets);
             current.title_pinned = pinned.is_some();
             current.updated_at_secs = Self::now_secs();
             store.upsert(current.clone());
             self.publish(PoolEvent::TaskUpdated(current.clone()));
             current
         };
-        self.after_rename(renamed.clone()).await;
+        self.after_rename(renamed.clone(), generate_art, true).await;
         Ok(Some(renamed))
     }
 
@@ -2802,6 +2927,75 @@ mod tests {
         // Started ten minutes ago, task silent for a day: somebody else's process.
         assert!(started_after_task(600, now - 86_400, now));
         assert!(!started_after_task(u64::MAX, 0, now));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn delayed_icon_preserves_a_newer_session_facet_without_storing_stale_bytes() {
+        use axum::{Json, Router, routing::post};
+        use base64::Engine;
+        use tokio::sync::Notify;
+        let root = std::path::Path::new("/tmp").join(format!("vapor-art-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let socket_dir = root.join(".local/state/vapor");
+        std::fs::create_dir_all(&socket_dir).unwrap();
+        let state = DaemonState::new(Default::default(), None, None).with_home_dir(root.clone());
+        let task:TaskRecord=serde_json::from_value(serde_json::json!({"id":"art","prompt":"fixture","title":"Example","provider":"codex","cwd":"project","project":"project","rex_session":"test","state":"working","headline":"Test","created_at_secs":1,"updated_at_secs":1})).unwrap();
+        state.inner.tasks.write().unwrap().upsert(task.clone());
+        state
+            .inner
+            .runtime
+            .naming
+            .lock()
+            .unwrap()
+            .entry(task.id.clone())
+            .or_default()
+            .art_generation = 1;
+        let started = Arc::new(Notify::new());
+        let resume = Arc::new(Notify::new());
+        let image =
+            vapor_app_core::generate_procedural_icon_png("stale fixture", None, 128).unwrap();
+        let result = serde_json::json!({"sha256":image.sha256,"width":128,"height":128,"generator":"delayed fixture","png_base64":base64::engine::general_purpose::STANDARD.encode(image.png_bytes)});
+        let (received, answered) = (started.clone(), resume.clone());
+        let service = Router::new().route(
+            "/v1/ml/icon",
+            post(move || async move {
+                received.notify_one();
+                answered.notified().await;
+                Json(result)
+            }),
+        );
+        let listener = tokio::net::UnixListener::bind(socket_dir.join("ml.sock")).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+        let pending_state = state.clone();
+        let original = task.clone();
+        let pending =
+            tokio::spawn(async move { pending_state.update_art(original, true, 1).await });
+        tokio::time::timeout(Duration::from_secs(5), started.notified())
+            .await
+            .unwrap();
+        let replacement = serde_json::json!({"fallback_glyph":"X","accent_hex":"#123456"});
+        let mut updated = task.clone();
+        updated
+            .facets
+            .insert("session-art".into(), replacement.clone());
+        state.inner.tasks.write().unwrap().upsert(updated);
+        resume.notify_one();
+        pending.await.unwrap();
+        assert_eq!(
+            state.get_task(&task.id).unwrap().facets["session-art"],
+            replacement
+        );
+        assert!(
+            state
+                .vapor_store()
+                .unwrap()
+                .get_blob(&image.sha256)
+                .unwrap()
+                .is_none()
+        );
+        server.abort();
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     fn unique_test_dir(label: &str) -> PathBuf {

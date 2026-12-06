@@ -298,7 +298,9 @@ mod exchange_tests {
     async fn official_and_paired_packages_are_verified_before_export() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../registry");
         let index_bytes = std::fs::read(root.join("index.json")).unwrap();
-        let entry = parse_index(&index_bytes).unwrap().packages.remove(0);
+        let mut releases = parse_index(&index_bytes).unwrap().packages;
+        let release_count = releases.len();
+        let entry = releases.remove(0);
         let files = root.join("blobs");
         let app = Router::new()
             .route(
@@ -337,7 +339,7 @@ mod exchange_tests {
             }),
         };
         let list = exchange(&client, job("list", None)).await.unwrap();
-        assert_eq!(list["packages"].as_array().unwrap().len(), 2);
+        assert_eq!(list["packages"].as_array().unwrap().len(), release_count);
         let preview = exchange(&client, job("preview", None)).await.unwrap();
         let token = preview["approval_token"].as_str().unwrap().to_owned();
         assert_eq!(

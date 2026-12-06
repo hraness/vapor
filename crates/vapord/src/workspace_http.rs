@@ -604,8 +604,61 @@ async fn local_ml(cap: &str, body: Bytes) -> Result<Response, StatusCode> {
     .map_err(|_| StatusCode::GATEWAY_TIMEOUT)?
 }
 
+/// Resolve an authorized nameTask model request over the device's local ML socket.
 #[cfg(unix)]
-pub(crate) async fn ml_icon(db: &VaporStore, seed: &str, title: &str) -> Option<serde_json::Value> {
+pub(crate) async fn ml_title(socket: &std::path::Path, prompt: &str) -> Option<String> {
+    static TITLE_CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let _permit = tokio::time::timeout(std::time::Duration::from_secs(1), TITLE_CAPACITY.acquire())
+        .await
+        .ok()?
+        .ok()?;
+    let request = serde_json::json!({
+        "system_prompt": "Write one concise descriptive title for this programming session. Return only the title, in the language of the request.",
+        "prompt": prompt.chars().take(1024).collect::<String>(),
+        "max_tokens": 22,
+        "temperature": 0.1
+    });
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(12),
+        ml_request(
+            socket,
+            "complete",
+            serde_json::to_vec(&request).ok()?.into(),
+        ),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let bytes = axum::body::to_bytes(response.into_body(), 16 * 1024)
+        .await
+        .ok()?;
+    let reply: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let title = reply.get("text")?.as_str()?.trim().trim_matches('"');
+    if title.chars().any(char::is_control) {
+        return None;
+    }
+    vapor_core::tidy_title(title)
+}
+
+#[cfg(not(unix))]
+pub(crate) async fn ml_title(_: &std::path::Path, _: &str) -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
+pub(crate) async fn ml_icon(
+    socket: &std::path::Path,
+    seed: &str,
+    title: &str,
+) -> Option<crate::plugin_host::GeneratedArt> {
+    static IMAGE_CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let _permit = tokio::time::timeout(std::time::Duration::from_secs(1), IMAGE_CAPACITY.acquire())
+        .await
+        .ok()?
+        .ok()?;
     use base64::Engine;
     use sha2::{Digest, Sha256};
     #[derive(Deserialize)]
@@ -618,9 +671,13 @@ pub(crate) async fn ml_icon(db: &VaporStore, seed: &str, title: &str) -> Option<
     }
     let request =
         serde_json::json!({"seed_key":seed,"prompt":title,"provider_slot":0,"size_px":128});
-    let response = local_ml("icon", serde_json::to_vec(&request).ok()?.into())
-        .await
-        .ok()?;
+    let response = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        ml_request(socket, "icon", serde_json::to_vec(&request).ok()?.into()),
+    )
+    .await
+    .ok()?
+    .ok()?;
     if !response.status().is_success() {
         return None;
     }
@@ -639,20 +696,18 @@ pub(crate) async fn ml_icon(db: &VaporStore, seed: &str, title: &str) -> Option<
     {
         return None;
     }
-    let db = db.clone();
-    let sha = tokio::task::spawn_blocking(move || {
-        db.put_blob("image/png", &data, DaemonState::now_secs())
+    Some(crate::plugin_host::GeneratedArt {
+        data,
+        facet: serde_json::json!({"icon_sha256":icon.sha256,"generator":icon.generator,"fallback_glyph":"◆","accent_hex":"#e85d2a"}),
     })
-    .await
-    .ok()?
-    .ok()?;
-    Some(
-        serde_json::json!({"icon_sha256":sha, "generator":icon.generator, "fallback_glyph":"◆","accent_hex":"#e85d2a"}),
-    )
 }
 
 #[cfg(not(unix))]
-pub(crate) async fn ml_icon(_: &VaporStore, _: &str, _: &str) -> Option<serde_json::Value> {
+pub(crate) async fn ml_icon(
+    _: &std::path::Path,
+    _: &str,
+    _: &str,
+) -> Option<crate::plugin_host::GeneratedArt> {
     None
 }
 
@@ -825,6 +880,46 @@ mod tests {
         let (status, bytes) = call(&app, &format!("/v1/blobs/{sha}"), None).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(bytes, blob.as_slice());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_namer_uses_bounded_device_completion() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let path = std::env::temp_dir().join(format!("vapor-title-{}.sock", std::process::id()));
+        let listener = tokio::net::UnixListener::bind(&path).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut request = vec![];
+            let mut buf = [0; 512];
+            while !request.ends_with(b"}") {
+                let n = conn.read(&mut buf).await.unwrap();
+                assert!(n > 0 && request.len() < 4096);
+                request.extend_from_slice(&buf[..n]);
+            }
+            let wire = String::from_utf8(request).unwrap();
+            let (header, body) = wire.split_once("\r\n\r\n").unwrap();
+            assert!(header.starts_with("POST /v1/ml/complete HTTP/1.1"));
+            let body: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(body["max_tokens"], 22);
+            assert_eq!(body["prompt"].as_str().unwrap().chars().count(), 1024);
+            let result = r#"{"text":"Repair the importer","model_id":"fixture"}"#;
+            conn.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{result}",
+                    result.len()
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+        assert_eq!(
+            ml_title(&path, &"x".repeat(2000)).await.as_deref(),
+            Some("Repair the importer")
+        );
+        server.await.unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[cfg(unix)]

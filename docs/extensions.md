@@ -135,6 +135,18 @@ A namer in four lines:
 
 `GET /v1/plugins` lists plugins and built-ins (`builtin`, `enabled`, `last_error`, `last_run_secs`). `POST /v1/plugins/reload` rereads the folder. `POST /v1/plugins/{name}/test` runs one with a sample event. These three are local only: they are not reachable through Cloud Relay.
 
+A lens granted `session.detail.footer` can add a summary beneath the selected session.
+A lens granted `composer.text_transforms` can offer `ActionButton` nodes with IDs
+`composer.trim`, `composer.quote`, or `composer.bullets`. Select an action to edit the draft
+in place. The terminal shows its F3, F4, or F5 shortcut alongside the supplied label.
+The host edits the text locally. Sending still requires the ordinary composer action.
+
+A page can return `{kind:"isolated_web_surface", title, html, height_pt}` after the device
+grants both its page or slot and the additional `web.surface` UI permission. The runtime
+binds the document to its actual publisher. Titles accept up to 160 UTF-8 bytes and HTML
+up to 32 KiB. Heights range from 64 to 600 points. Apple clients serve the document from
+an ephemeral custom scheme with network access disabled. The terminal displays its title.
+
 ### Account, project and Forum post facets
 
 Daemon snapshots expose an optional `facets` map on accounts, projects and Forum posts. Read one entry with
@@ -162,3 +174,5 @@ vapor plugin registry install <id> <version> <sha256> <approval-token> --approve
 The preview shows the requested capabilities and the permissions the package would gain on this device. An installation uses the token from that preview. A changed local grant or installed revision requires a fresh preview. The official index is published at `https://registry.vapor.town/index.json`. Clients verify the digest, signed source, declared permissions and pinned first-party publisher before installation.
 
 When account sync is enabled, other devices can discover a signed package as an offer. Each device approves its own copy. A paired client can obtain the original verified bytes from its selected host at `GET /v1/registry/blobs/<sha256>.vpkg`. That endpoint returns the publisher, SHA-256, byte count and Base64-encoded package data. The public registry serves immutable package files directly.
+
+The published package also has a detached signature at `blobs/<sha256>.vpkg.minisig`. Pin `registry/publisher.minisign.pub` from the verified Vapor release source and run `minisign -V -H -p publisher.minisign.pub -m <sha256>.vpkg` with both files in the same directory.

@@ -7,6 +7,7 @@ pub mod bindings;
 pub mod builtin_plugins;
 pub mod ffi;
 pub mod icons;
+mod presentation_limits;
 pub mod presenter;
 pub mod ts_runtime;
 pub mod ts_strip;

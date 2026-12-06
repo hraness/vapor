@@ -112,6 +112,8 @@ export default definePlugin({
     const art = Vapor.iconMeta(seed);
     return {
       title,
+      use_local_title: Boolean(ctx.signals?.prompt?.trim()),
+      use_local_icon: true,
       facets: {
         "session-art": {
           icon_sha256: art.icon_sha256,

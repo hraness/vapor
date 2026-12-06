@@ -1,6 +1,7 @@
 //! State-of-the-art hybrid Ratatui + `tiny-skia` Kitty Graphics Protocol TUI for Vapor.
 
 pub mod app;
+pub(crate) mod canvas;
 mod dictation;
 pub mod graphics;
 pub mod ui;

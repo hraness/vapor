@@ -1,6 +1,8 @@
 //! Canonical wire and domain types shared across Vapor crates (`vapor-core`,
 //! `vapor-providers`, `vapord`, `vapor`, and `vapor-sim`).
 
+pub mod surface;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -684,6 +686,12 @@ pub fn valid_workspace_page_id(id: &str) -> bool {
 /// Structured output accepted from a `name_task` capability plugin or embedded TS plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NameTaskOutput {
+    /// Requests a local text model title when the invoking device grants llm.local.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_local_title: bool,
+    /// Requests a stored 128px icon from the device's image.icon provider.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub use_local_icon: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -702,7 +710,7 @@ impl ViewportClass {
     /// Classifies logical point width (`< 620pt` -> `Compact`, `>= 620pt` -> `Regular`).
     #[must_use]
     pub fn from_width_pt(width_pt: f32) -> Self {
-        if width_pt < 620.0 {
+        if width_pt < f32::from(surface::REGULAR_MIN_POINTS) {
             Self::Compact
         } else {
             Self::Regular
@@ -712,7 +720,7 @@ impl ViewportClass {
     /// Classifies terminal column width (`< 100 cols` -> `Compact`, `>= 100 cols` -> `Regular`).
     #[must_use]
     pub const fn from_terminal_cols(cols: u16) -> Self {
-        if cols < 100 {
+        if cols < surface::REGULAR_MIN_COLUMNS {
             Self::Compact
         } else {
             Self::Regular
@@ -739,22 +747,23 @@ impl ThemeTokens {
     #[must_use]
     pub fn obsidian_swiss_grid() -> Self {
         Self {
-            panel_hex: "#141414".to_string(),
-            footer_hex: "#101010".to_string(),
-            field_hex: "#1c1c1c".to_string(),
-            menu_hex: "#1b1b1b".to_string(),
-            paper_white_hex: "#f2f2f0".to_string(),
-            muted_ink_hex: "#8c8c88".to_string(),
-            hairline_hex: "#262626".to_string(),
-            accent_hex: "#e85d2a".to_string(),
+            panel_hex: surface::PANEL.hex.into(),
+            footer_hex: surface::FOOTER.hex.into(),
+            field_hex: surface::FIELD.hex.into(),
+            menu_hex: surface::MENU.hex.into(),
+            paper_white_hex: surface::PAPER.hex.into(),
+            muted_ink_hex: surface::MUTED.hex.into(),
+            hairline_hex: surface::HAIRLINE.hex.into(),
+            accent_hex: surface::ACCENT.hex.into(),
             provider_hexes: [
-                "#e85d2a".to_string(), // Slot 0: Claude warm ember (OKLCH)
-                "#3db89a".to_string(), // Slot 1: Codex jade (OKLCH)
-                "#8b7cf6".to_string(), // Slot 2: Antigravity iris (OKLCH)
-                "#e0a63a".to_string(), // Slot 3: Ochre
-                "#5299e5".to_string(), // Slot 4: Cobalt
-                "#e0668c".to_string(), // Slot 5: Rose
-            ],
+                surface::CLAUDE,
+                surface::CODEX,
+                surface::ANTIGRAVITY,
+                surface::PROVIDER_4,
+                surface::PROVIDER_5,
+                surface::PROVIDER_6,
+            ]
+            .map(|color| color.hex.into()),
         }
     }
 }
@@ -771,33 +780,6 @@ impl Default for ThemeTokens {
 pub struct UiSlotId(pub String);
 
 impl UiSlotId {
-    pub const SESSION_ROW_LEADING_VISUAL: &'static str = "session.row.leading_visual";
-    pub const SESSION_ROW_TITLE: &'static str = "session.row.title";
-    pub const SESSION_ROW_BADGES: &'static str = "session.row.badges";
-    pub const SESSION_ROW_META: &'static str = "session.row.meta";
-    pub const SESSION_ROW_TRAILING_ACTIONS: &'static str = "session.row.trailing_actions";
-    pub const SESSION_ROW_CONTEXT_MENU: &'static str = "session.row.context_menu";
-    pub const SESSION_DETAIL_HEADER_VISUAL: &'static str = "session.detail.header_visual";
-    pub const SESSION_DETAIL_ATTENTION_CARD: &'static str = "session.detail.attention_card";
-    pub const SESSION_DETAIL_BODY_CARDS: &'static str = "session.detail.body_cards";
-    pub const COMPOSER_CHIPS: &'static str = "composer.chips";
-    pub const COMPOSER_TOOLS: &'static str = "composer.tools";
-    pub const WORKSPACE_PAGES: &'static str = "workspace.pages";
-
-    pub const SESSION_SLOTS: [&'static str; 11] = [
-        Self::SESSION_ROW_LEADING_VISUAL,
-        Self::SESSION_ROW_TITLE,
-        Self::SESSION_ROW_BADGES,
-        Self::SESSION_ROW_META,
-        Self::SESSION_ROW_TRAILING_ACTIONS,
-        Self::SESSION_ROW_CONTEXT_MENU,
-        Self::SESSION_DETAIL_HEADER_VISUAL,
-        Self::SESSION_DETAIL_ATTENTION_CARD,
-        Self::SESSION_DETAIL_BODY_CARDS,
-        Self::COMPOSER_CHIPS,
-        Self::COMPOSER_TOOLS,
-    ];
-
     #[must_use]
     pub fn new(id: impl Into<String>) -> Self {
         Self(id.into())
@@ -953,6 +935,13 @@ pub enum ViewNode {
         shortcut: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         accent_hex: Option<String>,
+    },
+    IsolatedWebSurface {
+        #[serde(default)]
+        plugin_id: String,
+        title: String,
+        html: String,
+        height_pt: u16,
     },
     Canvas2D {
         width: u32,
@@ -1879,7 +1868,7 @@ mod tests {
         let node = ViewNode::IconTile {
             icon_sha256: Some("abc".to_string()),
             fallback_glyph: "󰚩".to_string(),
-            accent_hex: "#e85d2a".to_string(),
+            accent_hex: surface::ACCENT.hex.into(),
             size_pt: 18,
             child: Some(Box::new(ViewNode::DefaultSlot)),
         };
