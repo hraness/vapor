@@ -52,10 +52,19 @@ fn claude_reset_cache() -> &'static Mutex<HashMap<String, CachedClaudeResetCheck
 }
 
 /// Clears any cached `vapor-browser` reset-offer verification for `account_id`
-/// (e.g. immediately after a claim attempt or browser sign-in).
+/// (e.g. immediately after a claim attempt, browser sign-in, or account removal).
 pub fn invalidate_claude_reset_cache(account_id: &str) {
     if let Ok(mut guard) = claude_reset_cache().lock() {
         guard.remove(account_id);
+    }
+}
+
+/// Clears cached negative (`offer_ready == false`) verification results so an explicit
+/// user-initiated `POST /v1/probe` immediately re-checks `claude.ai/settings/usage`
+/// (for example, right after signing in via `Connect claude.ai…`).
+pub fn invalidate_negative_claude_reset_caches() {
+    if let Ok(mut guard) = claude_reset_cache().lock() {
+        guard.retain(|_, entry| entry.offer_ready);
     }
 }
 

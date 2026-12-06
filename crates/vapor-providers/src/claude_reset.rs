@@ -108,6 +108,8 @@ pub struct PageObservation {
     #[serde(default)]
     pub is_login_page: bool,
     #[serde(default)]
+    pub is_challenge_page: bool,
+    #[serde(default)]
     pub candidates: Vec<CandidateControl>,
     #[serde(default)]
     pub page_text_sample: Option<String>,
@@ -185,6 +187,12 @@ pub fn decide_action(
     observation: &PageObservation,
     expected_email: Option<&str>,
 ) -> InspectionDecision {
+    if observation.is_challenge_page {
+        return InspectionDecision::NotClaimed {
+            reason: "Claude requires browser verification in Vapor Browser".to_string(),
+        };
+    }
+
     if observation.is_login_page {
         return InspectionDecision::NotClaimed {
             reason: "Claude session requires sign-in".to_string(),
@@ -217,6 +225,17 @@ pub fn decide_action(
             if !observation.hydrated {
                 InspectionDecision::NotClaimed {
                     reason: "Claude usage page did not finish loading".to_string(),
+                }
+            } else if !observation
+                .url
+                .to_ascii_lowercase()
+                .contains("/settings/usage")
+            {
+                InspectionDecision::NotClaimed {
+                    reason: format!(
+                        "Claude redirected away from /settings/usage ({})",
+                        observation.url
+                    ),
                 }
             } else {
                 InspectionDecision::NotOffered {
@@ -274,6 +293,15 @@ pub const USAGE_PAGE_INSPECTION_JS: &str = r#"(() => {
     pathname.startsWith('/auth');
   const isLoginPage = isLoginPath || hasPasswordOrEmailLogin;
 
+  const lowerTitle = (document.title || '').toLowerCase();
+  const lowerBody = bodyText.toLowerCase();
+  const isChallengePage =
+    Boolean(document.querySelector('#challenge-running, #cf-challenge-running, iframe[src*="challenges.cloudflare.com"]')) ||
+    lowerTitle.includes('just a moment') ||
+    lowerTitle.includes('attention required') ||
+    lowerBody.includes('verify you are human') ||
+    lowerBody.includes('checking if the site connection is secure');
+
   let signedInEmail = null;
   const emailRegex = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
   const emailsFound = new Set();
@@ -312,6 +340,7 @@ pub const USAGE_PAGE_INSPECTION_JS: &str = r#"(() => {
     hydrated,
     signedInEmail,
     isLoginPage,
+    isChallengePage,
     candidates,
     pageTextSample: bodyText.slice(0, 240)
   });
@@ -608,7 +637,10 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
 
 fn is_sign_in_reason(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();
-    lower.contains("sign-in") || lower.contains("sign in") || lower.contains("login")
+    lower.contains("sign-in")
+        || lower.contains("sign in")
+        || lower.contains("login")
+        || lower.contains("verification")
 }
 
 fn poll_for_decision<T: BrowserTransport>(
@@ -633,7 +665,7 @@ fn poll_for_decision<T: BrowserTransport>(
             match decision {
                 InspectionDecision::Click { .. } => return decision,
                 InspectionDecision::NotClaimed { ref reason } => {
-                    if obs.is_login_page && obs.hydrated {
+                    if (obs.is_login_page || obs.is_challenge_page) && obs.hydrated {
                         return decision;
                     }
                     if reason.starts_with("Signed-in account")
@@ -1229,6 +1261,7 @@ mod tests {
             hydrated: true,
             signed_in_email: Some("alice@example.com".to_string()),
             is_login_page: false,
+            is_challenge_page: false,
             candidates: vec![
                 CandidateControl {
                     text: "Upgrade plan".to_string(),
@@ -1271,6 +1304,22 @@ mod tests {
         assert!(matches!(
             decide_action(&offer_obs, Some("bob@example.com")),
             InspectionDecision::NotClaimed { .. }
+        ));
+
+        // Cloudflare / anti-bot challenge must never be misclassified as NotOffered.
+        let mut challenge_obs = obs.clone();
+        challenge_obs.is_challenge_page = true;
+        assert!(matches!(
+            decide_action(&challenge_obs, None),
+            InspectionDecision::NotClaimed { ref reason } if reason.contains("verification")
+        ));
+
+        // Unexpected redirect away from /settings/usage must not be misclassified as NotOffered.
+        let mut redirect_obs = obs.clone();
+        redirect_obs.url = "https://claude.ai/onboarding".to_string();
+        assert!(matches!(
+            decide_action(&redirect_obs, None),
+            InspectionDecision::NotClaimed { ref reason } if reason.contains("redirected away")
         ));
     }
 

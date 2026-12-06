@@ -2145,6 +2145,7 @@ impl DaemonState {
                 .map_err(RemoveAccountStateError::Ledger)?
         };
 
+        crate::probe::invalidate_claude_reset_cache(&account_id.0);
         self.persist().await.map_err(RemoveAccountStateError::Io)?;
         let snapshot = self.snapshot().await;
         self.emit_event(PoolEvent::Snapshot(snapshot));
