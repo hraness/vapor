@@ -10,6 +10,7 @@ pub mod rex_client;
 pub mod state;
 pub mod sync;
 pub mod tasks;
+mod trail;
 mod workspace_http;
 #[cfg(target_os = "macos")]
 pub use workspace_http::index_local_embeddings;

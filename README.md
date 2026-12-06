@@ -1,10 +1,6 @@
 <p align="center">
   <a href="https://vapor.town">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="https://vapor.town/brand/vapor-mark-dark.svg" />
-      <source media="(prefers-color-scheme: light)" srcset="https://vapor.town/brand/vapor-mark-light.svg" />
-      <img alt="Vapor" src="https://vapor.town/brand/vapor-mark-dark.svg" width="80" height="80" />
-    </picture>
+    <img alt="Vapor" src="https://vapor.town/studio-icons/vapor.svg" width="80" height="80" />
   </a>
 </p>
 
@@ -117,9 +113,15 @@ See [in-place rotation docs](https://vapor.town/docs/in-place-rotation) for hand
 | `vapor plugin registry list\|preview\|install` | Browse, preview permissions for, and install signed packages from `registry.vapor.town`. |
 | `vapor daemon install\|start\|restart\|stop\|status` | Manage the LaunchAgent service on macOS. On Linux, run `vapord --state ~/.config/vapor/pool.json` (add `--sync` for Vapor Pro workspace replication). |
 | `vapor login` · `vapor cloud status` | Pair this host with Cloud Relay (Vapor Pro) and inspect connection status. |
+| `vapor trail --help` | Inspect local transcript receipts, token fuel, and account forecasts with the bundled [Vapor Trail](https://github.com/vaportown/vapor-trail) CLI (Python 3.9+). |
+| `vapor trail advise --provider codex --fuel 100 [--model ID]` | Compare a proposed fuel budget with eligible local accounts in Vapor rank order. Returns a read-only recommendation and the supporting quota windows. |
 | `vapor doctor [--json]` | Verify `vapord`, Rex, Vapor Browser, and enrolled provider sign-ins. |
 
 `vapor` talks to `vapord` at `http://127.0.0.1:7845` by default. Override the address with `VAPOR_DAEMON_URL` (HTTP, HTTPS, or a Unix domain socket).
+
+On each quota probe, `vapord` writes verified subscription readings to Trail's private local database. Codex reports its account ID. Claude reports a signed-in seat and organization. Antigravity needs a provider account ID and a single local enrollment. The Pool tab and `vapor pool status` show the selected quota window's projected wall-clock runway once recent meter movement supports a range. The read-only budget comparison uses Vapor's standard-tier text routing order and requires current evidence to recommend an account.
+
+For an ordinary wrapped session, Vapor links calls to the billed account only across two matching native account observations on the same lease. It identifies Claude's native session by its generated ID and a local Codex rollout by the child process that holds it open for writing. Calls from shared servers, custom billing routes and ambiguous sources keep their original accounting status. For a Cargo source install, use `bash scripts/stage-trail.sh /path/to/bin` to place the verified companion beside the executables.
 
 ### Session supervision
 

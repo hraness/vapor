@@ -108,6 +108,8 @@ pub struct PageObservation {
     #[serde(default)]
     pub is_login_page: bool,
     #[serde(default)]
+    pub is_challenge_page: bool,
+    #[serde(default)]
     pub candidates: Vec<CandidateControl>,
     #[serde(default)]
     pub page_text_sample: Option<String>,
@@ -185,6 +187,12 @@ pub fn decide_action(
     observation: &PageObservation,
     expected_email: Option<&str>,
 ) -> InspectionDecision {
+    if observation.is_challenge_page {
+        return InspectionDecision::NotClaimed {
+            reason: "Claude requires browser verification in Vapor Browser".to_string(),
+        };
+    }
+
     if observation.is_login_page {
         return InspectionDecision::NotClaimed {
             reason: "Claude session requires sign-in".to_string(),
@@ -217,6 +225,17 @@ pub fn decide_action(
             if !observation.hydrated {
                 InspectionDecision::NotClaimed {
                     reason: "Claude usage page did not finish loading".to_string(),
+                }
+            } else if !observation
+                .url
+                .to_ascii_lowercase()
+                .contains("/settings/usage")
+            {
+                InspectionDecision::NotClaimed {
+                    reason: format!(
+                        "Claude redirected away from /settings/usage ({})",
+                        observation.url
+                    ),
                 }
             } else {
                 InspectionDecision::NotOffered {
@@ -274,6 +293,15 @@ pub const USAGE_PAGE_INSPECTION_JS: &str = r#"(() => {
     pathname.startsWith('/auth');
   const isLoginPage = isLoginPath || hasPasswordOrEmailLogin;
 
+  const lowerTitle = (document.title || '').toLowerCase();
+  const lowerBody = bodyText.toLowerCase();
+  const isChallengePage =
+    Boolean(document.querySelector('#challenge-running, #cf-challenge-running, iframe[src*="challenges.cloudflare.com"]')) ||
+    lowerTitle.includes('just a moment') ||
+    lowerTitle.includes('attention required') ||
+    lowerBody.includes('verify you are human') ||
+    lowerBody.includes('checking if the site connection is secure');
+
   let signedInEmail = null;
   const emailRegex = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
   const emailsFound = new Set();
@@ -312,6 +340,7 @@ pub const USAGE_PAGE_INSPECTION_JS: &str = r#"(() => {
     hydrated,
     signedInEmail,
     isLoginPage,
+    isChallengePage,
     candidates,
     pageTextSample: bodyText.slice(0, 240)
   });
@@ -397,7 +426,7 @@ fn check_claude_reset_with_transport<T: BrowserTransport>(
     expected_email: Option<&str>,
     timeout: Duration,
 ) -> ClaudeResetCheckOutcome {
-    let deadline = Instant::now() + timeout;
+    let deadline = client.now() + timeout;
 
     let profiles = match client.list_connected_profiles(deadline) {
         Ok(p) => p,
@@ -461,7 +490,7 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
     observed_at_secs: u64,
     timeout: Duration,
 ) -> ClaudeResetClaimOutcome {
-    let deadline = Instant::now() + timeout;
+    let deadline = client.now() + timeout;
     let claim_url = Some(DEFAULT_CLAUDE_USAGE_URL.to_string());
 
     let _lock = match JournalLockGuard::acquire(journal_path, deadline) {
@@ -580,10 +609,10 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
     }
 
     // Handle optional confirmation modal if one appears.
-    let confirm_deadline = deadline.min(Instant::now() + CONFIRM_WAIT);
-    while Instant::now() < confirm_deadline {
-        let remaining = confirm_deadline.saturating_duration_since(Instant::now());
-        thread::sleep(CONFIRM_POLL.min(remaining));
+    let confirm_deadline = deadline.min(client.now() + CONFIRM_WAIT);
+    while client.now() < confirm_deadline {
+        let remaining = confirm_deadline.saturating_duration_since(client.now());
+        client.sleep(CONFIRM_POLL.min(remaining));
         if let Ok(val) = client.eval_js(&tab_id, CONFIRM_DIALOG_INSPECTION_JS, confirm_deadline)
             && let Some(raw) = val.as_str()
             && let Ok(candidates) = serde_json::from_str::<Vec<CandidateControl>>(raw)
@@ -594,9 +623,9 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
         }
     }
 
-    let flush_wait = POST_CLICK_FLUSH.min(deadline.saturating_duration_since(Instant::now()));
+    let flush_wait = POST_CLICK_FLUSH.min(deadline.saturating_duration_since(client.now()));
     if !flush_wait.is_zero() {
-        thread::sleep(flush_wait);
+        client.sleep(flush_wait);
     }
 
     ClaudeResetClaimOutcome {
@@ -608,7 +637,10 @@ fn claim_claude_reset_with_transport<T: BrowserTransport>(
 
 fn is_sign_in_reason(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();
-    lower.contains("sign-in") || lower.contains("sign in") || lower.contains("login")
+    lower.contains("sign-in")
+        || lower.contains("sign in")
+        || lower.contains("login")
+        || lower.contains("verification")
 }
 
 fn poll_for_decision<T: BrowserTransport>(
@@ -622,7 +654,7 @@ fn poll_for_decision<T: BrowserTransport>(
         reason: "Timed out waiting for Claude usage page".to_string(),
     };
 
-    while Instant::now() < deadline {
+    while client.now() < deadline {
         if let Ok(val) = client.eval_js(tab_id, USAGE_PAGE_INSPECTION_JS, deadline)
             && let Some(raw) = val.as_str()
             && let Ok(obs) = serde_json::from_str::<PageObservation>(raw)
@@ -633,7 +665,7 @@ fn poll_for_decision<T: BrowserTransport>(
             match decision {
                 InspectionDecision::Click { .. } => return decision,
                 InspectionDecision::NotClaimed { ref reason } => {
-                    if obs.is_login_page && obs.hydrated {
+                    if (obs.is_login_page || obs.is_challenge_page) && obs.hydrated {
                         return decision;
                     }
                     if reason.starts_with("Signed-in account")
@@ -644,8 +676,8 @@ fn poll_for_decision<T: BrowserTransport>(
                 }
                 InspectionDecision::NotOffered { .. } => {
                     if obs.hydrated {
-                        let start = *first_hydrated_at.get_or_insert_with(Instant::now);
-                        if start.elapsed() >= SETTLED_GRACE {
+                        let start = *first_hydrated_at.get_or_insert_with(|| client.now());
+                        if client.now().saturating_duration_since(start) >= SETTLED_GRACE {
                             return decision;
                         }
                     }
@@ -653,17 +685,24 @@ fn poll_for_decision<T: BrowserTransport>(
             }
         }
 
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = deadline.saturating_duration_since(client.now());
         if remaining.is_zero() {
             break;
         }
-        thread::sleep(POLL_INTERVAL.min(remaining));
+        client.sleep(POLL_INTERVAL.min(remaining));
     }
 
     last_decision
 }
 
 trait BrowserTransport {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn sleep(&self, duration: Duration) {
+        thread::sleep(duration);
+    }
+
     fn list_connected_profiles(&self, deadline: Instant) -> Result<Vec<String>, String>;
     fn open_tab(&self, url: &str, profile: &str, deadline: Instant) -> Result<String, String>;
     fn eval_js(&self, tab_id: &str, expression: &str, deadline: Instant) -> Result<Value, String>;
@@ -1166,6 +1205,7 @@ mod tests {
     use std::sync::Mutex;
 
     struct MockBrowser {
+        now: Mutex<Instant>,
         profiles: Vec<String>,
         observation: Value,
         opened: Mutex<usize>,
@@ -1176,6 +1216,7 @@ mod tests {
     impl MockBrowser {
         fn new(profiles: Vec<&str>, observation: Value) -> Self {
             Self {
+                now: Mutex::new(Instant::now()),
                 profiles: profiles.into_iter().map(str::to_string).collect(),
                 observation,
                 opened: Mutex::new(0),
@@ -1186,6 +1227,13 @@ mod tests {
     }
 
     impl BrowserTransport for MockBrowser {
+        fn now(&self) -> Instant {
+            *self.now.lock().unwrap()
+        }
+        fn sleep(&self, duration: Duration) {
+            *self.now.lock().unwrap() += duration;
+        }
+
         fn list_connected_profiles(&self, _deadline: Instant) -> Result<Vec<String>, String> {
             Ok(self.profiles.clone())
         }
@@ -1229,6 +1277,7 @@ mod tests {
             hydrated: true,
             signed_in_email: Some("alice@example.com".to_string()),
             is_login_page: false,
+            is_challenge_page: false,
             candidates: vec![
                 CandidateControl {
                     text: "Upgrade plan".to_string(),
@@ -1271,6 +1320,22 @@ mod tests {
         assert!(matches!(
             decide_action(&offer_obs, Some("bob@example.com")),
             InspectionDecision::NotClaimed { .. }
+        ));
+
+        // Cloudflare / anti-bot challenge must never be misclassified as NotOffered.
+        let mut challenge_obs = obs.clone();
+        challenge_obs.is_challenge_page = true;
+        assert!(matches!(
+            decide_action(&challenge_obs, None),
+            InspectionDecision::NotClaimed { ref reason } if reason.contains("verification")
+        ));
+
+        // Unexpected redirect away from /settings/usage must not be misclassified as NotOffered.
+        let mut redirect_obs = obs.clone();
+        redirect_obs.url = "https://claude.ai/onboarding".to_string();
+        assert!(matches!(
+            decide_action(&redirect_obs, None),
+            InspectionDecision::NotClaimed { ref reason } if reason.contains("redirected away")
         ));
     }
 
@@ -1343,6 +1408,7 @@ mod tests {
         let journal = dir.join("claude-resets.json");
         let _ = fs::remove_file(&journal);
 
+        let started = mock.now();
         let first = claim_claude_reset_with_transport(
             &mock,
             "claude:benzguo",
@@ -1353,6 +1419,10 @@ mod tests {
             Duration::from_secs(10),
         );
         assert_eq!(first.status, ClaimResetStatus::Submitted);
+        assert_eq!(
+            mock.now().duration_since(started),
+            CONFIRM_WAIT + POST_CLICK_FLUSH
+        );
         assert_eq!(*mock.clicks.lock().unwrap(), 1);
         assert_eq!(*mock.closed.lock().unwrap(), 1);
 
