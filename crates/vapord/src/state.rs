@@ -28,6 +28,14 @@ use crate::rex_client::{BlockProcess, CliRexClient, RexClient, locate_focus_targ
 use crate::tasks::TaskStore;
 use vapor_store::VaporStore;
 
+// Use one Tokio task representation for the daemon's infrequent background jobs.
+fn spawn_background(
+    future: impl Future<Output = ()> + Send + 'static,
+) -> tokio::task::JoinHandle<()> {
+    let task: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(future);
+    tokio::spawn(task)
+}
+
 /// Whether a process with this pid still exists. A pid we may not signal still exists.
 #[cfg(unix)]
 fn process_is_alive(pid: u32) -> bool {
@@ -1162,7 +1170,7 @@ impl DaemonState {
         }
         if let Some((allow_model, generation)) = generation {
             let state = self.clone();
-            tokio::spawn(async move {
+            spawn_background(async move {
                 state.update_art(task, allow_model, generation).await;
             });
         }
@@ -2103,7 +2111,7 @@ impl DaemonState {
             }
             if tokio::runtime::Handle::try_current().is_ok() {
                 let state = self.clone();
-                tokio::spawn(async move {
+                spawn_background(async move {
                     if let Err(err) = state.probe_local_usage().await {
                         eprintln!("vapord: background probe after account import failed: {err}");
                     }
@@ -2295,7 +2303,7 @@ impl DaemonState {
         {
             use futures_util::{StreamExt, stream};
             let state = self.clone();
-            tokio::spawn(async move {
+            spawn_background(async move {
                 stream::iter(pending)
                     .for_each_concurrent(2, |(id, key, at)| {
                         let state = &state;
@@ -2511,7 +2519,7 @@ impl DaemonState {
                     if resp.status == ClaimResetStatus::Submitted {
                         crate::probe::invalidate_claude_reset_cache(&account.id.0);
                         let state = self.clone();
-                        tokio::spawn(async move {
+                        spawn_background(async move {
                             if let Err(err) = state.probe_local_usage().await {
                                 eprintln!(
                                     "vapord: follow-up probe after claim_reset failed: {err}"
@@ -2564,7 +2572,7 @@ impl DaemonState {
                 .map(|ts| ts.to_string())
                 .unwrap_or_else(|| (now / 86_400).to_string());
 
-            let outcome = tokio::task::spawn_blocking(move || {
+            let outcome = crate::blocking::run(move || {
                 vapor_providers::claude_reset::claim_claude_reset_via_browser(
                     &browser_url,
                     browser_token.as_deref(),
@@ -2582,7 +2590,7 @@ impl DaemonState {
             crate::probe::invalidate_claude_reset_cache(&account.id.0);
             if outcome.status == ClaimResetStatus::Submitted {
                 let state = self.clone();
-                tokio::spawn(async move {
+                spawn_background(async move {
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     if let Err(err) = state.probe_local_usage().await {
                         eprintln!(
@@ -2850,7 +2858,7 @@ impl DaemonState {
     /// Spawns the background lease reaper task that periodically expires stale leases.
     pub fn spawn_reaper(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
         let state = self.clone();
-        tokio::spawn(async move {
+        spawn_background(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip immediate first tick at t=0.
@@ -2870,7 +2878,7 @@ impl DaemonState {
     /// Spawns the background usage prober task that periodically probes local accounts.
     pub fn spawn_prober(&self, interval: Duration) -> tokio::task::JoinHandle<()> {
         let state = self.clone();
-        tokio::spawn(async move {
+        spawn_background(async move {
             let mut ticker = tokio::time::interval(interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Skip immediate first tick at t=0.

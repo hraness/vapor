@@ -50,4 +50,5 @@ rquickjs = { version = "0.15", features = ["bindgen"] }
 [dev-dependencies]
 axum = { workspace = true }
 tempfile = "3"
+tokio.workspace = true
 proptest = { workspace = true }

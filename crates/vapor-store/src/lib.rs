@@ -12,6 +12,7 @@ mod forum_merge;
 pub mod hlc;
 mod offers;
 mod registry_store;
+pub mod replication;
 pub use offers::{MAX_PACKAGE_BYTES, SignedPackage, SignedPluginOffer, verify_package_publisher};
 pub use plugins::{FIRST_PARTY_PUBLISHER, RegistryPreview};
 pub mod plugins;
