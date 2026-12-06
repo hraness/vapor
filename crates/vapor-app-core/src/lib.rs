@@ -7,6 +7,7 @@ pub mod bindings;
 pub mod builtin_plugins;
 pub mod ffi;
 pub mod icons;
+mod pool_projection;
 mod presentation_limits;
 pub mod presenter;
 pub mod ts_runtime;
@@ -18,8 +19,8 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
 use vapor_proto::{
-    ForumSnapshot, NameTaskOutput, PoolEvent, PoolSnapshot, ProjectInfo, TaskRecord, ThemeTokens,
-    ViewNode, ViewportClass,
+    ForumSnapshot, HostId, NameTaskOutput, PoolEvent, PoolSnapshot, ProjectInfo, TaskRecord,
+    ThemeTokens, ViewNode, ViewportClass,
 };
 use vapor_store::VaporStore;
 
@@ -135,52 +136,29 @@ impl AppCoreStore {
         fold_project_worktrees(&guard.projects)
     }
 
-    /// Applies an incremental [`PoolEvent`] to both `PoolSnapshot` and `core_tasks`.
+    /// Applies a local typed event or a host-stamped native relay envelope.
+    pub fn apply_event_json(&self, raw: &str) -> Result<(), String> {
+        let (event, host) = pool_projection::decode(raw, None)?;
+        self.apply_host_event(event, host.as_ref())
+    }
+
+    /// Applies an incremental [`PoolEvent`] to the live pool and task projection.
     pub fn apply_event(&self, event: PoolEvent) -> Result<(), String> {
+        self.apply_host_event(event, None)
+    }
+
+    fn apply_host_event(&self, event: PoolEvent, host: Option<&HostId>) -> Result<(), String> {
         match event {
-            PoolEvent::Snapshot(snap) => {
-                self.apply_snapshot(snap);
-            }
-            PoolEvent::AccountUpdated(acc) => {
-                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(existing) = guard.snapshot.accounts.iter_mut().find(|a| a.id == acc.id)
-                {
-                    *existing = acc;
-                } else {
-                    guard.snapshot.accounts.push(acc);
+            PoolEvent::TaskUpdated(mut task) => {
+                if task.host_id.is_none() {
+                    task.host_id = host.cloned();
                 }
-            }
-            PoolEvent::LeaseAcquired(lease) => {
-                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                let leases = &mut guard.snapshot.leases;
-                leases.retain(|old| !(old.token == lease.token && old.host_id == lease.host_id));
-                leases.push(lease);
-            }
-            PoolEvent::LeaseReleased { token, session_id } => {
-                self.inner
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .snapshot
-                    .leases
-                    .retain(|old| old.token != token || old.session_id != session_id);
-            }
-            PoolEvent::UsageObserved {
-                account_id, usage, ..
-            } => {
-                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(account) = guard
-                    .snapshot
-                    .accounts
-                    .iter_mut()
-                    .find(|a| a.id == account_id)
-                {
-                    account.usage = Some(usage);
-                }
-            }
-            PoolEvent::TaskUpdated(task) => {
                 let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
                 let tasks = self.live_tasks(&mut guard)?;
-                if let Some(existing) = tasks.iter_mut().find(|existing| existing.id == task.id) {
+                if let Some(existing) = tasks
+                    .iter_mut()
+                    .find(|existing| existing.id == task.id && existing.host_id == task.host_id)
+                {
                     *existing = task;
                 } else {
                     tasks.push(task);
@@ -188,10 +166,15 @@ impl AppCoreStore {
             }
             PoolEvent::TaskRemoved { task_id } => {
                 let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                self.live_tasks(&mut guard)?
-                    .retain(|task| task.id != task_id);
+                self.live_tasks(&mut guard)?.retain(|task| {
+                    task.id != task_id
+                        || host.is_some_and(|origin| task.host_id.as_ref() != Some(origin))
+                });
             }
-            _ => {}
+            event => {
+                let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+                pool_projection::apply(&mut guard.snapshot, event, host)?;
+            }
         }
         Ok(())
     }

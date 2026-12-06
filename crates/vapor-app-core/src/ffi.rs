@@ -9,7 +9,7 @@ use std::path::Path;
 use std::ptr;
 
 use serde_json::Value;
-use vapor_proto::{PoolEvent, PoolSnapshot, TaskRecord, ViewNode, ViewportClass};
+use vapor_proto::{PoolSnapshot, TaskRecord, ViewNode, ViewportClass};
 
 use crate::AppCoreStore;
 use crate::icons::generate_procedural_icon_png;
@@ -134,10 +134,7 @@ pub unsafe extern "C" fn vapor_core_apply_event_json(
     let Some(raw) = cstr_opt(event_json) else {
         return false;
     };
-    let Ok(ev) = serde_json::from_str::<PoolEvent>(&raw) else {
-        return false;
-    };
-    h.store.apply_event(ev).is_ok()
+    h.store.apply_event_json(&raw).is_ok()
 }
 
 /// Replaces or seeds the active task list from JSON (`Vec<TaskRecord>`).
