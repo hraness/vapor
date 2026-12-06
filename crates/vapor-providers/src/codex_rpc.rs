@@ -354,6 +354,101 @@ fn read_usage(
     Ok(reading)
 }
 
+pub struct OnboardingLogin {
+    pub email: String,
+    pub plan: Option<String>,
+    pub identity: Option<String>,
+}
+
+/// Read the effective login without opening its credential store. When an external
+/// manager is present, derive its comparison key from the same native method sequence.
+/// A missing rate limit or changed account can never establish an alias.
+pub fn onboarding_login(
+    bin: &str,
+    profile: &Path,
+    compare: bool,
+    timeout: Duration,
+) -> Option<OnboardingLogin> {
+    let deadline = Instant::now() + timeout;
+    // Respect the profile's credential-store setting and provider configuration.
+    let mut client = AppServerClient::spawn(bin, Some(profile), deadline, Some(profile)).ok()?;
+    let get = |client: &mut AppServerClient| {
+        client.call("account/read", json!({"refreshToken":false}), deadline)
+    };
+    let first = get(&mut client).ok()?;
+    let a = first.get("account")?;
+    if a.get("type")?.as_str()? != "chatgpt" {
+        return None;
+    }
+    let email = a.get("email")?.as_str()?.trim();
+    if email.len() > 254
+        || !email.contains('@')
+        || email.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return None;
+    }
+    let key = if compare {
+        let revision = client.auth_revision;
+        let limits = client
+            .call("account/rateLimits/read", json!({}), deadline)
+            .ok();
+        let last = get(&mut client).ok()?;
+        if last.get("account") != Some(a) {
+            return None;
+        }
+        if let (Some(id), Some(meter)) = (
+            a.get("accountId").and_then(Value::as_str),
+            limits
+                .as_ref()
+                .and_then(|v| v.get("accountId"))
+                .and_then(Value::as_str),
+        ) && id != meter
+        {
+            return None;
+        }
+        // Native startup can announce an account update between two identical
+        // reads. The second read confirms the displayed subject. Only a quiet
+        // interval can bind that subject to the payer from the intervening meter.
+        limits
+            .as_ref()
+            .filter(|_| revision == client.auth_revision)
+            .and_then(|limits| {
+                let account_id = limits.get("accountId")?.as_str()?;
+                if account_id.is_empty() || account_id.len() > 512 {
+                    return None;
+                }
+                Some(onboarding_key(
+                    account_id,
+                    email,
+                    a.get("workspaceName").and_then(Value::as_str),
+                ))
+            })
+    } else {
+        None
+    };
+    let plan = a
+        .get("planType")
+        .and_then(Value::as_str)
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 60
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_. ".contains(&b))
+        })
+        .map(str::to_owned);
+    Some(OnboardingLogin {
+        email: email.to_owned(),
+        plan,
+        identity: key,
+    })
+}
+
+fn onboarding_key(account_id: &str, email: &str, workspace: Option<&str>) -> String {
+    let signature = json!(["chatgpt", email.to_lowercase(), workspace]).to_string();
+    let wire = json!([account_id, signature]).to_string();
+    format!("{:x}", Sha256::digest(wire.as_bytes()))
+}
+
 /// Claims an earned reset credit for a rate-limited Codex account using an
 /// exclusive lock file and durable pre-consume idempotency journal.
 pub fn claim_codex_reset_sync(
@@ -555,6 +650,7 @@ struct AppServerClient {
     stdin: Option<ChildStdin>,
     lines_rx: Receiver<io::Result<Option<String>>>,
     next_id: u64,
+    auth_revision: u64,
 }
 
 impl AppServerClient {
@@ -592,12 +688,20 @@ impl AppServerClient {
             .take()
             .ok_or_else(|| "failed to open codex app-server stdout".to_string())?;
 
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(8);
         thread::spawn(move || {
             let mut reader = BufReader::new(stdout);
             loop {
                 let mut line = String::new();
-                match reader.read_line(&mut line) {
+                const MAX_FRAME_BYTES: u64 = 1024 * 1024;
+                match std::io::Read::take(&mut reader, MAX_FRAME_BYTES + 1).read_line(&mut line) {
+                    Ok(n) if n as u64 > MAX_FRAME_BYTES => {
+                        let _ = tx.send(Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "Oversized Codex RPC frame",
+                        )));
+                        break;
+                    }
                     Ok(0) => {
                         let _ = tx.send(Ok(None));
                         break;
@@ -620,6 +724,7 @@ impl AppServerClient {
             stdin: Some(stdin),
             lines_rx: rx,
             next_id: 1,
+            auth_revision: 0,
         };
         // App-server rejects account methods until each connection completes
         // the handshake. Share the caller's deadline with the usage/reset work.
@@ -688,6 +793,9 @@ impl AppServerClient {
                 continue;
             };
 
+            if msg.get("method").and_then(Value::as_str) == Some("account/updated") {
+                self.auth_revision += 1;
+            }
             let Some(msg_id) = msg.get("id") else {
                 // JSON-RPC notification (no id): skip.
                 continue;
@@ -1009,6 +1117,21 @@ fn generate_idempotency_key(account_id: &str, credit_id: &str, observed_at_secs:
 }
 
 #[cfg(test)]
+#[test]
+fn onboarding_key_matches_qualified_seat_proof_and_separates_workspaces() {
+    let one = onboarding_key("org-123", "Member@Example.Test", Some("Work"));
+    assert_eq!(
+        one,
+        "c7bf32e4e02e1a26272a43acd60c0a5ab4695395fcff070d926cbc573683ceeb"
+    );
+    assert_ne!(
+        one,
+        onboarding_key("org-124", "Member@Example.Test", Some("Work"))
+    );
+    assert_ne!(one, onboarding_key("org-123", "Member@Example.Test", None));
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use proptest::prelude::*;
@@ -1236,6 +1359,44 @@ mod tests {
         perms.set_mode(0o755);
         fs::set_permissions(&path, perms).expect("chmod +x");
         path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn onboarding_missing_limits_id_retains_subject_but_conflicting_id_declines() {
+        let dir = unique_temp_dir("onboard-subject");
+        let bin = write_mock_codex(
+            &dir,
+            "fake-codex",
+            r#"#!/usr/bin/env python3
+import json, pathlib, sys
+for line in sys.stdin:
+    msg=json.loads(line)
+    if 'id' not in msg: continue
+    kind=msg.get('method')
+    if kind=='initialize': out={}
+    elif kind=='account/read':
+        assert msg['params']['refreshToken'] is False
+        out={'account':{'type':'chatgpt','email':'test@example.test','accountId':'expected'}}
+    elif kind=='account/rateLimits/read':
+        if pathlib.Path('notify').exists():
+            print(json.dumps({'method':'account/updated','params':{}}), flush=True)
+        out={'accountId':'conflict'} if pathlib.Path('conflict').exists() else ({'accountId':'expected'} if pathlib.Path('notify').exists() else {'rateLimits': {}})
+    else: break
+    print(json.dumps({'id':msg['id'],'result':out}), flush=True)
+"#,
+        );
+        let lookup = || onboarding_login(bin.to_str().unwrap(), &dir, true, Duration::from_secs(2));
+        let observed = lookup().unwrap();
+        assert_eq!(observed.email, "test@example.test");
+        assert!(observed.identity.is_none());
+        fs::write(dir.join("notify"), "").unwrap();
+        let confirmed = lookup().unwrap();
+        assert_eq!(confirmed.email, "test@example.test");
+        assert!(confirmed.identity.is_none());
+        fs::write(dir.join("conflict"), "").unwrap();
+        assert!(lookup().is_none());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]

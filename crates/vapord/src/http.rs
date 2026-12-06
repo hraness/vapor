@@ -110,7 +110,14 @@ fn scoped_router(state: DaemonState, auth_token: Option<String>, local: bool) ->
         .route("/v1/leases/renew", post(renew_lease))
         .route("/v1/leases/release", post(release_lease))
         .route("/v1/handoffs", post(commit_handoff))
-        .route("/v1/probe", post(probe_usage))
+        .route(
+            "/v1/probe",
+            if local {
+                post(local_probe_usage)
+            } else {
+                post(probe_usage)
+            },
+        )
         .route("/v1/plugins", get(list_plugins))
         .route("/v1/plugins/reload", post(reload_plugins))
         .route("/v1/plugins/{name}/test", post(test_plugin))
@@ -131,6 +138,10 @@ fn scoped_router(state: DaemonState, auth_token: Option<String>, local: bool) ->
 
     if local {
         protected = protected
+            .route(
+                "/v1/accounts/{id}/qualify",
+                post(crate::qualification::qualify),
+            )
             .route("/v1/trail/advice", get(trail_advice))
             .route("/v1/trail/leases/{token}", get(trail_lease_binding));
     }
@@ -489,6 +500,14 @@ async fn probe_usage(
         .await
         .map(Json)
         .map_err(internal_error)
+}
+
+async fn local_probe_usage(
+    State(state): State<DaemonState>,
+) -> Result<Json<PoolSnapshot>, (StatusCode, String)> {
+    crate::probe::invalidate_negative_claude_reset_caches();
+    state.probe_local_usage().await.map_err(internal_error)?;
+    Ok(Json(state.local_snapshot().await))
 }
 
 async fn claim_reset(

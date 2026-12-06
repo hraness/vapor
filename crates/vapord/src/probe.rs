@@ -141,6 +141,51 @@ pub(crate) async fn probe_observations(
         .filter(|a| a.provider == ProviderKind::Antigravity)
         .count();
     for (idx, account) in accounts.iter().cloned().enumerate() {
+        if account.provider == ProviderKind::Codex {
+            if let Some(key) = account
+                .id
+                .0
+                .strip_prefix(vapor_providers::managed_codex::PREFIX)
+            {
+                let key = key.to_owned();
+                let home = home_dir.to_owned();
+                jobs.spawn(async move {
+                    let observed = if account.config_dir.is_none() {
+                        crate::blocking::run(move || {
+                            vapor_providers::managed_codex::observe(&home, &key)
+                        })
+                        .await
+                        .ok()
+                        .and_then(Result::ok)
+                    } else {
+                        None
+                    };
+                    let mut account = account;
+                    let reason = observed
+                        .as_ref()
+                        .map_or("unavailable", |o| o.reason.as_str());
+                    account.readiness =
+                        vapor_providers::onboarding::managed_readiness(reason == "ready", reason);
+                    let identity = observed.as_ref().and_then(|o| {
+                        o.subject
+                            .as_deref()
+                            .and_then(|s| Identity::new(ProviderKind::Codex, s, o.plan.as_deref()))
+                    });
+                    account.usage = observed.and_then(|o| o.usage);
+                    Some((idx, account, identity))
+                });
+                continue;
+            }
+            let effective = account
+                .config_dir
+                .as_ref()
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+                .unwrap_or_else(|| home_dir.join(".codex"));
+            if vapor_providers::managed_codex::owns_profile(home_dir, &effective) {
+                continue;
+            }
+        }
         let fallback = Arc::clone(&capacity);
         let bin = match account.provider {
             ProviderKind::Claude => claude_bin,
@@ -1312,14 +1357,27 @@ done
     #[tokio::test]
     async fn probes_multiple_accounts_concurrently() {
         use std::os::unix::fs::PermissionsExt;
-        use std::time::Instant;
 
         let home = unique_temp_dir("concurrent-probe");
         let slow_claude = home.join("slow-claude");
         fs::write(
             &slow_claude,
             r#"#!/bin/sh
-sleep 0.15
+# A successful result proves that all six native probes overlapped.
+dir=${0%/*}
+: > "$dir/started.$$"
+attempt=0
+while :; do
+    set -- "$dir"/started.*
+    [ "$#" -eq 6 ] && break
+    [ ! -f "$dir/timed-out" ] || exit 1
+    attempt=$((attempt+1))
+    if [ "$attempt" -gt 150 ]; then
+        : > "$dir/timed-out"
+        exit 1
+    fi
+    sleep 0.02
+done
 printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"result":"Current session: 25%% used (resets 4pm)\\nCurrent week (all models): 50%% used (resets Dec 10, 12pm)"}'
 "#,
         )
@@ -1336,7 +1394,6 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             })
             .collect();
 
-        let started = Instant::now();
         let updated = probe_local_usage_with_bins(
             &accounts,
             &home,
@@ -1346,18 +1403,11 @@ printf '{"type":"result","subtype":"success","num_turns":0,"total_cost_usd":0,"r
             "nonexistent-codex",
         )
         .await;
-        let elapsed = started.elapsed();
 
         assert_eq!(updated.len(), 6);
         for (i, acc) in updated.iter().enumerate() {
             assert_eq!(acc.id, AccountId(format!("claude:acct-{i}")));
         }
-        // Sequential probing would take >= 2.1s (6 * 0.35s); concurrent probing completes well under 1.5s.
-        assert!(
-            elapsed < Duration::from_millis(1500),
-            "expected concurrent probing under 1.5s, took {elapsed:?}"
-        );
-
         let _ = fs::remove_dir_all(&home);
     }
 }

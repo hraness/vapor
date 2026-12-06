@@ -293,7 +293,21 @@ impl ProviderAdapter for CodexAdapter {
             argv.push(model_id.to_string());
         }
         argv.extend(extra_args.iter().cloned());
-
+        if account.id.0.starts_with(crate::managed_codex::PREFIX) {
+            return crate::managed_codex::spawn_spec(account, cwd, argv);
+        }
+        let owner_home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default();
+        let effective = account
+            .config_dir
+            .as_ref()
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+            .unwrap_or_else(|| owner_home.join(".codex"));
+        if crate::managed_codex::owns_profile(&owner_home, &effective) {
+            return Err("A Diocles profile must use its registered work seat".into());
+        }
         let mut env = Vec::new();
         if let Some(config_dir) = account.config_dir.as_deref().filter(|d| !d.is_empty()) {
             env.push(("CODEX_HOME".to_string(), config_dir.to_string()));

@@ -67,12 +67,15 @@ vapor pool import
 vapor claude
 ```
 
-Representative output from `vapor pool import`:
+Vapor checks the provider CLIs and supported local profile managers. Run the import again after signing in or switching accounts. The result shows which seats were added, which share a subscription, and which need attention.
 
 ```text
-Imported `claude:default` (claude) -> ~/.claude
-Imported `codex:default` (codex) -> ~/.codex
+Claude (default) · claude · Added to the pool
+Studio · codex · Already in the pool
+Work · codex · Verify with `vapor pool qualify <managed-codex-id>`
 ```
+
+Codex sessions on managed accounts use the work profile's assigned host and session lock. A personal copy of a work login shares that subscription. Antigravity uses one active login per host. On supported CLI versions, the local account view shows the Google email and plan reported by the native status line.
 
 Run `vapor pool status` at any time to inspect enrolled accounts, readiness, and active session counts. On Linux, start the daemon with `vapord --state ~/.config/vapor/pool.json &` in place of `vapor daemon install`.
 
@@ -97,7 +100,8 @@ See [in-place rotation docs](https://vapor.town/docs/in-place-rotation) for hand
 | --- | --- |
 | `vapor claude` · `vapor codex` · `vapor agy` | Start an agent on the account with the most headroom. Trailing arguments pass through (`vapor claude --resume`). `--no-auto-approve` and `--no-auto-continue` disable supervision helpers. |
 | `vapor` · `vapor tui` | Open the full-screen terminal workspace of accounts, 5-hour and weekly usage, active sessions, and Forum (shared project threads and task claims). |
-| `vapor pool import` | Discover local sign-ins (`~/.claude`, `~/.codex`, `~/.gemini/antigravity-cli`, `$CLAUDE_CONFIG_DIR`, `$CODEX_HOME`, and `~/.config/vapor/profiles`). |
+| `vapor pool import` | Discover local sign-ins, Vapor profiles, and work accounts declared by a supported profile manager. |
+| `vapor pool qualify <account-id>` | Verify an expired Codex work login on its assigned machine. |
 | `vapor pool add --id claude:work --provider claude --label work --config-dir <dir>` | Enroll an additional sign-in directory. |
 | `vapor pool ls` · `vapor pool status` | List enrolled accounts, readiness, active session counts, and config directories. |
 | `vapor pool hold <id>` · `unhold <id>` | Hold routing of new sessions to an account, or resume routing to it. |

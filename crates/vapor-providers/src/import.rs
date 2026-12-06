@@ -17,6 +17,9 @@ use vapor_proto::{AccountId, AccountReadiness, AccountRecord, HostId, ProviderKi
 ///
 /// Returns deduplicated [`AccountRecord`] entries sorted deterministically by [`AccountId`].
 pub fn discover_local_accounts(home_dir: &Path) -> Vec<AccountRecord> {
+    if std::env::var_os("HOME").as_deref().map(Path::new) != Some(home_dir) {
+        return discover_local_accounts_with_env(home_dir, None, None, false);
+    }
     let claude_env = std::env::var("CLAUDE_CONFIG_DIR")
         .ok()
         .map(|s| s.trim().to_string())
@@ -84,7 +87,8 @@ fn push_unique(
     seen_dirs: &mut BTreeSet<(ProviderKind, PathBuf)>,
 ) {
     if let Some(dir) = &record.config_dir {
-        let key = (record.provider, PathBuf::from(dir));
+        let path = PathBuf::from(dir);
+        let key = (record.provider, path.canonicalize().unwrap_or(path));
         if seen_dirs.contains(&key) {
             return;
         }
@@ -185,13 +189,12 @@ fn discover_default_codex(
     }
 
     for (config_dir, from_env) in candidates {
-        let label = extract_codex_label(&config_dir).unwrap_or_else(|| {
-            if from_env {
-                "Codex (env)".to_string()
-            } else {
-                "Codex (default)".to_string()
-            }
-        });
+        let label = if from_env {
+            "Codex (env)"
+        } else {
+            "Codex (default)"
+        }
+        .to_string();
         let slug = sanitize_id_component(&label);
         let id = if slug == "codex-default" {
             AccountId("codex:default".to_string())
@@ -271,14 +274,25 @@ fn discover_vapor_profiles(
         (profiles_root.join("codex"), ProviderKind::Codex),
     ];
 
+    let Ok(physical_home) = home_dir.canonicalize() else {
+        return;
+    };
     for (base, provider) in layouts {
+        // Generated profiles must reside under the physical owner home. A symlink is
+        // not a declaration that Vapor may operate another application's directory.
+        let Ok(relative) = base.strip_prefix(home_dir) else {
+            continue;
+        };
+        if base.canonicalize().ok().as_ref() != Some(&physical_home.join(relative)) {
+            continue;
+        }
         let Ok(entries) = fs::read_dir(&base) else {
             continue;
         };
         let mut subdirs: Vec<PathBuf> = entries
             .flatten()
+            .filter(|e| e.file_type().is_ok_and(|ty| ty.is_dir()))
             .map(|e| e.path())
-            .filter(|p| p.is_dir())
             .collect();
         subdirs.sort();
 
@@ -343,23 +357,6 @@ fn extract_claude_label(config_dir: &Path, home_dir: &Path) -> Option<String> {
             {
                 return Some(s.to_string());
             }
-        }
-    }
-    None
-}
-
-fn extract_codex_label(config_dir: &Path) -> Option<String> {
-    let auth_path = config_dir.join("auth.json");
-    let raw = fs::read_to_string(&auth_path).ok()?;
-    let val = serde_json::from_str::<Value>(&raw).ok()?;
-    for key in ["email", "account_email", "label", "name"] {
-        if let Some(s) = val
-            .get(key)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(s.to_string());
         }
     }
     None
@@ -464,7 +461,7 @@ mod tests {
             .iter()
             .find(|a| a.provider == ProviderKind::Codex)
             .unwrap();
-        assert_eq!(codex.label, "codex@example.com");
+        assert_eq!(codex.label, "Codex (default)");
         assert_eq!(
             codex.config_dir.as_deref(),
             Some(codex_dir.to_string_lossy().as_ref())

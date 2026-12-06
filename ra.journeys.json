@@ -1,6 +1,17 @@
 {
   "version": 1,
   "journeys": {
+    "onboard-codex-work": {
+      "title": "Import and launch a managed Codex account",
+      "start": "A temporary home contains two synthetic work seats. One has an expired check and the other belongs to another host.",
+      "steps": [
+        {"action":"Run vapor pool import.","expect":"The local seat offers its verification command. The other seat shows its assigned-machine restriction."},
+        {"action":"Verify the local seat, then repeat the import.","expect":"Vapor reports the existing enrollment and keeps the second seat unavailable."},
+        {"action":"Start vapor codex and let the synthetic client exit.","expect":"Codex starts in the selected work profile on a foreground terminal. The profile manager releases its session record."}
+      ],
+      "run":["python3","scripts/test-account-onboarding.py","target/debug"],
+      "sources":["scripts/test-account-onboarding.py","crates/vapor-providers/src/onboarding.rs","crates/vapord/src/qualification.rs"]
+    },
     "trail-budget": {
       "title": "Check a task budget against a verified account meter",
       "start": "A temporary local daemon has an enrolled synthetic Codex seat with one native meter.",

@@ -118,7 +118,8 @@ pub(super) fn read_many<'a>(
         &[SqlVal::from(kind), SqlVal::from(json!(ids).to_string())])?;
     let mut bags = EntityBags::new();
     for row in rows {
-        let value = serde_json::from_str(&row.get_string(2))
+        let value = row
+            .json(2)
             .map_err(|e| format!("invalid stored facet: {e}"))?;
         bags.entry(row.get_string(0))
             .or_default()
@@ -145,7 +146,7 @@ impl VaporStore {
         validate_key(kind, id, namespace)?;
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.query("SELECT value_json FROM core_record_facets WHERE kind=?1 AND entity_id=?2 AND namespace=?3 AND value_json IS NOT NULL",
-            &[kind.into(),id.into(),namespace.into()])?.first().map(|row|serde_json::from_str(&row.get_string(0)).map_err(|e|e.to_string())).transpose()
+            &[kind.into(),id.into(),namespace.into()])?.first().map(|row|row.json(0).map_err(|e|e.to_string())).transpose()
     }
 
     /// Atomically replaces one namespace value. JSON null removes that entry; the delete clock
@@ -193,7 +194,7 @@ pub(super) fn apply(
     change: &SyncChange,
     report: &mut ApplySyncReport,
 ) -> Result<(), String> {
-    let Ok([kind, id, ns]) = serde_json::from_str::<[String; 3]>(&change.pk) else {
+    let Ok([kind, id, ns]) = serde_json::from_slice::<[String; 3]>(change.pk.as_bytes()) else {
         return Ok(());
     };
     if validate_key(&kind, &id, &ns).is_err()
@@ -236,8 +237,8 @@ pub(super) fn restore_older_client_records(conn: &SqliteConn) -> Result<(), Stri
                 let change = SyncChange {
                     namespace: "core".into(), table: "core_record_facets".into(), pk: row.get_string(0),
                     server_seq: row.get_i64(1), hlc: HlcStamp(row.get_string(2)), op: row.get_string(3),
-                    envelope: serde_json::from_str(&row.get_string(4)).map_err(|e|e.to_string())?,
-                    col_hlcs: serde_json::from_str(&row.get_string(5)).map_err(|e|e.to_string())?,
+                    envelope: row.json(4).map_err(|e|e.to_string())?,
+                    col_hlcs: row.json(5).map_err(|e|e.to_string())?,
                     fence:0,changed_cols: vec![], device_id:None
                 };
                 apply(conn,&change,&mut ApplySyncReport::default())?;

@@ -21,11 +21,24 @@ async fn approved_plugin_page_is_discoverable_over_host_rpc_and_renders_on_deman
     let page = "/v1/ui/pages/schedule";
     let (key, public) = generate_ed25519_keypair().unwrap();
     let id = "example/planner";
-    let source = r#"export default definePlugin({id:"example/planner",pages:{schedule:{title:"Schedule",render(ctx){return {kind:"badge_pill",label:Object.keys(ctx).sort().join(",")+":"+ctx.page_id,accent_hex:"00bb77"};}}}});"#;
+    let source = r#"export default definePlugin({
+        id:"example/planner",
+        pages:{
+            schedule:{title:"Schedule",render(ctx){return {kind:"badge_pill",label:Object.keys(ctx).sort().join(",")+":"+ctx.page_id,accent_hex:"00bb77"};}},
+            broken:{title:"Broken",render(){return {kind:"unknown_node"};}}
+        },
+        slots:{"session.row.leading_visual":{mode:"replace",render(task){
+            if (task.id === "invalid") return {kind:"unknown_node"};
+            return {kind:"badge_pill",label:task.id,accent_hex:"00bb77"};
+        }}}
+    });"#;
     let install = |granted: bool, version: &str| {
         let permissions = PluginPermissions {
             ui_slots: if granted {
-                vec!["workspace.pages".into()]
+                vec![
+                    "workspace.pages".into(),
+                    "session.row.leading_visual".into(),
+                ]
             } else {
                 vec![]
             },
@@ -57,6 +70,21 @@ async fn approved_plugin_page_is_discoverable_over_host_rpc_and_renders_on_deman
         vapord::relay::execute_rpc(&app, "GET", page, None).await.0,
         404
     );
+    for id in ["one", "invalid", "two"] {
+        db.upsert_task(&serde_json::from_value(json!({
+            "id":id, "prompt":"", "title":id, "provider":"claude", "cwd":"", "project":"",
+            "rex_session":"", "state":"idle", "headline":"", "created_at_secs":1, "updated_at_secs":1
+        })).unwrap()).unwrap();
+    }
+    let (status, prior) = vapord::relay::execute_rpc(
+        &app,
+        "POST",
+        "/v1/ui/session-visuals",
+        Some(json!(["invalid"])),
+    )
+    .await;
+    assert_eq!(status, 200, "{prior}");
+    assert_eq!(prior["invalid"]["child"], json!({"kind":"default_slot"}));
     install(true, "1.1.0");
     let (_, catalog) = vapord::relay::execute_rpc(&app, "GET", "/v1/ui/pages", None).await;
     assert!(
@@ -74,7 +102,34 @@ async fn approved_plugin_page_is_discoverable_over_host_rpc_and_renders_on_deman
     let pinned = format!("{page}?plugin_id=example%2Fplanner");
     let (status, node) = vapord::relay::execute_rpc(&app, "GET", &pinned, None).await;
     assert_eq!(status, 200, "{node}");
-    assert_eq!(node["label"], "page_id:schedule");
+    assert_eq!(
+        node,
+        json!({"kind":"badge_pill", "label":"page_id:schedule", "accent_hex":"00bb77"})
+    );
+    let (status, _) = vapord::relay::execute_rpc(
+        &app,
+        "GET",
+        "/v1/ui/pages/broken?plugin_id=example%2Fplanner",
+        None,
+    )
+    .await;
+    assert_eq!(status, 500);
+    let (status, nodes) = vapord::relay::execute_rpc(
+        &app,
+        "POST",
+        "/v1/ui/session-visuals",
+        Some(json!(["two", "missing", "invalid", "one"])),
+    )
+    .await;
+    assert_eq!(status, 200, "{nodes}");
+    assert_eq!(
+        nodes,
+        json!({
+            "two":{"kind":"badge_pill", "label":"two", "accent_hex":"00bb77"},
+            "invalid":prior["invalid"],
+            "one":{"kind":"badge_pill", "label":"one", "accent_hex":"00bb77"}
+        })
+    );
     assert_ne!(
         vapord::relay::execute_rpc(&app, "POST", page, Some(Value::Null))
             .await

@@ -695,9 +695,8 @@ impl VaporStore {
         )?;
         let mut out = Vec::with_capacity(rows.len());
         for row in rows {
-            if let Ok(mut rec) = serde_json::from_str::<TaskRecord>(&row.get_string(0)) {
-                if let Ok(facets) =
-                    serde_json::from_str::<BTreeMap<String, Value>>(&row.get_string(1))
+            if let Ok(mut rec) = row.json::<TaskRecord>(0) {
+                if let Ok(facets) = row.json::<BTreeMap<String, Value>>(1)
                     && !facets.is_empty()
                 {
                     rec.facets = facets;
@@ -763,10 +762,8 @@ impl VaporStore {
         )?;
         let mut ops = Vec::with_capacity(rows.len());
         for row in rows {
-            let changed_cols: Vec<String> =
-                serde_json::from_str(&row.get_string(7)).unwrap_or_default();
-            let mut envelope: Value = serde_json::from_str(&row.get_string(8))
-                .unwrap_or(Value::Object(Default::default()));
+            let changed_cols: Vec<String> = row.json(7).unwrap_or_default();
+            let mut envelope: Value = row.json(8).unwrap_or(Value::Object(Default::default()));
             scrub_secrets(&mut envelope);
             ops.push(SyncOp {
                 local_seq: row.get_i64(0),
@@ -1414,7 +1411,7 @@ impl VaporStore {
         let mut overlapping_tasks = Vec::new();
         for row in peer_rows {
             let peer_paths: Vec<String> =
-                serde_json::from_str(&row.get_string(1)).unwrap_or_default();
+                row.json(1).unwrap_or_default();
             if paths_overlap(advisory_paths, &peer_paths) {
                 overlapping_tasks.push(row.get_string(0));
             }
@@ -1746,8 +1743,7 @@ impl VaporStore {
                 .into_iter()
                 .map(|d| d.get_string(0))
                 .collect();
-            let advisory_paths: Vec<String> =
-                serde_json::from_str(&r.get_string(6)).unwrap_or_default();
+            let advisory_paths: Vec<String> = r.json(6).unwrap_or_default();
             tasks.push(ForumTask {
                 id: tid,
                 project: r.get_string(1),
@@ -1990,8 +1986,8 @@ impl VaporStore {
                 version: r.get_string(1),
                 signer_pubkey_hex: r.get_string(2),
                 signature_hex: r.get_string(3),
-                permissions: serde_json::from_str(&r.get_string(4)).unwrap_or_default(),
-                approved_permissions: serde_json::from_str(&r.get_string(5)).unwrap_or_default(),
+                permissions: r.json(4).unwrap_or_default(),
+                approved_permissions: r.json(5).unwrap_or_default(),
                 source_ts: r.get_opt_string(6),
                 enabled: r.get_i64(7) != 0,
                 installed_at_secs: r.get_u64(8),
@@ -2013,9 +2009,10 @@ fn get_task_locked(conn: &SqliteConn, id: &str) -> Result<Option<TaskRecord>, St
     let Some(row) = rows.first() else {
         return Ok(None);
     };
-    let mut rec: TaskRecord =
-        serde_json::from_str(&row.get_string(0)).map_err(|e| format!("corrupt TaskRecord: {e}"))?;
-    if let Ok(facets) = serde_json::from_str::<BTreeMap<String, Value>>(&row.get_string(1))
+    let mut rec: TaskRecord = row
+        .json(0)
+        .map_err(|e| format!("corrupt TaskRecord: {e}"))?;
+    if let Ok(facets) = row.json::<BTreeMap<String, Value>>(1)
         && !facets.is_empty()
     {
         rec.facets = facets;
@@ -2050,7 +2047,7 @@ fn write_task(
     let mut new_val = serde_json::to_value(task).map_err(|e| e.to_string())?;
     let mut field_hlcs: BTreeMap<String, HlcStamp> = existing
         .first()
-        .and_then(|r| serde_json::from_str(&r.get_string(1)).ok())
+        .and_then(|r| r.json(1).ok())
         .unwrap_or_default();
     let prev_fence = existing.first().map(|r| r.get_i64(2)).unwrap_or(0);
     let fence = prev_fence.max(requested_fence);
@@ -2063,14 +2060,12 @@ fn write_task(
             &[SqlVal::from(task.id.as_str())],
         )?
         .first()
-        && let Ok(cols) = serde_json::from_str::<Vec<String>>(&pending.get_string(0))
+        && let Ok(cols) = pending.json::<Vec<String>>(0)
     {
         changed_set.extend(cols);
     }
 
-    let prev_obj = existing
-        .first()
-        .and_then(|r| serde_json::from_str::<Value>(&r.get_string(0)).ok());
+    let prev_obj = existing.first().and_then(|r| r.json::<Value>(0).ok());
     if let Some(previous) = &prev_obj
         && let Ok(typed) = serde_json::from_value::<TaskRecord>(previous.clone())
         && let (Some(projected), Some(raw), Some(next)) = (
@@ -2362,11 +2357,10 @@ fn apply_remote_core_task(
 
     if let Some(row) = existing.first()
         && row.get_i64(4) == 0
-        && let Ok(mut local_val) = serde_json::from_str::<Value>(&row.get_string(0))
+        && let Ok(mut local_val) = row.json::<Value>(0)
         && let Some(local_obj) = local_val.as_object_mut()
     {
-        let mut field_hlcs: BTreeMap<String, HlcStamp> =
-            serde_json::from_str(&row.get_string(1)).unwrap_or_default();
+        let mut field_hlcs: BTreeMap<String, HlcStamp> = row.json(1).unwrap_or_default();
         let row_hlc = HlcStamp(row.get_string(2));
         let local_fence = row.get_i64(3);
 

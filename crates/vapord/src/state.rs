@@ -28,13 +28,7 @@ use crate::rex_client::{BlockProcess, CliRexClient, RexClient, locate_focus_targ
 use crate::tasks::TaskStore;
 use vapor_store::VaporStore;
 
-// Use one Tokio task representation for the daemon's infrequent background jobs.
-fn spawn_background(
-    future: impl Future<Output = ()> + Send + 'static,
-) -> tokio::task::JoinHandle<()> {
-    let task: std::pin::Pin<Box<dyn Future<Output = ()> + Send>> = Box::pin(future);
-    tokio::spawn(task)
-}
+use crate::spawn_background;
 
 /// Whether a process with this pid still exists. A pid we may not signal still exists.
 #[cfg(unix)]
@@ -375,6 +369,13 @@ fn lifecycle_transitions(
 }
 
 struct RuntimeNotes {
+    account_import_lock: Mutex<()>,
+    native_codex_displays: RwLock<Vec<vapor_providers::native_codex_display::NativeCodexDisplay>>,
+    managed_codex_displays: RwLock<(
+        u64,
+        Vec<vapor_providers::native_codex_display::ManagedCodexDisplay>,
+    )>,
+    native_login: RwLock<crate::agy_login::LoginCache>,
     trail_leases: RwLock<BTreeMap<LeaseToken, (String, String)>>,
     trail_bindings: RwLock<BTreeMap<AccountId, crate::trail::Binding>>,
     sync_wake: tokio::sync::Notify,
@@ -390,6 +391,10 @@ struct RuntimeNotes {
 impl Default for RuntimeNotes {
     fn default() -> Self {
         Self {
+            native_login: RwLock::default(),
+            native_codex_displays: RwLock::default(),
+            managed_codex_displays: RwLock::default(),
+            account_import_lock: Mutex::default(),
             trail_leases: RwLock::default(),
             trail_bindings: RwLock::default(),
             database: StdMutex::default(),
@@ -727,7 +732,7 @@ impl DaemonState {
         &self.inner.host_id
     }
 
-    fn effective_home_dir(&self) -> PathBuf {
+    pub(crate) fn effective_home_dir(&self) -> PathBuf {
         self.inner.home_dir.clone().unwrap_or_else(default_home_dir)
     }
 
@@ -802,9 +807,9 @@ impl DaemonState {
                 PoolEvent::TaskUpdated(task)
             };
             self.publish(task_event);
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            if tokio::runtime::Handle::try_current().is_ok() {
                 let state = self.clone();
-                handle.spawn(async move {
+                spawn_background(async move {
                     if let Err(err) = state.persist_tasks().await {
                         eprintln!("vapord: failed to persist vapor.db: {err}");
                     }
@@ -928,11 +933,11 @@ impl DaemonState {
 
     /// Names `task_id` automatically after `delay`, off the caller's path.
     fn schedule_auto_name(&self, task_id: String, reason: &'static str, delay: Duration) {
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        if tokio::runtime::Handle::try_current().is_err() {
             return;
-        };
+        }
         let state = self.clone();
-        handle.spawn(async move {
+        spawn_background(async move {
             if !delay.is_zero() {
                 tokio::time::sleep(delay).await;
                 if let Ok(mut naming) = state.inner.runtime.naming.lock()
@@ -1242,12 +1247,12 @@ impl DaemonState {
         {
             return;
         }
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        if tokio::runtime::Handle::try_current().is_err() {
             return;
-        };
+        }
         let state = self.clone();
         let task_id = task.id.clone();
-        handle.spawn(async move {
+        spawn_background(async move {
             let _guard = state.inner.runtime.relabel_lock.lock().await;
             let Some(latest) = state.get_task(&task_id) else {
                 return;
@@ -1996,6 +2001,34 @@ impl DaemonState {
     /// Local presentation only; the relay, plugin, persistence and ranking snapshots retain their own scope.
     pub(crate) async fn local_snapshot(&self) -> PoolSnapshot {
         let mut snapshot = self.snapshot().await;
+        for account in &mut snapshot.accounts {
+            account.facets.remove("vapor-native-login");
+            account.facets.remove("vapor-managed-display");
+        }
+        if let Some(idx) = crate::agy_login::native_index(&snapshot.accounts, self.host_id())
+            && let Some(cached) = self
+                .inner
+                .runtime
+                .native_login
+                .read()
+                .await
+                .reading
+                .as_ref()
+        {
+            cached.present(&mut snapshot.accounts[idx]);
+        }
+        {
+            let managed = self.inner.runtime.managed_codex_displays.read().await;
+            let displays = self.inner.runtime.native_codex_displays.read().await;
+            for row in &mut snapshot.accounts {
+                for display in &managed.1 {
+                    display.present(row, snapshot.generated_at_secs);
+                }
+                for display in displays.iter() {
+                    display.present(row, snapshot.generated_at_secs);
+                }
+            }
+        }
         let bindings = self.inner.runtime.trail_bindings.read().await;
         for account in &mut snapshot.accounts {
             account.facets.remove("vapor-trail-runway");
@@ -2079,11 +2112,9 @@ impl DaemonState {
         Ok(stored)
     }
 
-    /// Insert-only discovery and import of local accounts under the daemon's home directory.
-    ///
-    /// Skips any discovered account whose `id` OR `config_dir` is already present in the ledger.
-    /// Persists `pool.json`, broadcasts `PoolEvent::AccountUpdated` for each newly imported
-    /// account, and triggers a background usage probe if at least one account was imported.
+    /// Discovers local accounts, preserves existing enrollment metadata and owner holds,
+    /// and refreshes availability for provider-managed seats. Local display information is
+    /// confined to memory. Durable changes are persisted and broadcast before returning.
     pub async fn import_local_accounts(&self) -> io::Result<ImportAccountsResponse> {
         let home = self.effective_home_dir();
         self.import_local_accounts_from_home(&home).await
@@ -2094,33 +2125,61 @@ impl DaemonState {
         &self,
         home_dir: &Path,
     ) -> io::Result<ImportAccountsResponse> {
+        let (response, changed) = self
+            .reconcile_local_accounts(home_dir, vapor_providers::onboarding::Reconcile::Import)
+            .await?;
+        self.invalidate_native_login().await;
+        if (changed
+            || response
+                .inventory
+                .iter()
+                .any(|r| r.provider == ProviderKind::Antigravity))
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            let state = self.clone();
+            spawn_background(async move {
+                if let Err(err) = state.probe_local_usage().await {
+                    eprintln!("vapord: background probe after account import failed: {err}");
+                }
+            });
+        }
+        Ok(response)
+    }
+
+    pub(crate) async fn reconcile_local_accounts(
+        &self,
+        home_dir: &Path,
+        scope: vapor_providers::onboarding::Reconcile<'_>,
+    ) -> io::Result<(ImportAccountsResponse, bool)> {
+        let _import = self.inner.runtime.account_import_lock.lock().await;
         let home = home_dir.to_path_buf();
-        let discovered =
-            crate::blocking::run(move || vapor_providers::discover_local_accounts(&home))
-                .await
-                .map_err(io::Error::other)?;
-
-        let (imported, skipped) = {
+        let existing = self
+            .inner
+            .ledger
+            .read()
+            .await
+            .accounts()
+            .cloned()
+            .collect::<Vec<_>>();
+        let discovered = crate::blocking::run(move || {
+            vapor_providers::onboarding::discover_local_inventory(&home, &existing)
+        })
+        .await
+        .map_err(io::Error::other)?;
+        let applied = {
             let mut ledger = self.inner.ledger.write().await;
-            ledger.import_accounts(discovered)
+            crate::qualification::apply_inventory(discovered, &mut ledger, self, scope)?
         };
-
-        if !imported.is_empty() {
+        *self.inner.runtime.native_codex_displays.write().await = applied.native_displays;
+        *self.inner.runtime.managed_codex_displays.write().await =
+            (Self::now_secs(), applied.managed_displays);
+        if !applied.changed.is_empty() {
             self.persist().await?;
-            for acc in &imported {
+            for acc in &applied.changed {
                 self.emit_event(PoolEvent::AccountUpdated(acc.clone()));
             }
-            if tokio::runtime::Handle::try_current().is_ok() {
-                let state = self.clone();
-                spawn_background(async move {
-                    if let Err(err) = state.probe_local_usage().await {
-                        eprintln!("vapord: background probe after account import failed: {err}");
-                    }
-                });
-            }
         }
-
-        Ok(ImportAccountsResponse { imported, skipped })
+        Ok((applied.response, !applied.changed.is_empty()))
     }
 
     /// Marks an account as `AccountReadiness::Held { reason }` without clobbering `usage` or
@@ -2187,6 +2246,61 @@ impl DaemonState {
         Ok(revoked.len() as u32)
     }
 
+    pub(crate) async fn invalidate_native_login(&self) {
+        self.inner.runtime.native_login.write().await.clear();
+    }
+
+    async fn refresh_native_login(&self, accounts: &[AccountRecord], bin: &str, home: &Path) {
+        let Some(index) = crate::agy_login::native_index(accounts, self.host_id()) else {
+            self.invalidate_native_login().await;
+            return;
+        };
+        let row = &accounts[index];
+        let generation = {
+            let cache = self.inner.runtime.native_login.read().await;
+            if cache.reading.as_ref().is_some_and(|c| c.current(row)) {
+                return;
+            }
+            cache.generation
+        };
+        let login = crate::agy_login::observe(bin, home).await;
+        let mut cache = self.inner.runtime.native_login.write().await;
+        if cache.generation == generation {
+            cache.reading = Some(crate::agy_login::CachedLogin::new(row, login));
+        }
+    }
+
+    async fn refresh_managed_display(&self, rows: &[AccountRecord], home: &Path, now: u64) {
+        use vapor_providers::{managed_codex, native_codex_display::ManagedCodexDisplay};
+        if !rows.iter().any(|r| {
+            r.provider == ProviderKind::Codex
+                && r.config_dir.is_none()
+                && r.id.0.starts_with(managed_codex::PREFIX)
+        }) {
+            return;
+        }
+        // An explicit sync owns both the ledger and the declarations. Coalesce polls
+        // and skip this read if a sync is about to supply the same current roster.
+        let Ok(_import) = self.inner.runtime.account_import_lock.try_lock() else {
+            return;
+        };
+        let stamp = self.inner.runtime.managed_codex_displays.read().await.0;
+        if stamp != 0 && stamp <= now && now - stamp < 600 {
+            return;
+        }
+        let home = home.to_owned();
+        let displays = crate::blocking::run(move || {
+            managed_codex::inventory(&home)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|s| ManagedCodexDisplay::new(&s.profile_key, s.label, now))
+                .collect()
+        })
+        .await
+        .unwrap_or_default();
+        *self.inner.runtime.managed_codex_displays.write().await = (now, displays);
+    }
+
     /// Probes local usage for all enrolled accounts, upserts updated usage into the ledger,
     /// persists `pool.json`, broadcasts `PoolEvent::AccountUpdated` and `PoolEvent::UsageObserved`
     /// for each updated account, and returns the updated [`PoolSnapshot`].
@@ -2225,22 +2339,56 @@ impl DaemonState {
             .filter(|account| crate::trail::local_enrollment(account, self.host_id()))
             .collect();
         let archive = crate::trail::archive();
-        let updated = crate::probe::probe_observations(
-            &accounts,
-            home_dir,
-            now,
-            agy_bin,
-            claude_bin,
-            codex_bin,
-            archive.is_some(),
-        )
-        .await;
+        let (updated, (), ()) = tokio::join!(
+            crate::probe::probe_observations(
+                &accounts,
+                home_dir,
+                now,
+                agy_bin,
+                claude_bin,
+                codex_bin,
+                archive.is_some(),
+            ),
+            self.refresh_native_login(&accounts, agy_bin, home_dir),
+            self.refresh_managed_display(&accounts, home_dir, now)
+        );
         let mut bindings = BTreeMap::new();
+        let mut needs_seat_comparison = false;
         if !updated.is_empty() {
             let stored_accounts = {
                 let mut ledger = self.inner.ledger.write().await;
                 let mut stored = Vec::with_capacity(updated.len());
                 for (account, identity) in updated {
+                    if account.provider == ProviderKind::Codex
+                        && account
+                            .id
+                            .0
+                            .starts_with(vapor_providers::managed_codex::PREFIX)
+                    {
+                        if let Some(mut current) = ledger.get_account(&account.id).cloned()
+                            && current.provider == account.provider
+                            && current.host_id == account.host_id
+                            && current.pinned_host == account.pinned_host
+                            && current.config_dir == account.config_dir
+                        {
+                            if vapor_providers::onboarding::managed_readiness_owned(
+                                &current.readiness,
+                            ) {
+                                if account.readiness == AccountReadiness::Ready
+                                    && current.readiness != AccountReadiness::Ready
+                                {
+                                    // A newly qualified identity may be an alias of an enrolled native or work seat.
+                                    needs_seat_comparison = true;
+                                } else {
+                                    current.readiness = account.readiness;
+                                }
+                            }
+                            current.usage = account.usage;
+                            ledger.upsert_account(current.clone());
+                            stored.push((current, identity));
+                        }
+                        continue;
+                    }
                     if let Some(current) = ledger.get_account(&account.id)
                         && current.provider == account.provider
                         && current.host_id == account.host_id
@@ -2294,6 +2442,13 @@ impl DaemonState {
             }
         }
 
+        if needs_seat_comparison {
+            self.reconcile_local_accounts(
+                home_dir,
+                vapor_providers::onboarding::Reconcile::Enrolled,
+            )
+            .await?;
+        }
         let pending: Vec<_> = bindings
             .iter()
             .map(|(id, b)| (id.clone(), b.key.clone(), b.at))
@@ -2408,6 +2563,28 @@ impl DaemonState {
         };
 
         if account.provider == ProviderKind::Codex {
+            let owner_home = default_home_dir();
+            let profile = account
+                .config_dir
+                .as_ref()
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from))
+                .unwrap_or_else(|| owner_home.join(".codex"));
+            if account
+                .id
+                .0
+                .starts_with(vapor_providers::managed_codex::PREFIX)
+                || vapor_providers::managed_codex::owns_profile(&owner_home, &profile)
+            {
+                return Ok(ClaimResetResponse {
+                    account_id: account_id.clone(),
+                    provider: account.provider,
+                    status: ClaimResetStatus::Unavailable,
+                    reason: Some("This account's reset is managed by Diocles".into()),
+                    claim_url: None,
+                    source: "diocles".into(),
+                });
+            }
             let codex_bin = crate::probe::resolve_codex_bin();
             let config_dir = account.config_dir.as_deref().map(PathBuf::from);
             let state_dir = self
@@ -2911,11 +3088,11 @@ impl DaemonState {
             return;
         };
 
-        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        if tokio::runtime::Handle::try_current().is_err() {
             return;
-        };
+        }
 
-        handle.spawn(async move {
+        spawn_background(async move {
             #[cfg(unix)]
             let mut command = {
                 let mut c = tokio::process::Command::new("sh");
@@ -3160,6 +3337,91 @@ fn cap_listed_projects(mut projects: Vec<ProjectInfo>) -> Vec<ProjectInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn managed_directory_label_is_private_across_import_snapshot_probe_and_events() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::Request,
+        };
+        use tower::ServiceExt;
+        use vapor_providers::onboarding::{LocalAccountInventory, ManagedCandidate};
+        let fixture = tempfile::tempdir().unwrap();
+        let home = fixture.path().to_path_buf();
+        let path = home.join("pool.json");
+        let state = DaemonState::new(Default::default(), Some(path.clone()), None)
+            .with_home_dir(home.clone());
+        let mut events = state.subscribe();
+        let label = "synthetic-owner@example.test";
+        let mut inventory = LocalAccountInventory::default();
+        inventory.add_managed(ManagedCandidate {
+            profile_key: "a".repeat(64),
+            label: label.into(),
+            ready: true,
+            reason: "ready".into(),
+            identity: None,
+        });
+        let applied = inventory.apply(&mut PoolLedger::new());
+        assert!(
+            !serde_json::to_string(&applied.response)
+                .unwrap()
+                .contains(label)
+        );
+        state
+            .upsert_account(applied.changed[0].clone())
+            .await
+            .unwrap();
+        *state.inner.runtime.managed_codex_displays.write().await =
+            (DaemonState::now_secs(), applied.managed_displays);
+        assert!(
+            !serde_json::to_string(&events.recv().await.unwrap())
+                .unwrap()
+                .contains(label)
+        );
+        assert!(!std::fs::read_to_string(&path).unwrap().contains(label));
+        for (router, local) in [
+            (crate::http::router(state.clone()), true),
+            (crate::http::relay_router(state.clone()), false),
+        ] {
+            for (verb, path) in [("GET", "/v1/snapshot"), ("POST", "/v1/probe")] {
+                let res = router
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(verb)
+                            .uri(path)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(res.status(), 200);
+                let snap: PoolSnapshot =
+                    serde_json::from_slice(&to_bytes(res.into_body(), 65536).await.unwrap())
+                        .unwrap();
+                assert_eq!(
+                    snap.accounts[0].label,
+                    if local { label } else { "Codex work aaaaaaaa" }
+                );
+                assert_eq!(
+                    snap.accounts[0]
+                        .facets
+                        .contains_key("vapor-managed-display"),
+                    local
+                );
+            }
+        }
+        let mut custom = applied.changed[0].clone();
+        custom.label = "Operator nickname".into();
+        state.upsert_account(custom).await.unwrap();
+        let direct = state.local_snapshot().await;
+        assert_eq!(direct.accounts[0].label, "Operator nickname");
+        assert!(
+            !direct.accounts[0]
+                .facets
+                .contains_key("vapor-managed-display")
+        );
+    }
 
     #[tokio::test]
     async fn measured_runway_is_visible_only_in_direct_local_snapshots() {
