@@ -7,7 +7,9 @@ use rquickjs::{Context, Function, Module, Runtime};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
-use vapor_proto::{NameTaskOutput, SlotAdviceMode, StackAxis, ViewNode};
+use vapor_proto::{
+    NameTaskOutput, SlotAdviceMode, StackAxis, ViewNode, WorkspacePage, valid_workspace_page_id,
+};
 
 /// Default instruction-fuel cap per UI slot evaluation (`<= 50 ms`).
 pub const DEFAULT_SLOT_FUEL: u64 = 40_000;
@@ -108,11 +110,14 @@ fn substitute_default_slot(
     }
 }
 
+type PageLabels = Vec<(String,String)>;
+
 #[derive(Debug)]
 struct Plugin {
     id: String,
     js: String,
     slots: Vec<String>,
+    pages: PageLabels,
     limits: TsSandboxLimits,
     permissions: Option<vapor_proto::PluginPermissions>,
 }
@@ -282,12 +287,25 @@ impl TsPluginEngine {
         let descriptor = run(
             limits,
             Some(&js),
-            "[__plugin.id,Object.keys(__plugin.slots ?? {})]",
+            r#"[__plugin.id,Object.keys(__plugin.slots ?? {}),
+            Object.entries(__plugin.pages ?? {}).slice(0,64)
+              .filter(([id,p]) => id.length <= 128 && typeof p?.render === 'function')
+              .map(([id,p]) => [id,typeof p.title === 'string' ? p.title.slice(0,120) : id])
+        ]"#,
             &Value::Null,
             "",
         )?;
-        let (declared, slots): (String, Vec<String>) =
+        let (declared, slots, mut pages): (String, Vec<String>, PageLabels) =
             serde_json::from_value(descriptor).map_err(|e| e.to_string())?;
+        pages.retain(|(id, _)| valid_workspace_page_id(id));
+        for (page, title) in &mut pages {
+            let trimmed = title.trim();
+            *title = if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                page.clone()
+            } else {
+                trimmed.into()
+            };
+        }
         if declared != id
             && !vapor_store::personal_lens_parent(id).is_some_and(|(_, parent)| parent == declared)
         {
@@ -297,6 +315,7 @@ impl TsPluginEngine {
             id: id.into(),
             js,
             slots,
+            pages,
             limits,
             permissions: None,
         };
@@ -427,6 +446,28 @@ impl TsPluginEngine {
         }
         Ok(node)
     }
+    pub fn workspace_pages(&self) -> Vec<WorkspacePage> {
+        let mut pages = BTreeMap::new();
+        for plugin in self
+            .plugins
+            .iter()
+            .rev()
+            .filter(|p| p.permits("workspace.pages"))
+        {
+            for (id, title) in &plugin.pages {
+                if pages.len() == 256 {
+                    break;
+                }
+                pages.entry(id.clone()).or_insert_with(|| WorkspacePage {
+                    id: id.clone(),
+                    title: title.clone(),
+                    plugin_id: plugin.id.clone(),
+                });
+            }
+        }
+        pages.into_values().collect()
+    }
+
     pub fn evaluate_page(&self, id: &str, arg: &Value) -> Result<ViewNode, String> {
         for p in self
             .plugins
@@ -466,5 +507,43 @@ impl TsPluginEngine {
         )?
         .as_u64()
         .unwrap_or(0))
+    }
+}
+
+#[cfg(test)]
+mod page_directory_tests {
+    use super::*;
+    #[test]
+    fn discovers_granted_renderers_with_the_same_precedence_as_evaluation() {
+        let mut engine = TsPluginEngine::new();
+        engine
+            .register_ts_plugin("@vapor/forum", crate::FORUM_PLUGIN_TS)
+            .unwrap();
+        let custom = r#"export default definePlugin({id:"local/amend", pages:{
+            forum:{title:"Our forum",render(){return {kind:"text",text:"hello"}}},
+            review:{title:" Review ",render(){return {kind:"text",text:"review"}}},
+            "invalid id":{render(){}}, config:{title:"data"}
+        }})"#;
+        engine.register_ts_plugin("local/amend", custom).unwrap();
+        let catalog = engine.workspace_pages();
+        assert_eq!(
+            catalog
+                .iter()
+                .map(|p| (p.id.as_str(), p.title.as_str(), p.plugin_id.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("forum", "Our forum", "local/amend"),
+                ("review", "Review", "local/amend")
+            ]
+        );
+        engine.plugins.last_mut().unwrap().permissions = Some(Default::default());
+        assert_eq!(
+            engine.workspace_pages(),
+            [WorkspacePage {
+                id: "forum".into(),
+                title: "Forum".into(),
+                plugin_id: "@vapor/forum".into()
+            }]
+        );
     }
 }

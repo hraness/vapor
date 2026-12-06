@@ -86,6 +86,9 @@ impl SurfaceCore {
         let default = serde_json::from_str(&default_json).map_err(error)?;
         serde_json::to_string(&self.store.evaluate_slot(&slot, &entity, default)).map_err(error)
     }
+    pub fn workspace_pages(&self) -> Result<String, SurfaceError> {
+        serde_json::to_string(&self.store.workspace_pages()).map_err(|e| invalid(e.to_string()))
+    }
     pub fn evaluate_page(&self, page: String, state_json: String) -> Result<String, SurfaceError> {
         let state = serde_json::from_str(&state_json).map_err(|e| SurfaceError::Invalid {
             message: e.to_string(),
