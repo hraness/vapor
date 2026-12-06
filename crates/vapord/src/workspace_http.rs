@@ -271,7 +271,7 @@ async fn embed_texts(inputs: &[String], purpose: &str) -> Option<Vec<([i8; 256],
                 return None;
             }
             let mut bits = [0u8; 32];
-            for (out, pair) in bits.iter_mut().zip(digits.chunks_exact(2)) {
+            for (out, pair) in bits.iter_mut().zip(digits.as_chunks::<2>().0) {
                 *out = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
             }
             let vector: [i8; 256] = item.vec_int8.try_into().ok()?;
