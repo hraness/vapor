@@ -26,6 +26,7 @@ pub struct ReplicaStatus {
 #[derive(uniffi::Object)]
 pub struct SurfaceReplica {
     db: VaporStore,
+    #[cfg(any(test, feature = "native-session"))]
     syncing: std::sync::atomic::AtomicBool,
 }
 
@@ -40,6 +41,7 @@ impl SurfaceReplica {
             ));
         }
         Ok(Arc::new(Self {
+            #[cfg(any(test, feature = "native-session"))]
             syncing: false.into(),
             db: VaporStore::open(Path::new(&path), &device_id).map_err(invalid)?,
         }))
@@ -105,6 +107,74 @@ impl SurfaceReplica {
         Ok(())
     }
 
+    /// Only explicitly host-stamped replicated rows are eligible on a paired client.
+    pub fn history(
+        &self,
+        host: String,
+        query: String,
+        before_time: Option<String>,
+        before_id: Option<String>,
+        limit: u32,
+    ) -> Result<String, SurfaceError> {
+        self.confirmed()?;
+        if host.is_empty()
+            || host.len() > 256
+            || host.chars().any(char::is_control)
+            || query.len() > 256
+        {
+            return Err(invalid("Invalid host or history query"));
+        }
+        let before = match (before_time, before_id) {
+            (None, None) => None,
+            (Some(at), Some(id))
+                if at
+                    .parse::<i64>()
+                    .is_ok_and(|v| v >= 0 && at == v.to_string())
+                    && !id.is_empty()
+                    && id.len() <= 2048
+                    && !id.chars().any(char::is_control) =>
+            {
+                Some(vapor_store::HistoryCursor {
+                    updated_at_secs: at,
+                    id,
+                })
+            }
+            _ => return Err(invalid("Invalid history cursor")),
+        };
+        let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
+        let page = self
+            .db
+            .task_history(
+                &host,
+                false,
+                before.as_ref(),
+                limit as usize,
+                &terms,
+                |row| crate::presenter::matches_query(row, &terms),
+            )
+            .map_err(invalid)?;
+        serde_json::to_string(&page).map_err(|e| invalid(e.to_string()))
+    }
+
+    pub fn facet(
+        &self,
+        kind: String,
+        id: String,
+        namespace: String,
+    ) -> Result<Option<String>, SurfaceError> {
+        self.confirmed()?;
+        self.db
+            .record_facet(&kind, &id, &namespace)
+            .map_err(invalid)?
+            .map(|value| serde_json::to_string(&value))
+            .transpose()
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    pub fn suspend_access(&self) -> Result<(), SurfaceError> {
+        self.db.confirm_paired_sync(0).map_err(invalid)
+    }
+
     pub fn icon(&self, sha256: String) -> Result<Option<Vec<u8>>, SurfaceError> {
         self.confirmed()?;
         if sha256.len() != 64 || !sha256.bytes().all(|c| c.is_ascii_hexdigit()) {
@@ -134,6 +204,7 @@ pub struct ReplicaSyncResult {
 }
 
 // An unacknowledged write remains in SQLite even if entitlement is revoked.
+#[cfg(any(test, feature = "native-session"))]
 impl SurfaceReplica {
     async fn sync_with(
         &self,
@@ -201,6 +272,89 @@ impl SurfaceReplica {
             more,
             write_error: page.write_error,
         })
+    }
+}
+
+#[cfg(feature = "native-session")]
+mod network {
+    use super::*;
+    use std::sync::atomic::{AtomicU16, Ordering};
+
+    struct Paired<'a> {
+        endpoint: &'a str,
+        bearer: &'a str,
+        denied: AtomicU16,
+    }
+    impl vapor_store::replication::ReplicaTransport for Paired<'_> {
+        async fn call(
+            &self,
+            method: &str,
+            path: &str,
+            body: Vec<u8>,
+            mime: &str,
+        ) -> Result<Vec<u8>, String> {
+            let limit = if method == "GET" && path.starts_with("/api/relay/v1/blobs/") {
+                vapor_store::sync_blobs::MAX_BLOB
+            } else if path.starts_with("/api/relay/v1/sync/pull?") {
+                1_048_576
+            } else {
+                65_536
+            };
+            let response = crate::network_session::paired_request(
+                self.endpoint,
+                self.bearer,
+                method,
+                path,
+                body,
+                mime,
+                limit as u32,
+            )
+            .await
+            .map_err(|e| {
+                if e.to_string() == "HTTP response exceeds byte limit" {
+                    "sync response exceeded limit".to_string()
+                } else {
+                    e.to_string()
+                }
+            })?;
+            if matches!(response.status, 401..=403) {
+                self.denied.store(response.status, Ordering::Relaxed);
+            }
+            if !(200..300).contains(&response.status) {
+                return Err(format!("Relay returned HTTP {}", response.status));
+            }
+            Ok(response.body)
+        }
+    }
+
+    #[uniffi::export]
+    impl SurfaceReplica {
+        /// One bounded push and pull. A returning caller can continue while the server has more pages.
+        pub async fn synchronize(
+            &self,
+            endpoint: String,
+            bearer: String,
+        ) -> Result<ReplicaSyncResult, SurfaceError> {
+            let origin = endpoint
+                .trim_end_matches('/')
+                .trim_end_matches("/api/relay");
+            let client = Paired {
+                endpoint: origin,
+                bearer: &bearer,
+                denied: 0.into(),
+            };
+            let result = self.sync_with(origin, &client).await;
+            let status = client.denied.load(Ordering::Relaxed);
+            if status != 0 {
+                self.suspend_access()?;
+                return Ok(ReplicaSyncResult {
+                    status,
+                    more: false,
+                    write_error: None,
+                });
+            }
+            result
+        }
     }
 }
 
