@@ -37,6 +37,7 @@ pub use ts_runtime::{
     TsSandboxLimits, compose_slot_advice,
 };
 pub use ts_strip::strip_typescript;
+pub use vapor_proto::{WorkspacePage, valid_workspace_page_id};
 pub use wasm_compute::WasmComputeInstance;
 
 struct CoreInner {
@@ -78,6 +79,9 @@ impl AppCoreStore {
         let mut ts_engine = TsPluginEngine::new();
         ts_engine.register_ts_plugin("@vapor/bonsai-namer", BONSAI_NAMER_TS)?;
         ts_engine.register_ts_plugin("@vapor/forum", FORUM_PLUGIN_TS)?;
+        for plugin in db.list_registered_plugins()? {
+            ts_engine.register_installed_plugin(&plugin)?;
+        }
 
         Ok(Self {
             db,
@@ -298,6 +302,15 @@ impl AppCoreStore {
     pub fn register_ts_plugin(&self, id: &str, ts_source: &str) -> Result<(), String> {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.ts_engine.register_ts_plugin(id, ts_source)
+    }
+
+    /// Lists renderer-backed pages available to this local device.
+    pub fn workspace_pages(&self) -> Vec<WorkspacePage> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ts_engine
+            .workspace_pages()
     }
 
     /// Lists loaded TypeScript plugin IDs.

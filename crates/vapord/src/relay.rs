@@ -566,6 +566,11 @@ pub async fn execute_rpc(
         ("GET", ["", "v1", "forum"] | ["", "v1", "forum", "snapshot" | "threads"]) => true,
         ("POST", ["", "v1", "ui", "session-visuals" | "session-slots"]) => true,
         ("POST", ["", "v1", "forum", "posts"]) => true,
+        ("GET", ["", "v1", "registry", "blobs", file]) => file
+            .strip_suffix(".vpkg")
+            .is_some_and(crate::registry::valid_digest),
+        ("GET", ["", "v1", "registry"])
+        | ("POST", ["", "v1", "registry", "preview" | "install"]) => true,
         ("POST", ["", "v1", "forum", "questions", id, "answer"]) => {
             !id.is_empty()
                 && id

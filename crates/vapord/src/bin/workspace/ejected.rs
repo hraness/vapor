@@ -229,7 +229,8 @@ mod tests {
         let file = dir.join("plugin.ts");
         let database = root.join("vapor.db");
         let left = VaporStore::open(&database, "editor").unwrap();
-        let right = VaporStore::open_in_memory("viewer").unwrap();
+        let viewer_path = root.join("viewer.db");
+        let right = VaporStore::open(&viewer_path, "viewer").unwrap();
         let builtin = vapor_app_core::BONSAI_NAMER_TS;
         fs::write(&file, builtin).unwrap();
         publish_one(&left, &database, &root, "bonsai-namer", builtin).unwrap();
@@ -268,13 +269,7 @@ mod tests {
             .install_signed_package(&bytes, &offer.publisher, true, 2)
             .unwrap();
         let mut engine = TsPluginEngine::new();
-        engine
-            .register_approved_plugin(
-                &installed.plugin_id,
-                installed.source_ts.as_deref().unwrap(),
-                installed.approved_permissions,
-            )
-            .unwrap();
+        engine.register_installed_plugin(&installed).unwrap();
         assert!(
             matches!(engine.evaluate_slot("session.row.title",&serde_json::json!({}),ViewNode::DefaultSlot).unwrap(),ViewNode::BadgePill{label,..} if label=="Personal")
         );
@@ -311,6 +306,37 @@ mod tests {
             .expect("signed Forum offer");
         assert_eq!(forum_package.permissions.facets_read, ["@vapor/forum"]);
         assert!(forum_package.permissions.ml.is_empty());
+        let raw = serde_json::to_vec(&forum_package).unwrap();
+        let (publisher, _) = vapor_store::personal_lens_parent(&forum_package.id).unwrap();
+        let (approved, _) = right
+            .install_signed_package(&raw, publisher, true, 3)
+            .unwrap();
+        drop(right);
+        let reopened = vapor_app_core::AppCoreStore::open(&viewer_path, "viewer").unwrap();
+        let page = reopened
+            .workspace_pages()
+            .into_iter()
+            .find(|p| p.id == "forum")
+            .unwrap();
+        assert_eq!(page.plugin_id, forum_package.id);
+        assert!(matches!(
+            reopened
+                .evaluate_page("forum", &serde_json::json!({}))
+                .unwrap(),
+            ViewNode::DefaultSlot
+        ));
+        let mut scoped = TsPluginEngine::new();
+        scoped
+            .register_ts_plugin("@vapor/forum", vapor_app_core::FORUM_PLUGIN_TS)
+            .unwrap();
+        let mut denied = approved.clone();
+        denied.approved_permissions.facets_read.clear();
+        scoped.register_installed_plugin(&denied).unwrap();
+        assert_eq!(scoped.workspace_pages()[0].plugin_id, "@vapor/forum");
+        denied.approved_permissions.facets_read.push("*".into());
+        assert!(scoped.register_installed_plugin(&denied).is_err());
+        let other = vapor_app_core::AppCoreStore::new_in_memory("another-device").unwrap();
+        assert_eq!(other.workspace_pages()[0].plugin_id, "@vapor/forum");
         drop(left);
         fs::remove_dir_all(&root).unwrap();
     }

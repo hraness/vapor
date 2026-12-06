@@ -7,7 +7,9 @@ use rquickjs::{Context, Function, Module, Runtime};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
-use vapor_proto::{NameTaskOutput, SlotAdviceMode, StackAxis, ViewNode};
+use vapor_proto::{
+    NameTaskOutput, SlotAdviceMode, StackAxis, ViewNode, WorkspacePage, valid_workspace_page_id,
+};
 
 /// Default instruction-fuel cap per UI slot evaluation (`<= 50 ms`).
 pub const DEFAULT_SLOT_FUEL: u64 = 40_000;
@@ -108,11 +110,14 @@ fn substitute_default_slot(
     }
 }
 
+type PageLabels = Vec<(String, String)>;
+
 #[derive(Debug)]
 struct Plugin {
     id: String,
     js: String,
     slots: Vec<String>,
+    pages: PageLabels,
     limits: TsSandboxLimits,
     permissions: Option<vapor_proto::PluginPermissions>,
 }
@@ -282,12 +287,25 @@ impl TsPluginEngine {
         let descriptor = run(
             limits,
             Some(&js),
-            "[__plugin.id,Object.keys(__plugin.slots ?? {})]",
+            r#"[__plugin.id,Object.keys(__plugin.slots ?? {}),
+            Object.entries(__plugin.pages ?? {}).slice(0,64)
+              .filter(([id,p]) => id.length <= 128 && typeof p?.render === 'function')
+              .map(([id,p]) => [id,typeof p.title === 'string' ? p.title.slice(0,120) : id])
+        ]"#,
             &Value::Null,
             "",
         )?;
-        let (declared, slots): (String, Vec<String>) =
+        let (declared, slots, mut pages): (String, Vec<String>, PageLabels) =
             serde_json::from_value(descriptor).map_err(|e| e.to_string())?;
+        pages.retain(|(id, _)| valid_workspace_page_id(id));
+        for (page, title) in &mut pages {
+            let trimmed = title.trim();
+            *title = if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+                page.clone()
+            } else {
+                trimmed.into()
+            };
+        }
         if declared != id
             && !vapor_store::personal_lens_parent(id).is_some_and(|(_, parent)| parent == declared)
         {
@@ -297,6 +315,7 @@ impl TsPluginEngine {
             id: id.into(),
             js,
             slots,
+            pages,
             limits,
             permissions: None,
         };
@@ -307,19 +326,46 @@ impl TsPluginEngine {
         }
         Ok(())
     }
-    pub fn register_approved_plugin(
+    /// Load executable code only when both the stored signature and local grant match.
+    pub fn register_installed_plugin(
         &mut self,
-        id: &str,
-        source: &str,
-        scopes: vapor_proto::PluginPermissions,
+        p: &vapor_store::RegisteredPluginRecord,
     ) -> Result<(), String> {
-        if id.starts_with("@vapor/") {
-            return Err("reserved plugin identity".into());
+        if !p.enabled {
+            self.plugins.retain(|entry| entry.id != p.plugin_id);
+            if p.plugin_id == "@vapor/bonsai-namer" {
+                self.register_ts_plugin(&p.plugin_id, crate::BONSAI_NAMER_TS)?;
+            }
+            if p.plugin_id == "@vapor/forum" {
+                self.register_ts_plugin(&p.plugin_id, crate::FORUM_PLUGIN_TS)?;
+            }
+            return Ok(());
         }
-        self.register_ts_plugin(id, source)?;
-        if let Some(p) = self.plugins.iter_mut().find(|p| p.id == id) {
-            p.permissions = Some(scopes);
+        let source = p
+            .source_ts
+            .as_deref()
+            .ok_or("missing installed plugin code")?;
+        vapor_store::verify_package_publisher(&p.plugin_id, &p.signer_pubkey_hex)?;
+        vapor_store::verify_plugin_bundle_ed25519(
+            &p.signer_pubkey_hex,
+            &p.signature_hex,
+            &p.plugin_id,
+            &p.version,
+            source.as_bytes(),
+            &p.permissions,
+        )?;
+        if vapor_store::diff_plugin_permissions(Some(&p.permissions), &p.approved_permissions)
+            .requires_approval()
+        {
+            return Err("grant exceeds signed permissions".into());
         }
+        self.register_ts_plugin(&p.plugin_id, source)?;
+        let registered = self
+            .plugins
+            .iter_mut()
+            .find(|entry| entry.id == p.plugin_id)
+            .ok_or("missing installed plugin")?;
+        registered.permissions = Some(p.approved_permissions.clone());
         Ok(())
     }
 
@@ -396,40 +442,137 @@ impl TsPluginEngine {
         }
         Ok(node)
     }
-    pub fn evaluate_page(&self, id: &str, arg: &Value) -> Result<ViewNode, String> {
-        for p in self
+    fn workspace_page_owners(&self) -> BTreeMap<&str, (&Plugin, &str)> {
+        let mut pages = BTreeMap::new();
+        for plugin in self
             .plugins
             .iter()
             .rev()
             .filter(|p| p.permits("workspace.pages"))
         {
-            let Ok(value) = run(
-                p.limits,
-                Some(&p.js),
-                "__plugin.pages?.[__key]?.render(__arg)",
-                &p.input(arg),
-                id,
-            ) else {
-                continue;
-            };
-            if !value.is_null() {
-                return serde_json::from_value(value).map_err(|e| e.to_string());
+            for (id, title) in &plugin.pages {
+                // Only the trusted Forum package receives the private Forum snapshot. Reserve
+                // capacity for it even when many ordinary workspace pages are installed.
+                if id == "forum" {
+                    let personal_forum = vapor_store::personal_lens_parent(&plugin.id)
+                        .is_some_and(|(_, parent)| parent == "@vapor/forum")
+                        && plugin.permissions.as_ref().is_some_and(|grants| {
+                            grants.facets_read.iter().any(|name| name == "@vapor/forum")
+                        });
+                    if plugin.id != "@vapor/forum" && !personal_forum {
+                        continue;
+                    }
+                } else if pages.len() >= 255 {
+                    continue;
+                }
+                pages.entry(id.as_str()).or_insert((plugin, title.as_str()));
             }
         }
-        Err(format!("unknown plugin page {id}"))
+        pages
+    }
+    pub fn workspace_pages(&self) -> Vec<WorkspacePage> {
+        self.workspace_page_owners()
+            .into_iter()
+            .map(|(id, (plugin, title))| WorkspacePage {
+                id: id.into(),
+                title: title.into(),
+                plugin_id: plugin.id.clone(),
+            })
+            .collect()
+    }
+    pub fn evaluate_page(&self, id: &str, arg: &Value) -> Result<ViewNode, String> {
+        let (plugin, _) = self
+            .workspace_page_owners()
+            .get(id)
+            .copied()
+            .ok_or_else(|| format!("unknown plugin page {id}"))?;
+        let value = run(
+            plugin.limits,
+            Some(&plugin.js),
+            "__plugin.pages?.[__key]?.render(__arg)",
+            &plugin.input(arg),
+            id,
+        )?;
+        serde_json::from_value(value).map_err(|e| format!("invalid page from {}: {e}", plugin.id))
     }
     pub fn evaluate_badge_count(&self, id: &str, arg: &Value) -> Result<u64, String> {
-        let Some(p) = self.plugins.iter().find(|p| p.id == id) else {
+        let Some(p) = self
+            .plugins
+            .iter()
+            .find(|p| p.id == id && p.permits("workspace.pages"))
+        else {
             return Ok(0);
         };
         Ok(run(
             p.limits,
             Some(&p.js),
             "__plugin.badgeCount?.(__arg)",
-            arg,
+            &p.input(arg),
             id,
         )?
         .as_u64()
         .unwrap_or(0))
+    }
+}
+
+#[cfg(test)]
+mod page_directory_tests {
+    use super::*;
+    #[test]
+    fn pages_render_only_from_the_advertised_owner() {
+        let mut engine = TsPluginEngine::new();
+        engine.register_ts_plugin("local/reports",r#"export default definePlugin({id:"local/reports",pages:{reports:{render(){return {kind:"default_slot"}}}}})"#).unwrap();
+        let broken = r#"export default definePlugin({id:"local/broken",pages:{reports:{title:"My reports",render(){throw Error("page unavailable")}}}})"#;
+        engine.register_ts_plugin("local/broken", broken).unwrap();
+        assert_eq!(engine.workspace_pages()[0].plugin_id, "local/broken");
+        assert!(engine.evaluate_page("reports", &json!({})).is_err());
+        let overflow = r#"const pages={}; for(let i=0;i<64;i++){pages["page"+i]={render(){return {kind:"default_slot"}}}} pages.reports={render(){return {kind:"default_slot"}}}; export default definePlugin({id:"local/overflow",pages})"#;
+        engine
+            .register_ts_plugin("local/overflow", overflow)
+            .unwrap();
+        assert_eq!(
+            engine
+                .workspace_pages()
+                .iter()
+                .find(|p| p.id == "reports")
+                .unwrap()
+                .plugin_id,
+            "local/broken"
+        );
+        assert!(engine.evaluate_page("reports", &json!({})).is_err());
+    }
+
+    #[test]
+    fn discovers_granted_renderers_with_the_same_precedence_as_evaluation() {
+        let mut engine = TsPluginEngine::new();
+        engine
+            .register_ts_plugin("@vapor/forum", crate::FORUM_PLUGIN_TS)
+            .unwrap();
+        let custom = r#"export default definePlugin({id:"local/amend", pages:{
+            forum:{title:"Our forum",render(){return {kind:"text",text:"hello"}}},
+            review:{title:" Review ",render(){return {kind:"text",text:"review"}}},
+            "invalid id":{render(){}}, config:{title:"data"}
+        }})"#;
+        engine.register_ts_plugin("local/amend", custom).unwrap();
+        let catalog = engine.workspace_pages();
+        assert_eq!(
+            catalog
+                .iter()
+                .map(|p| (p.id.as_str(), p.title.as_str(), p.plugin_id.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("forum", "Forum", "@vapor/forum"),
+                ("review", "Review", "local/amend")
+            ]
+        );
+        engine.plugins.last_mut().unwrap().permissions = Some(Default::default());
+        assert_eq!(
+            engine.workspace_pages(),
+            [WorkspacePage {
+                id: "forum".into(),
+                title: "Forum".into(),
+                plugin_id: "@vapor/forum".into()
+            }]
+        );
     }
 }

@@ -24,13 +24,19 @@ pub struct SignedPluginOffer {
     pub bytes: usize,
 }
 
+pub fn verify_package_publisher(id: &str, publisher: &str) -> Result<(), String> {
+    if personal_lens_parent(id).is_some_and(|(owner, _)| !owner.eq_ignore_ascii_case(publisher)) {
+        return Err("ejected lens publisher mismatch".into());
+    }
+    if id.starts_with("@vapor/") && publisher != FIRST_PARTY_PUBLISHER.trim() {
+        return Err("reserved first-party publisher".into());
+    }
+    Ok(())
+}
+
 impl SignedPackage {
     pub fn verify(&self, publisher: &str) -> Result<(), String> {
-        if personal_lens_parent(&self.id)
-            .is_some_and(|(owner, _)| !owner.eq_ignore_ascii_case(publisher))
-        {
-            return Err("ejected lens publisher mismatch".into());
-        }
+        verify_package_publisher(&self.id, publisher)?;
         verify_plugin_bundle_ed25519(
             publisher,
             &self.signature,
@@ -148,9 +154,6 @@ pub(super) fn queue(
     raw: &[u8],
     hlc: &str,
 ) -> Result<(), String> {
-    if package.id.starts_with("@vapor/") {
-        return Ok(());
-    }
     let mut contents: Value = serde_json::from_slice(raw).map_err(|e| e.to_string())?;
     if scrub_secrets(&mut contents) > 0 {
         return Ok(());
@@ -210,7 +213,7 @@ fn save(
 }
 
 pub(super) fn apply(conn: &SqliteConn, ch: &SyncChange) -> Result<(), String> {
-    if ch.pk.starts_with("@vapor/") || ch.pk.len() > 160 {
+    if ch.pk.len() > 160 {
         return Ok(());
     }
     if ch.op == "delete" {

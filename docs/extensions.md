@@ -149,3 +149,16 @@ Each namespace has a separate durable last-write clock and outbox entry. Forum p
 append-only. A facet update transports its entity key, namespace and value only. Provider profiles,
 account configuration and project paths stay on the host. The sync worker binds the SQLite database
 to its verified relay account before uploading or applying any changes.
+
+### Install a signed workspace package
+
+List published packages with `vapor plugin registry list`. The version, publisher and SHA-256 identify an immutable package. Preview it before installing.
+
+```sh
+vapor plugin registry preview <id> <version> <sha256>
+vapor plugin registry install <id> <version> <sha256> <approval-token> --approve
+```
+
+The preview shows the requested capabilities and the permissions the package would gain on this device. An installation uses the token from that preview. A changed local grant or installed revision requires a fresh preview. The official index is published at `https://registry.vapor.town/index.json`. Clients verify the digest, signed source, declared permissions and pinned first-party publisher before installation.
+
+When account sync is enabled, other devices can discover a signed package as an offer. Each device approves its own copy. A paired client can obtain the original verified bytes from its selected host at `GET /v1/registry/blobs/<sha256>.vpkg`. That endpoint returns the publisher, SHA-256, byte count and Base64-encoded package data. The public registry serves immutable package files directly.
