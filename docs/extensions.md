@@ -162,3 +162,5 @@ vapor plugin registry install <id> <version> <sha256> <approval-token> --approve
 The preview shows the requested capabilities and the permissions the package would gain on this device. An installation uses the token from that preview. A changed local grant or installed revision requires a fresh preview. The official index is published at `https://registry.vapor.town/index.json`. Clients verify the digest, signed source, declared permissions and pinned first-party publisher before installation.
 
 When account sync is enabled, other devices can discover a signed package as an offer. Each device approves its own copy. A paired client can obtain the original verified bytes from its selected host at `GET /v1/registry/blobs/<sha256>.vpkg`. That endpoint returns the publisher, SHA-256, byte count and Base64-encoded package data. The public registry serves immutable package files directly.
+
+The published package also has a detached signature at `blobs/<sha256>.vpkg.minisig`. Pin `registry/publisher.minisign.pub` from the verified Vapor release source and run `minisign -V -H -p publisher.minisign.pub -m <sha256>.vpkg` with both files in the same directory.

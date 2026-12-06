@@ -31,7 +31,11 @@ jobs:
           ref: ${{ github.event.pull_request.base.sha }}
           path: prior-revision
           sparse-checkout: registry
-      - run: python3 scripts/verify-plugin-registry.py --previous prior-revision/registry/index.json
+      - name: Verify embedded and detached official signatures
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y minisign
+          python3 scripts/verify-plugin-registry.py --minisign minisign --previous prior-revision/registry/index.json
   sign:
     needs: verify
     if: github.ref == 'refs/heads/main'
