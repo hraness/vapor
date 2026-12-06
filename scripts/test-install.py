@@ -52,7 +52,8 @@ with tempfile.TemporaryDirectory(prefix="vapor-install-test-") as temporary:
     # its leases while avoiding repeated packaging of test-only symbol tables.
     shipped_daemon = payload / "vapord"
     shutil.copy2(daemon_binary, shipped_daemon)
-    subprocess.run(["strip", "-S", str(shipped_daemon)], check=True)
+    if sys.platform.startswith("linux") and cli_binary is None:
+        subprocess.run(["strip", "--strip-all", str(shipped_daemon)], check=True)
     shutil.copy2(shipped_daemon, installed / "vapord")
     executable(installed / "vapor", "#!/bin/sh\nprintf 'previous CLI\\n'\n")
     if cli_binary:
