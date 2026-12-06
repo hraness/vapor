@@ -34,6 +34,9 @@ use vapor_proto::{
     PluginPermissions, SyncChange, SyncOp, TaskRecord,
 };
 
+mod history;
+pub use history::{HistoryCursor, HistoryPage};
+
 pub use hlc::{HlcClock, normalize_device_hex16};
 pub use plugins::{
     PermissionDiff, RegisteredPluginRecord, diff_plugin_permissions, generate_ed25519_keypair,
@@ -237,6 +240,7 @@ CREATE TABLE IF NOT EXISTS core_tasks (
     deleted INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_core_tasks_updated ON core_tasks(deleted, updated_at_secs DESC);
+CREATE INDEX IF NOT EXISTS idx_core_tasks_history ON core_tasks(deleted, updated_at_secs DESC, id DESC);
 
 -- Trigger-deduplicated outbox on core_tasks: 50 rapid local updates to one task collapse into 1 outbox row!
 CREATE TRIGGER IF NOT EXISTS trg_core_tasks_outbox_ins
@@ -2955,6 +2959,63 @@ mod tests {
             title_pinned: false,
             facets: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn large_history_preview_preserves_durable_prompt_and_next_page() {
+        let db = VaporStore::open_in_memory("large-history").unwrap();
+        let mut huge = sample_task("long", "long", 200);
+        huge.prompt = "界".repeat(200_000);
+        db.upsert_task(&huge).unwrap();
+        db.upsert_task(&sample_task("ordinary", "old", 100))
+            .unwrap();
+        let page = db.task_history(None, 1, |_| true).unwrap();
+        assert_eq!(page.preview_ids, ["long"]);
+        assert!(serde_json::to_vec(&page).unwrap().len() <= 512 * 1024);
+        assert_eq!(db.get_task("long").unwrap().unwrap().prompt, huge.prompt);
+        let next = db
+            .task_history(page.next_cursor.as_ref(), 1, |_| true)
+            .unwrap();
+        assert_eq!(next.tasks[0].id, "ordinary");
+    }
+
+    #[test]
+    fn history_pages_past_live_cap_with_ties_removals_search_and_resume() {
+        let db = VaporStore::open_in_memory("history").unwrap();
+        for n in 0..141 {
+            db.upsert_task(&sample_task(
+                &format!("session-{n:03}"),
+                if n == 2 { "needle" } else { "ordinary" },
+                100 + n / 100,
+            ))
+            .unwrap();
+        }
+        db.remove_task("session-128", 105).unwrap();
+        let mut ids = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = db.task_history(cursor.as_ref(), 19, |_| true).unwrap();
+            ids.extend(page.tasks.into_iter().map(|t| t.id));
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(ids.len(), 140);
+        assert_eq!(ids.first().unwrap(), "session-140");
+        assert_eq!(ids.last().unwrap(), "session-000");
+        assert_eq!(
+            ids.iter().collect::<std::collections::HashSet<_>>().len(),
+            140
+        );
+        assert!(!ids.iter().any(|id| id == "session-128"));
+        let first = db.task_history(None, 2, |t| t.title == "needle").unwrap();
+        assert!(first.tasks.is_empty());
+        let next = db
+            .task_history(first.next_cursor.as_ref(), 2, |t| t.title == "needle")
+            .unwrap();
+        assert_eq!(next.tasks[0].id, "session-002");
+        assert!(next.next_cursor.is_none());
     }
 
     #[test]

@@ -267,7 +267,7 @@ impl SessionBrowser {
     }
 }
 
-fn matches_query(task: &TaskRecord, tokens: &[String]) -> bool {
+pub fn matches_query(task: &TaskRecord, tokens: &[String]) -> bool {
     if tokens.is_empty() {
         return true;
     }
