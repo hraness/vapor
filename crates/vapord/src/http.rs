@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::io;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -177,9 +178,34 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+#[cfg(unix)]
+mod listener;
+#[cfg(unix)]
+use listener::ApiListener;
+#[cfg(not(unix))]
+use tokio::net::TcpListener as ApiListener;
+
+#[cfg(unix)]
+use ApiListener::Tcp as tcp_listener;
+#[cfg(not(unix))]
+use std::convert::identity as tcp_listener;
+
+// One HTTP/1 and WebSocket server serves both transports. The signal is boxed only
+// at startup, so the TCP and Unix callers also share the graceful-shutdown machinery.
+async fn serve_listener(
+    listener: ApiListener,
+    state: DaemonState,
+    auth_token: Option<String>,
+    shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
+) -> io::Result<()> {
+    axum::serve(listener, router_with_auth(state, auth_token))
+        .with_graceful_shutdown(shutdown)
+        .await
+}
+
 /// Serves `vapord` over a bound TCP listener.
 pub async fn serve_tcp(listener: tokio::net::TcpListener, state: DaemonState) -> io::Result<()> {
-    axum::serve(listener, router(state)).await
+    axum::serve(tcp_listener(listener), router(state)).await
 }
 
 /// Serves `vapord` over a bound TCP listener with graceful shutdown.
@@ -204,15 +230,19 @@ pub async fn serve_tcp_with_auth_and_shutdown<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    axum::serve(listener, router_with_auth(state, auth_token))
-        .with_graceful_shutdown(shutdown)
-        .await
+    serve_listener(
+        tcp_listener(listener),
+        state,
+        auth_token,
+        Box::pin(shutdown),
+    )
+    .await
 }
 
 /// Serves `vapord` over a bound Unix domain socket listener.
 #[cfg(unix)]
 pub async fn serve_unix(listener: tokio::net::UnixListener, state: DaemonState) -> io::Result<()> {
-    axum::serve(listener, router(state)).await
+    axum::serve(ApiListener::Unix(listener), router(state)).await
 }
 
 /// Serves `vapord` over a bound Unix domain socket listener with graceful shutdown.
@@ -239,9 +269,13 @@ pub async fn serve_unix_with_auth_and_shutdown<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    axum::serve(listener, router_with_auth(state, auth_token))
-        .with_graceful_shutdown(shutdown)
-        .await
+    serve_listener(
+        ApiListener::Unix(listener),
+        state,
+        auth_token,
+        Box::pin(shutdown),
+    )
+    .await
 }
 
 async fn health() -> Json<HealthResponse> {
