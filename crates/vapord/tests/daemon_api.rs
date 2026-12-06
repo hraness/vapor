@@ -2687,6 +2687,104 @@ async fn a_finished_task_gives_up_its_pane_before_another_group_opens() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn dispatch_persists_model_title_and_content_addressed_icon() {
+    // Run with the same sibling helper layout as a released daemon. Cargo's generated test
+    // executable may live in deps/ or build/<crate>/<hash>/out, depending on the toolchain.
+    let executable = std::env::current_exe().unwrap();
+    if executable.file_name().and_then(|n| n.to_str()) != Some("vapord") {
+        let install = unique_temp_dir("namer-install");
+        let test_bin = install.join("vapord");
+        let helper = std::path::Path::new(env!("CARGO_BIN_EXE_vapor-plugin-host"));
+        for (from, to) in [
+            (executable.as_path(), test_bin.clone()),
+            (helper, install.join("vapor-plugin-host")),
+        ] {
+            if std::fs::hard_link(from, &to).is_err() {
+                std::fs::copy(from, to).unwrap();
+            }
+        }
+        let status = std::process::Command::new(test_bin)
+            .args([
+                "--exact",
+                "dispatch_persists_model_title_and_content_addressed_icon",
+                "--nocapture",
+            ])
+            .status()
+            .unwrap();
+        std::fs::remove_dir_all(install).unwrap();
+        assert!(status.success(), "installed daemon naming fixture failed");
+        return;
+    }
+    use axum::{Json, Router, routing::post};
+    use base64::Engine;
+    let root = std::path::Path::new("/tmp").join(format!("vapor-name-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let socket_dir = root.join(".local/state/vapor");
+    std::fs::create_dir_all(&socket_dir).unwrap();
+    std::fs::create_dir_all(root.join("src/vapor/.git")).unwrap();
+    let image = vapor_app_core::generate_procedural_icon_png("model fixture", None, 128).unwrap();
+    let reply = serde_json::json!({"width":128,"height":128,"sha256":image.sha256,"png_base64":base64::engine::general_purpose::STANDARD.encode(&image.png_bytes),"generator":"model-fixture"});
+    let app = Router::new()
+        .route(
+            "/v1/ml/complete",
+            post(|Json(req): Json<serde_json::Value>| async move {
+                assert_eq!(req["prompt"], "repair the parser");
+                Json(serde_json::json!({"text":"Parser repair","model_id":"local-fixture"}))
+            }),
+        )
+        .route(
+            "/v1/ml/icon",
+            post(move |Json(req): Json<serde_json::Value>| async move {
+                assert_eq!(req["prompt"], "Parser repair");
+                Json(reply)
+            }),
+        );
+    let socket = tokio::net::UnixListener::bind(socket_dir.join("ml.sock")).unwrap();
+    let service = tokio::spawn(async move { axum::serve(socket, app).await.unwrap() });
+    let state = DaemonState::new(RoutingPolicy::default(), None, None)
+        .with_home_dir(root.clone())
+        .with_rex_client(Arc::new(MockRexClient::new()));
+    let mut events = state.subscribe();
+    let task = state
+        .dispatch_task(dispatch_req("repair the parser"))
+        .await
+        .unwrap()
+        .task;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let current = state.get_task(&task.id).unwrap();
+            if current.title == "Parser repair"
+                && current
+                    .facets
+                    .get("session-art")
+                    .is_some_and(|f| f["icon_sha256"] == image.sha256)
+            {
+                break;
+            }
+            events.recv().await.unwrap();
+        }
+    })
+    .await
+    .expect("live session receives local model title and art");
+    let blob = state
+        .vapor_store()
+        .unwrap()
+        .get_blob(&image.sha256)
+        .unwrap()
+        .unwrap();
+    assert_eq!(blob.data, image.png_bytes);
+    service.abort();
+}
+
 #[tokio::test]
 async fn titles_follow_the_terminal_title_until_a_person_pins_one() {
     let mock = Arc::new(MockRexClient::new());

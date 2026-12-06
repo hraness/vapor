@@ -437,12 +437,19 @@ impl TsPluginEngine {
             let mut result = if let Some(title) = out.as_str() {
                 NameTaskOutput {
                     title: Some(title.to_owned()),
-                    facets: BTreeMap::new(),
+                    ..Default::default()
                 }
             } else {
                 serde_json::from_value(out).map_err(|e| e.to_string())?
             };
             if let Some(scopes) = &p.permissions {
+                let permits_ml = |wanted: &str| scopes.ml.iter().any(|s| s == wanted || s == "*");
+                result.use_local_title &= permits_ml("llm.local");
+                result.use_local_icon &= permits_ml("image.icon")
+                    && scopes
+                        .facets_write
+                        .iter()
+                        .any(|s| s == "*" || s == "session-art");
                 result.facets.retain(|key, _| {
                     scopes
                         .facets_write
@@ -684,6 +691,38 @@ mod page_directory_tests {
                 title: "Forum".into(),
                 plugin_id: "@vapor/forum".into()
             }]
+        );
+    }
+}
+
+#[cfg(test)]
+mod naming_grant_tests {
+    use super::*;
+    #[test]
+    fn name_task_ml_and_facet_requests_require_local_grants() {
+        let mut engine = TsPluginEngine::new();
+        engine.register_ts_plugin("local/test", r#"export default definePlugin({id:"local/test", nameTask(){return {title:"Desk",use_local_title:true,use_local_icon:true,facets:{mine:3,other:7}}}})"#).unwrap();
+        let mut grants = vapor_proto::PluginPermissions {
+            ui_slots: vec!["name_task".into()],
+            facets_write: vec!["mine".into()],
+            ..Default::default()
+        };
+        engine.plugins[0].permissions = Some(grants.clone());
+        let answer = engine.evaluate_name_task(&json!({})).unwrap().unwrap();
+        assert!(!answer.use_local_title && !answer.use_local_icon);
+        assert_eq!(answer.facets.keys().collect::<Vec<_>>(), ["mine"]);
+        grants.ml = vec!["llm.local".into(), "image.icon".into()];
+        engine.plugins[0].permissions = Some(grants.clone());
+        let answer = engine.evaluate_name_task(&json!({})).unwrap().unwrap();
+        assert!(answer.use_local_title && !answer.use_local_icon);
+        grants.facets_write.push("session-art".into());
+        engine.plugins[0].permissions = Some(grants);
+        assert!(
+            engine
+                .evaluate_name_task(&json!({}))
+                .unwrap()
+                .unwrap()
+                .use_local_icon
         );
     }
 }
