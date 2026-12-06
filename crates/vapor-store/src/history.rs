@@ -51,6 +51,8 @@ fn preview(conn: &SqliteConn, id: &str, updated: u64) -> Result<Value, String> {
 impl VaporStore {
     pub fn task_history(
         &self,
+        host: &str,
+        include_legacy_owner: bool,
         before: Option<&HistoryCursor>,
         limit: usize,
         terms: &[String],
@@ -61,11 +63,33 @@ impl VaporStore {
         }
         let db = self.inner.lock().unwrap_or_else(|err| err.into_inner());
         let _snapshot = db.conn.read_snapshot()?;
-        let rows = match before {
-            Some(cursor) => db.conn.query("SELECT updated_at_secs,id,rowid FROM core_tasks WHERE deleted=0 AND (updated_at_secs,id)<(?1,?2) ORDER BY updated_at_secs DESC,id DESC LIMIT ?3", &[
-                SqlVal::from(cursor.updated_at_secs.parse::<i64>().map_err(|_| "invalid cursor")?), SqlVal::from(cursor.id.as_str()), SqlVal::from((WINDOW+1) as i64)])?,
-            None => db.conn.query("SELECT updated_at_secs,id,rowid FROM core_tasks WHERE deleted=0 ORDER BY updated_at_secs DESC,id DESC LIMIT ?1", &[SqlVal::from((WINDOW+1) as i64)])?,
+        let device = db.clock.device_hex16();
+        let legacy = (include_legacy_owner && super::hlc::normalize_device_hex16(host) == device)
+            .then(|| format!("d:{device}"));
+        let mut params = vec![
+            SqlVal::from(format!("h:{host}")),
+            SqlVal::from(legacy),
+            SqlVal::from((WINDOW + 1) as i64),
+        ];
+        let seek = if let Some(cursor) = before {
+            params.push(SqlVal::from(
+                cursor
+                    .updated_at_secs
+                    .parse::<i64>()
+                    .map_err(|_| "invalid cursor")?,
+            ));
+            params.push(SqlVal::from(cursor.id.as_str()));
+            " AND (updated_at_secs,id)<(?4,?5)"
+        } else {
+            ""
         };
+        // SQLite merges two ordered origin-index seeks. Neither unrelated rows nor their
+        // IDs enter the page window, even when the complete record exceeds the read budget.
+        let select = "SELECT updated_at_secs,id,task_rowid FROM task_history_origins WHERE origin=";
+        let sql = format!(
+            "{select}?1{seek} UNION ALL {select}?2{seek} ORDER BY updated_at_secs DESC,id DESC LIMIT ?3"
+        );
+        let rows = db.conn.query(&sql, &params)?;
         let mut page = HistoryPage::default();
         let mut source = 0;
         let mut wire = 0;
@@ -87,7 +111,8 @@ impl VaporStore {
             }
             source += charge;
             let item = if abbreviated {
-                let abbreviated = preview(&db.conn, &id, row.get_u64(0))?;
+                let mut abbreviated = preview(&db.conn, &id, row.get_u64(0))?;
+                abbreviated["host_id"] = Value::from(host);
                 let content = ["title", "prompt", "project", "id"]
                     .map(|k| abbreviated[k].as_str().unwrap_or(""))
                     .join("\n")

@@ -86,9 +86,10 @@ async fn task_history(
         host_id: input.host_id,
         ..Scope::default()
     };
+    let host = state.host_id().0.clone();
     let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
     stored(state, &scope, move |db| {
-        db.task_history(before.as_ref(), limit, &terms, |row| {
+        db.task_history(&host, true, before.as_ref(), limit, &terms, |row| {
             vapor_app_core::presenter::matches_query(row, &terms)
         })
     })
