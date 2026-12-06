@@ -60,3 +60,8 @@ Replay terminal voice review and microphone recovery with the same pinned comman
 `ra walk dictate-prompt`. The recorder events are synthetic and require no microphone.
 
 Use the pinned `ra walk session-lens` to replay a custom badge, menu action and recovery after disabling the lens.
+
+The signed ejection regression runs with `cargo test -p vapord --bin vapor-plugin-host ejected::tests`.
+It edits a synthetic built-in source, syncs the signed bytes to a second store, approves its scopes there,
+and checks the resulting slot. A linked daemon publishes edits to `bonsai-namer/plugin.ts` or
+`forum/plugin.ts` on its next sync. The author's signing key stays in the private local state directory.
