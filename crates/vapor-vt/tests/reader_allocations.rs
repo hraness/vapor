@@ -2,10 +2,10 @@
 //!
 //! Reading rows that are already in hand allocates nothing for the screens a session spends
 //! its life on (an idle or working composer under a conversation), and a bounded number for
-//! a dialog. Counted with a global allocator, so this file holds one test.
+//! a dialog. The global allocator counts calls on the reader's thread.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::cell::Cell;
 
 use vapor_vt::{
     ProviderKind, classify_antigravity_lines, classify_claude_code_lines, classify_codex_lines,
@@ -14,12 +14,19 @@ use vapor_vt::{
 
 struct Counting;
 
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
+thread_local! {
+    static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn record_allocation() {
+    // A constant, destructor-free TLS counter can be updated without allocating.
+    let _ = ALLOCATIONS.try_with(|count| count.set(count.get().wrapping_add(1)));
+}
 
 // SAFETY: every call is passed straight to the system allocator.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        record_allocation();
         // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
         unsafe { System.alloc(layout) }
     }
@@ -30,7 +37,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
+        record_allocation();
         // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
@@ -40,9 +47,37 @@ unsafe impl GlobalAlloc for Counting {
 static GLOBAL: Counting = Counting;
 
 fn allocations(read: impl FnOnce()) -> usize {
-    let before = ALLOCATIONS.load(Ordering::Relaxed);
+    let before = ALLOCATIONS.get();
     read();
-    ALLOCATIONS.load(Ordering::Relaxed) - before
+    ALLOCATIONS.get().wrapping_sub(before)
+}
+
+#[test]
+fn measurement_excludes_other_threads_and_counts_the_reader() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let start = AtomicBool::new(false);
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !start.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+            drop(std::hint::black_box(Box::new(7_u32)));
+            done.store(true, Ordering::Release);
+        });
+        let count = allocations(|| {
+            start.store(true, Ordering::Release);
+            while !done.load(Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+        });
+        assert_eq!(count, 0);
+    });
+    assert_eq!(
+        allocations(|| drop(std::hint::black_box(Box::new(7_u32)))),
+        1
+    );
 }
 
 /// A sample frame's rows under forty rows of conversation.
