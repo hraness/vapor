@@ -313,6 +313,13 @@ impl TsPluginEngine {
         p: &vapor_store::RegisteredPluginRecord,
     ) -> Result<(), String> {
         if !p.enabled {
+            self.plugins.retain(|entry| entry.id != p.plugin_id);
+            if p.plugin_id == "@vapor/bonsai-namer" {
+                self.register_ts_plugin(&p.plugin_id, crate::BONSAI_NAMER_TS)?;
+            }
+            if p.plugin_id == "@vapor/forum" {
+                self.register_ts_plugin(&p.plugin_id, crate::FORUM_PLUGIN_TS)?;
+            }
             return Ok(());
         }
         let source = p

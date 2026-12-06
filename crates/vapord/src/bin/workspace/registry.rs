@@ -129,7 +129,7 @@ async fn exchange(client: &Transport, request: Request) -> Reply {
         );
     }
     let local = db
-        .staged_package(&sel.id, &sel.sha256)
+        .shareable_registry_blob(&sel.sha256)
         .map_err(|_| (503, "Cannot read local package".into()))?;
     let (entry, bytes) = if let Some((raw, publisher)) = local {
         (
@@ -143,6 +143,9 @@ async fn exchange(client: &Transport, request: Request) -> Reply {
             Bytes::from(raw),
         )
     } else {
+        if !sel.id.starts_with("@vapor/") {
+            return Err((404, "Package unavailable".into()));
+        }
         let raw = client
             .call("GET", "/index.json", Bytes::new(), "application/json")
             .await
@@ -357,6 +360,57 @@ mod exchange_tests {
             .decode(exported["data"].as_str().unwrap())
             .unwrap();
         assert_eq!(vapor_store::hex_encode(&Sha256::digest(&raw)), entry.sha256);
+        // A paired client may know a digest without being allowed to promote the package.
+        let db = VaporStore::open(&path, "fixture").unwrap();
+        let (key, publisher) = vapor_store::generate_ed25519_keypair().unwrap();
+        let source = "export default definePlugin({id:'private/plugin'});";
+        let permissions = Default::default();
+        let signature = vapor_store::sign_plugin_bundle(
+            &key,
+            "private/plugin",
+            "1.0.0",
+            source.as_bytes(),
+            &permissions,
+        )
+        .unwrap();
+        let bundle = SignedPackage {
+            id: "private/plugin".into(),
+            version: "1.0.0".into(),
+            source: source.into(),
+            signature,
+            permissions,
+        };
+        let raw = serde_json::to_vec(&bundle).unwrap();
+        let staged = db.stage_signed_package(&raw, &publisher).unwrap();
+        let digest = staged["sha256"].as_str().unwrap().to_owned();
+        let preview = db
+            .registry_package(&raw, &publisher, &digest, "fixture", None, 1)
+            .unwrap();
+        assert!(db.shareable_registry_blob(&digest).unwrap().is_none());
+        assert!(
+            !db.shareable_registry_index()
+                .unwrap()
+                .iter()
+                .any(|v| v["id"] == bundle.id)
+        );
+        for action in ["preview", "install", "blob"] {
+            let mut remote = job(action, Some(preview.approval_token.clone()));
+            remote.selector = Some(Selector {
+                id: bundle.id.clone(),
+                version: bundle.version.clone(),
+                sha256: digest.clone(),
+                approve_permissions: true,
+                approval_token: Some(preview.approval_token.clone()),
+            });
+            assert_eq!(exchange(&client, remote).await.unwrap_err().0, 404);
+        }
+        assert!(
+            !db.list_registered_plugins()
+                .unwrap()
+                .iter()
+                .any(|p| p.plugin_id == bundle.id)
+        );
+        drop(db);
         server.abort();
         std::fs::remove_file(path).unwrap();
     }
