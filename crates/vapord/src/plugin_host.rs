@@ -87,7 +87,30 @@ pub fn plugin_name(
     serde_json::from_value(value).map_err(|e| e.to_string())
 }
 
+pub(crate) struct GeneratedArt {
+    pub data: Vec<u8>,
+    pub facet: Value,
+}
+impl GeneratedArt {
+    pub fn store(mut self, db: &VaporStore, previous: Option<&Value>) -> Result<Value, String> {
+        use sha2::{Digest, Sha256};
+        let previous_sha = previous.and_then(|facet| facet.get("icon_sha256")?.as_str());
+        let same = previous_sha.filter(|sha| *sha == format!("{:x}", Sha256::digest(&self.data)));
+        let sha = match same {
+            Some(sha) if db.get_blob(sha)?.is_some() => sha.to_owned(),
+            _ => db.put_blob("image/png", &self.data, crate::DaemonState::now_secs())?,
+        };
+        self.facet["icon_sha256"] = Value::String(sha);
+        Ok(self.facet)
+    }
+}
 pub fn procedural_icon(db: &VaporStore, seed: String) -> Result<Value, String> {
+    generate_procedural_art(db, seed)?.store(db, None)
+}
+pub(crate) fn generate_procedural_art(
+    db: &VaporStore,
+    seed: String,
+) -> Result<GeneratedArt, String> {
     use base64::Engine;
     let mut icon = invoke(db, RenderAction::Icon { seed })?;
     let encoded = icon
@@ -97,9 +120,7 @@ pub fn procedural_icon(db: &VaporStore, seed: String) -> Result<Value, String> {
     let data = base64::engine::general_purpose::STANDARD
         .decode(encoded.as_str().ok_or("malformed PNG")?)
         .map_err(|e| e.to_string())?;
-    let sha = db.put_blob("image/png", &data, crate::DaemonState::now_secs())?;
-    icon["icon_sha256"] = Value::String(sha);
-    Ok(icon)
+    Ok(GeneratedArt { data, facet: icon })
 }
 
 fn invoke(db: &VaporStore, action: RenderAction) -> Result<Value, String> {
@@ -196,4 +217,27 @@ pub(crate) async fn run_helper(
         return Err("workspace helper exited unsuccessfully".into());
     }
     Ok(output.stdout)
+}
+
+#[cfg(test)]
+mod art_tests {
+    use super::*;
+
+    #[test]
+    fn refreshing_art_metadata_reuses_the_tasks_existing_blob_reference() {
+        let db = VaporStore::open_in_memory("art").unwrap();
+        let art = |label| GeneratedArt {
+            data: b"identical content".to_vec(),
+            facet: serde_json::json!({"fallback_glyph":label}),
+        };
+        let first = art("A").store(&db, None).unwrap();
+        let second = art("B").store(&db, Some(&first)).unwrap();
+        assert_eq!(second["fallback_glyph"], "B");
+        assert_eq!(second["icon_sha256"], first["icon_sha256"]);
+        let blob = db
+            .get_blob(first["icon_sha256"].as_str().unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(blob.ref_count, 1);
+    }
 }

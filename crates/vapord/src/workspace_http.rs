@@ -551,11 +551,15 @@ pub(crate) async fn ml_title(_: &std::path::Path, _: &str) -> Option<String> {
 
 #[cfg(unix)]
 pub(crate) async fn ml_icon(
-    db: &VaporStore,
     socket: &std::path::Path,
     seed: &str,
     title: &str,
-) -> Option<serde_json::Value> {
+) -> Option<crate::plugin_host::GeneratedArt> {
+    static IMAGE_CAPACITY: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let _permit = tokio::time::timeout(std::time::Duration::from_secs(1), IMAGE_CAPACITY.acquire())
+        .await
+        .ok()?
+        .ok()?;
     use base64::Engine;
     use sha2::{Digest, Sha256};
     #[derive(Deserialize)]
@@ -593,25 +597,18 @@ pub(crate) async fn ml_icon(
     {
         return None;
     }
-    let db = db.clone();
-    let sha = tokio::task::spawn_blocking(move || {
-        db.put_blob("image/png", &data, DaemonState::now_secs())
+    Some(crate::plugin_host::GeneratedArt {
+        data,
+        facet: serde_json::json!({"icon_sha256":icon.sha256,"generator":icon.generator,"fallback_glyph":"◆","accent_hex":"#e85d2a"}),
     })
-    .await
-    .ok()?
-    .ok()?;
-    Some(
-        serde_json::json!({"icon_sha256":sha, "generator":icon.generator, "fallback_glyph":"◆","accent_hex":"#e85d2a"}),
-    )
 }
 
 #[cfg(not(unix))]
 pub(crate) async fn ml_icon(
-    _: &VaporStore,
     _: &std::path::Path,
     _: &str,
     _: &str,
-) -> Option<serde_json::Value> {
+) -> Option<crate::plugin_host::GeneratedArt> {
     None
 }
 
