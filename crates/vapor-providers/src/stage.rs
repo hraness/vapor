@@ -232,7 +232,8 @@ pub fn generate_handoff_id(
     format!("handoff-{hex}")
 }
 
-fn create_private_temp_file(dir: &Path, prefix: &str) -> io::Result<(PathBuf, File)> {
+/// Creates an exclusive owner-only sibling file for an atomic rename.
+pub fn create_private_temp_file(dir: &Path, prefix: &str) -> io::Result<(PathBuf, File)> {
     let pid = std::process::id();
     for _ in 0..64 {
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);

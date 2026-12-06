@@ -131,6 +131,7 @@ const CREATED_WINDOW_SECS: u64 = 10;
 const MAX_REUSE_CHECKS: usize = 8;
 const MAX_SCANNED_PROJECTS: usize = 200;
 const MAX_LISTED_PROJECTS: usize = 25;
+#[cfg(test)]
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 static TASK_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
@@ -2981,20 +2982,14 @@ pub fn save_snapshot_atomic(path: &Path, snapshot: &PoolSnapshot) -> io::Result<
     let payload = serde_json::to_vec_pretty(snapshot)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
 
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("pool.json");
-    let seq = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp_name = format!(".{file_name}.tmp.{}.{seq}", std::process::id());
-    let tmp_path = path.with_file_name(tmp_name);
-
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let (tmp_path, mut file) =
+        vapor_providers::stage::create_private_temp_file(parent, ".vapor-pool")?;
     let write_res = (|| -> io::Result<()> {
-        let mut file = std::fs::File::create(&tmp_path)?;
         file.write_all(&payload)?;
-        file.sync_all()?;
-        Ok(())
+        file.sync_all()
     })();
+    drop(file);
 
     if let Err(err) = write_res {
         let _ = std::fs::remove_file(&tmp_path);
@@ -3322,6 +3317,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pool_snapshot_is_private_on_creation_and_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = unique_test_dir("pool-permissions");
+        let path = dir.join("pool.json");
+        let snapshot = PoolSnapshot::default();
+        save_snapshot_atomic(&path, &snapshot).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let update = PoolSnapshot {
+            generated_at_secs: 42,
+            ..snapshot
+        };
+        save_snapshot_atomic(&path, &update).unwrap();
+        assert_eq!(load_snapshot(&path).unwrap(), update);
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn create_git_repo_with_mtime(
