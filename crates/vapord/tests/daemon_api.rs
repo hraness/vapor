@@ -3249,16 +3249,31 @@ async fn slow_unpin_cannot_overwrite_a_title_pinned_while_namer_ran() {
     std::fs::create_dir_all(&plugins).unwrap();
     let state = state.with_plugins(PluginRegistry::load_from_dir(&plugins));
 
-    let started_flag = plugins.join("namer-started");
-    write_plugin(
-        &plugins,
-        "slow-namer",
-        "capabilities = [\"name_task\"]",
-        &format!(
-            "cat >/dev/null\n: > '{}'\nsleep 0.15\necho 'Stale auto name'",
-            started_flag.display()
-        ),
-    );
+    let plugin = plugins.join("slow-namer");
+    std::fs::create_dir(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("plugin.toml"),
+        r#"
+name = "slow-namer"
+command = ["/bin/sh", "run.sh"]
+capabilities = ["name_task"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        plugin.join("run.sh"),
+        r#"
+cat >/dev/null
+if [ "$VAPOR_NAME_REASON" = unpinned ]; then
+    touch started
+    while [ ! -f release ]; do sleep 0.01; done
+    echo 'Stale auto name'
+else
+    echo 'Initial auto name'
+fi
+"#,
+    )
+    .unwrap();
     state.reload_plugins();
 
     let task = state
@@ -3266,7 +3281,16 @@ async fn slow_unpin_cannot_overwrite_a_title_pinned_while_namer_ran() {
         .await
         .unwrap()
         .task;
-    let _ = std::fs::remove_file(&started_flag);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !state
+            .get_task(&task.id)
+            .is_some_and(|t| t.title == "Initial auto name")
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("creation naming must complete before exercising unpin");
     state
         .rename_task(&task.id, Some("Initial pin"))
         .await
@@ -3278,13 +3302,13 @@ async fn slow_unpin_cannot_overwrite_a_title_pinned_while_namer_ran() {
     let unpin_fut =
         tokio::spawn(async move { state_for_unpin.rename_task(&id_for_unpin, None).await });
 
-    for _ in 0..100 {
-        if started_flag.exists() {
-            break;
+    tokio::time::timeout(Duration::from_secs(8), async {
+        while !plugin.join("started").exists() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
-    assert!(started_flag.exists(), "slow-namer should have started");
+    })
+    .await
+    .expect("unpin naming must start before the new pin");
 
     let pinned = state
         .rename_task(&task.id, Some("Release blocker"))
@@ -3294,6 +3318,7 @@ async fn slow_unpin_cannot_overwrite_a_title_pinned_while_namer_ran() {
     assert_eq!(pinned.title, "Release blocker");
     assert!(pinned.title_pinned);
 
+    std::fs::write(plugin.join("release"), "").unwrap();
     let after_unpin = unpin_fut.await.unwrap().unwrap().unwrap();
     assert_eq!(after_unpin.title, "Release blocker");
     assert!(after_unpin.title_pinned);

@@ -1964,14 +1964,11 @@ enabled = false
     #[tokio::test]
     async fn slow_plugin_is_killed_on_timeout() {
         let tmp = TempDir::new("timeout");
-        let script = tmp.path().join("slow-plugin.sh");
-
-        write_executable_script(&script, "#!/bin/sh\nexec sleep 30\n");
 
         let manifest = PluginManifest {
             sandbox: None,
             name: "slow-claimer".to_string(),
-            command: vec![script.display().to_string()],
+            command: vec!["/bin/sh".into(), "-c".into(), "exec sleep 30".into()],
             mode: "hook".to_string(),
             events: Vec::new(),
             capabilities: vec!["claim_reset:claude".to_string()],
