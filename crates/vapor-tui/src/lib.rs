@@ -4,6 +4,7 @@ pub mod app;
 pub(crate) mod canvas;
 mod dictation;
 pub mod graphics;
+mod pointer;
 pub mod ui;
 mod workspace;
 
@@ -57,7 +58,20 @@ impl TerminalGuard {
     fn enter() -> io::Result<Self> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
-        if let Err(err) = execute!(stdout, EnterAlternateScreen, Hide) {
+        if let Err(err) = execute!(
+            stdout,
+            EnterAlternateScreen,
+            Hide,
+            event::EnableMouseCapture,
+            event::EnableBracketedPaste
+        ) {
+            let _ = execute!(
+                stdout,
+                event::DisableBracketedPaste,
+                event::DisableMouseCapture,
+                Show,
+                LeaveAlternateScreen
+            );
             let _ = disable_raw_mode();
             return Err(err);
         }
@@ -82,7 +96,13 @@ impl Drop for TerminalGuard {
         }
         let _ = stdout.write_all(graphics::encode_kitty_delete_all().as_bytes());
         let _ = stdout.write_all(graphics::SYNC_END.as_bytes());
-        let _ = execute!(stdout, Show, LeaveAlternateScreen);
+        let _ = execute!(
+            stdout,
+            event::DisableBracketedPaste,
+            event::DisableMouseCapture,
+            Show,
+            LeaveAlternateScreen
+        );
         let _ = stdout.flush();
         let _ = disable_raw_mode();
     }
@@ -109,10 +129,22 @@ where
         config.rex_summary,
         config.daemon_label,
     );
+    let term = std::env::var("TERM").unwrap_or_default();
+    let program = std::env::var("TERM_PROGRAM")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    state.terminal_links = term != "dumb"
+        && (state.graphics_mode == GraphicsMode::KittyGraphics
+            || matches!(
+                program.as_str(),
+                "iterm.app" | "wezterm" | "ghostty" | "vscode" | "rex"
+            )
+            || term.contains("kitty"));
     on_tick_or_action(None, &mut state);
     state.workspace = vapor_app_core::WorkspaceTab::Sessions;
     let mut last_refresh = Instant::now();
     let mut kitty_overlay = None;
+    let mut previous_link = None;
     let mut dictation: Option<dictation::Dictation> = None;
 
     while !state.should_quit {
@@ -122,36 +154,59 @@ where
         {
             dictation = None;
         }
-        render_synchronized_frame(&mut terminal, &state, &mut kitty_overlay)?;
+        render_synchronized_frame(
+            &mut terminal,
+            &state,
+            &mut kitty_overlay,
+            &mut previous_link,
+        )?;
 
-        if event::poll(config.tick_rate)?
-            && let Event::Key(key) = event::read()?
-        {
-            if key.code == KeyCode::F(2) && state.editor == vapor_app_core::InputMode::Composer {
-                if let Some(capture) = dictation.as_mut() {
-                    if key.kind == KeyEventKind::Release
-                        || (!_guard.key_releases && key.kind == KeyEventKind::Press)
+        if event::poll(config.tick_rate)? {
+            match event::read()? {
+                Event::Mouse(mouse) if dictation.is_none() => {
+                    if let Some(action) = state.handle_mouse(mouse) {
+                        on_tick_or_action(Some(action), &mut state);
+                    }
+                }
+                Event::Paste(text)
+                    if dictation.is_none()
+                        && state.editor == vapor_app_core::InputMode::Composer =>
+                {
+                    state.paste_draft(&text);
+                }
+                Event::Key(key) => {
+                    if key.code == KeyCode::F(2)
+                        && state.editor == vapor_app_core::InputMode::Composer
                     {
-                        capture.finish();
-                    }
-                } else if key.kind == KeyEventKind::Press {
-                    match dictation::Dictation::start(&mut state, &reaper) {
-                        Ok(capture) => dictation = Some(capture),
-                        Err(error) => state.status_message = Some(error),
+                        if let Some(capture) = dictation.as_mut() {
+                            if key.kind == KeyEventKind::Release
+                                || (!_guard.key_releases && key.kind == KeyEventKind::Press)
+                            {
+                                capture.finish();
+                            }
+                        } else if key.kind == KeyEventKind::Press {
+                            match dictation::Dictation::start(&mut state, &reaper) {
+                                Ok(capture) => dictation = Some(capture),
+                                Err(error) => state.status_message = Some(error),
+                            }
+                        }
+                    } else if key.kind != KeyEventKind::Press {
+                        continue;
+                    } else if key.modifiers.contains(KeyModifiers::CONTROL)
+                        && key.code == KeyCode::Char('c')
+                    {
+                        state.should_quit = true;
+                    } else if let Some(capture) = dictation.as_mut() {
+                        if key.code == KeyCode::Esc || key.code == KeyCode::Enter {
+                            capture.finish();
+                        }
+                    } else if let Some(action) = state.handle_modified_key(key.code, key.modifiers)
+                    {
+                        on_tick_or_action(Some(action), &mut state);
                     }
                 }
-            } else if key.kind != KeyEventKind::Press {
-                continue;
-            } else if key.modifiers.contains(KeyModifiers::CONTROL)
-                && key.code == KeyCode::Char('c')
-            {
-                state.should_quit = true;
-            } else if let Some(capture) = dictation.as_mut() {
-                if key.code == KeyCode::Esc || key.code == KeyCode::Enter {
-                    capture.finish();
-                }
-            } else if let Some(action) = state.handle_modified_key(key.code, key.modifiers) {
-                on_tick_or_action(Some(action), &mut state);
+
+                _ => {}
             }
         }
 
@@ -188,16 +243,48 @@ fn render_synchronized_frame(
     terminal: &mut Terminal<CrosstermBackend<Stdout>>,
     state: &TuiState,
     previous: &mut Option<String>,
+    previous_link: &mut Option<(u16, u16)>,
 ) -> io::Result<()> {
     terminal
         .backend_mut()
         .write_all(graphics::SYNC_BEGIN.as_bytes())?;
 
     let mut frame_area = ratatui::layout::Rect::default();
-    terminal.draw(|frame| {
+    let finished = terminal.draw(|frame| {
         frame_area = frame.area();
         ui::draw_frame(frame, state);
     })?;
+
+    let link = ui::page_hyperlink(state, frame_area);
+    let position = link.map(|(x, y, _)| (x, y));
+    if *previous_link != position
+        && let Some((x, y)) = previous_link.take()
+    {
+        // OSC 8 is an attribute of terminal cells. Explicitly repaint cells that were
+        // linked even if Ratatui's visual diff saw the same glyph after a resize/tab change.
+        let cells: Vec<_> = (x..x.saturating_add(ui::page_link_label().len() as u16))
+            .filter_map(|col| {
+                finished
+                    .buffer
+                    .cell((col, y))
+                    .map(|cell| (col, y, cell.clone()))
+            })
+            .collect();
+        ratatui::backend::Backend::draw(
+            terminal.backend_mut(),
+            cells.iter().map(|(x, y, c)| (*x, *y, c)),
+        )?;
+    }
+    *previous_link = position;
+    if let Some((x, y, uri)) = link {
+        write!(
+            terminal.backend_mut(),
+            "\x1b7\x1b[{};{}H{}\x1b8",
+            y + 1,
+            x + 1,
+            graphics::encode_osc8_link(uri, ui::page_link_label())
+        )?;
+    }
 
     let overlay = ui::render_kitty_overlay(state, frame_area);
     if overlay != *previous {

@@ -55,6 +55,31 @@
       ],
       "sources":["crates/vapor-tui/src/canvas.rs","crates/vapor-tui/src/workspace.rs"],
       "run":["cargo","test","-p","vapor-tui","--test","session_journey","plugin_canvas_raster_is_visible"]
+    },
+    "terminal-pointer": {
+      "title":"Navigate sessions and plugin pages with the mouse",
+      "start":"Two synthetic sessions are visible in a compact terminal.",
+      "steps":[
+        {"action":"Select a session row.","expect":"The selected session opens with a back control.","image":"pointer-detail.svg"},
+        {"action":"Return and right-click the other row.","expect":"Its scoped context menu opens.","image":"pointer-menu.svg"},
+        {"action":"Choose rename, cancel, and paste a two-line draft.","expect":"The draft remains editable.","image":"pointer-draft.svg"},
+        {"action":"Choose Plugins and click Release notes.","expect":"The page opens and supports wheel scrolling and return.","image":"pointer-open.svg"}
+      ],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","choose_with_pointer"],
+      "sources":["crates/vapor-tui/src/pointer.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs"]
+    },
+    "workspace-pages": {
+      "title":"Open an installed workspace page",
+      "start":"An approved extension provides a release notes page.",
+      "steps":[
+        {"action":"Open Plugins.","expect":"The page title and its publisher package appear.","image":"pages.svg"},
+        {"action":"Open Release notes.","expect":"The shared ViewNode shows its review status.","image":"page.svg"},
+        {"action":"View the page’s embedded chart on a paired host.","expect":"The chart title and Open in Vapor link appear.","image":"web-page.svg"},
+        {"action":"Use a plain terminal.","expect":"The chart title remains visible.","image":"plain-web-page.svg"},
+        {"action":"Return after the page is removed.","expect":"The empty state replaces the entry.","image":"page-removed.svg"}
+      ],
+      "run":["cargo","test","-p","vapor-tui","--test","session_journey","discover_workspace_page"],
+      "sources":["crates/vapor-tui/src/app.rs","crates/vapor-tui/src/workspace.rs","crates/vapor-tui/tests/session_journey.rs"]
     }
   }
 }

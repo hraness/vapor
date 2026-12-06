@@ -25,6 +25,12 @@ pub struct RenderRequest {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RenderAction {
+    WorkspacePages,
+    WorkspacePage {
+        id: String,
+        owner: Option<String>,
+        forum: Option<Box<vapor_proto::ForumSnapshot>>,
+    },
     Icon {
         seed: String,
     },
@@ -50,6 +56,35 @@ pub fn session_slots(
     rows: Vec<(String, Value)>,
 ) -> Result<Value, String> {
     invoke(db, RenderAction::SessionSlots { slots, rows })
+}
+
+pub fn workspace_pages(db: &VaporStore) -> Result<Vec<vapor_proto::WorkspacePage>, String> {
+    serde_json::from_value(invoke(db, RenderAction::WorkspacePages)?).map_err(|e| e.to_string())
+}
+
+#[derive(Serialize, Deserialize)]
+pub enum WorkspacePageLookup {
+    Missing,
+    OwnerChanged,
+    Found(ViewNode),
+}
+
+pub fn workspace_page(
+    db: &VaporStore,
+    id: String,
+    owner: Option<String>,
+    project: &str,
+) -> Result<WorkspacePageLookup, String> {
+    let forum = if id == "forum" && owner.is_some() {
+        Some(Box::new(db.forum_snapshot(project)?))
+    } else {
+        None
+    };
+    serde_json::from_value(invoke(
+        db,
+        RenderAction::WorkspacePage { id, owner, forum },
+    )?)
+    .map_err(|e| e.to_string())
 }
 
 pub fn plugin_page(db: &VaporStore, page: &str, state: Value) -> Result<ViewNode, String> {
@@ -131,7 +166,9 @@ fn invoke(db: &VaporStore, action: RenderAction) -> Result<Value, String> {
     let scopes: Vec<&str> = match &action {
         RenderAction::Icon { .. } => vec![],
         RenderAction::Name { .. } => vec!["name_task"],
-        RenderAction::Page { .. } => vec!["workspace.pages"],
+        RenderAction::WorkspacePages
+        | RenderAction::WorkspacePage { .. }
+        | RenderAction::Page { .. } => vec!["workspace.pages"],
         RenderAction::Slots { slot, .. } => vec![slot.as_str()],
         RenderAction::SessionSlots { slots, .. } => slots.iter().map(String::as_str).collect(),
     };

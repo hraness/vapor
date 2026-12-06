@@ -1294,6 +1294,83 @@ impl VaporClient {
         }
         serde_json::from_slice(&resp.body).map_err(|e| e.to_string())
     }
+
+    /// Build a native deep link after the selected host confirmed this exact page and owner.
+    pub fn native_page_link(
+        &self,
+        page: &vapor_proto::WorkspacePage,
+        host: Option<&str>,
+    ) -> Option<String> {
+        if !vapor_proto::valid_workspace_page_id(&page.id)
+            || page.plugin_id.is_empty()
+            || page.plugin_id.len() > 128
+            || !page.plugin_id.bytes().all(|b| b.is_ascii_graphic())
+        {
+            return None;
+        }
+        let ep = self.endpoint.as_ref()?;
+        let mut uri = format!(
+            "vapor://workspace/page?id={}&plugin_id={}",
+            encode_path_segment(&page.id),
+            encode_path_segment(&page.plugin_id)
+        );
+        let local = match ep {
+            DaemonEndpoint::Tcp {
+                host, base_path, ..
+            } => {
+                base_path.is_empty()
+                    && (host.eq_ignore_ascii_case("localhost")
+                        || host
+                            .parse::<std::net::IpAddr>()
+                            .is_ok_and(|ip| ip.is_loopback()))
+            }
+            #[cfg(unix)]
+            DaemonEndpoint::Unix { base_path, .. } => base_path.is_empty(),
+        };
+        let authenticated_remote = matches!(ep, DaemonEndpoint::Tcp { tls: true, .. })
+            && self
+                .bearer_token
+                .as_deref()
+                .is_some_and(|token| !token.is_empty());
+        if host.is_some_and(|id| {
+            id.is_empty()
+                || id.len() > 128
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._".contains(&b))
+        }) {
+            return None;
+        }
+        if cfg!(target_os = "macos") && local && host.is_none() {
+            return Some(uri);
+        }
+        match host {
+            Some(id) if local || authenticated_remote => {
+                uri.push_str("&host_id=");
+                uri.push_str(&encode_path_segment(id));
+            }
+            _ => return None,
+        }
+        Some(uri)
+    }
+
+    pub async fn workspace_pages(
+        &self,
+        host: Option<&str>,
+    ) -> Result<Vec<vapor_proto::WorkspacePage>, String> {
+        let path = workspace_page_path(None, host)?;
+        serde_json::from_slice(&self.workspace_resource(&path).await?).map_err(|e| e.to_string())
+    }
+
+    pub async fn workspace_page(
+        &self,
+        page: &vapor_proto::WorkspacePage,
+        host: Option<&str>,
+    ) -> Result<vapor_proto::ViewNode, String> {
+        let path = workspace_page_path(Some(page), host)?;
+        serde_json::from_slice(&self.workspace_resource(&path).await?).map_err(|e| e.to_string())
+    }
+
     pub async fn forum_page(
         &self,
         project: &str,
@@ -1524,6 +1601,33 @@ fn infer_provider_from_id(id: &str) -> ProviderKind {
     } else {
         ProviderKind::Claude
     }
+}
+
+fn workspace_page_path(
+    page: Option<&vapor_proto::WorkspacePage>,
+    host: Option<&str>,
+) -> Result<String, String> {
+    let mut route = String::from("/v1/ui/pages");
+    let mut query = Vec::new();
+    if let Some(page) = page {
+        if !vapor_proto::valid_workspace_page_id(&page.id) {
+            return Err("Invalid workspace page".into());
+        }
+        route.push('/');
+        route.push_str(&page.id);
+        query.push(format!(
+            "plugin_id={}",
+            encode_path_segment(&page.plugin_id)
+        ));
+    }
+    if let Some(host) = host.filter(|s| !s.is_empty()) {
+        query.push(format!("host_id={}", encode_path_segment(host)));
+    }
+    if !query.is_empty() {
+        route.push('?');
+        route.push_str(&query.join("&"));
+    }
+    Ok(route)
 }
 
 fn encode_path_segment(raw: &str) -> String {
@@ -2642,5 +2746,52 @@ mod tests {
 
         server.await.unwrap();
         let _ = fs::remove_file(&sock_path);
+    }
+}
+
+#[cfg(test)]
+mod native_page_link_tests {
+    use super::*;
+
+    #[test]
+    fn native_link_encodes_descriptor_and_requires_verified_local_or_remote_host() {
+        let remote = VaporClient::new("https://relay.example.invalid/api/relay", None).unwrap();
+        let local = VaporClient::new("http://127.0.0.1:7845", None).unwrap();
+        let page = vapor_proto::WorkspacePage {
+            id: "report".into(),
+            title: "Reports".into(),
+            plugin_id: "@sample/with&field".into(),
+        };
+        assert!(remote.native_page_link(&page, Some("host-a")).is_none());
+        let remote = remote.with_bearer_token(Some("test-device".into()));
+        let plaintext = VaporClient::new("http://relay.example.invalid/api/relay", None)
+            .unwrap()
+            .with_bearer_token(Some("test-device".into()));
+        assert!(plaintext.native_page_link(&page, Some("host-a")).is_none());
+        assert!(remote.native_page_link(&page, None).is_none());
+        assert_eq!(
+            remote.native_page_link(&page, Some("host-2.a")).as_deref(),
+            Some(
+                "vapor://workspace/page?id=report&plugin_id=%40sample%2Fwith%26field&host_id=host-2.a"
+            )
+        );
+        assert_eq!(
+            local.native_page_link(&page, None).is_some(),
+            cfg!(target_os = "macos")
+        );
+        assert_eq!(
+            local.native_page_link(&page, Some("local-id")).as_deref(),
+            Some(
+                "vapor://workspace/page?id=report&plugin_id=%40sample%2Fwith%26field&host_id=local-id"
+            )
+        );
+        if cfg!(target_os = "macos") {
+            assert_eq!(
+                local.native_page_link(&page, None).as_deref(),
+                Some("vapor://workspace/page?id=report&plugin_id=%40sample%2Fwith%26field")
+            );
+        }
+        assert!(remote.native_page_link(&page, Some("host&other")).is_none());
+        assert!(local.native_page_link(&page, Some("\u{1b}")).is_none());
     }
 }

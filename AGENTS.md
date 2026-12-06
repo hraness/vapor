@@ -51,6 +51,9 @@ The workspace is intentionally structured with clean crate boundaries so paralle
 
 ## Terminal session journey
 
+Replay approved plugin page discovery and removal with the same pinned command and
+`ra walk workspace-pages`. Replay mouse selection, the compact back control, contextual actions, and draft paste with `ra walk terminal-pointer`. These headless journeys use synthetic sessions and extension metadata.
+
 Run the pinned `ra map` and `ra walk find-session` from this directory with
 `bunx --package https://github.com/vaportown/ra/releases/download/v0.4.1/hraness-ra-0.4.1.tgz ra`.
 The headless Rust test uses the normal key handler and renderer. It saves cell-grid SVG

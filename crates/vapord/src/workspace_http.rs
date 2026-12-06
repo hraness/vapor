@@ -15,6 +15,8 @@ use vapor_store::VaporStore;
 
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
+        .route("/v1/ui/pages", get(workspace_pages))
+        .route("/v1/ui/pages/{id}", get(workspace_page))
         .route("/v1/ui/session-slots", post(session_slots))
         .route("/v1/facets/{kind}/{id}", get(get_facet).patch(patch_facet))
         .route("/v1/ui/session-visuals", post(session_visuals))
@@ -39,6 +41,7 @@ struct Scope {
     #[serde(default)]
     project: String,
     thread: Option<String>,
+    plugin_id: Option<String>,
     #[serde(alias = "host")]
     host_id: Option<String>,
 }
@@ -134,6 +137,42 @@ async fn patch_facet(
     .await?;
     state.sync_wake().notify_one();
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn workspace_pages(
+    State(state): State<DaemonState>,
+    Query(scope): Query<Scope>,
+) -> Result<Json<Vec<vapor_proto::WorkspacePage>>, Error> {
+    stored(state, &scope, |db| crate::plugin_host::workspace_pages(&db))
+        .await
+        .map(Json)
+}
+
+async fn workspace_page(
+    State(state): State<DaemonState>,
+    Path(id): Path<String>,
+    Query(scope): Query<Scope>,
+) -> Result<Json<ViewNode>, Error> {
+    if !vapor_proto::valid_workspace_page_id(&id) {
+        return Err((StatusCode::NOT_FOUND, "Unknown workspace page".into()));
+    }
+    use crate::plugin_host::WorkspacePageLookup;
+    let owner = scope.plugin_id.clone();
+    let project = scope.project.clone();
+    match stored(state, &scope, move |db| {
+        crate::plugin_host::workspace_page(&db, id, owner, &project)
+    })
+    .await?
+    {
+        WorkspacePageLookup::Missing => {
+            Err((StatusCode::NOT_FOUND, "Unknown workspace page".into()))
+        }
+        WorkspacePageLookup::OwnerChanged => Err((
+            StatusCode::CONFLICT,
+            "Page owner changed; reload the catalog".into(),
+        )),
+        WorkspacePageLookup::Found(node) => Ok(Json(node)),
+    }
 }
 
 async fn snapshot(
