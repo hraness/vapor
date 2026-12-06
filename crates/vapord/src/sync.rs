@@ -13,12 +13,14 @@ pub struct Job {
     pub path: std::path::PathBuf,
     pub device: Option<String>,
     pub pull: bool,
+    pub push: bool,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Reply {
     pub device: String,
     pub changes: Vec<SyncChange>,
     pub more: bool,
+    pub write_error: Option<String>,
 }
 
 pub async fn run(
@@ -37,13 +39,17 @@ pub async fn run(
         path,
         device: None,
         pull: true,
+        push: true,
     };
     let mut next_pull = tokio::time::Instant::now();
+    let mut next_push = tokio::time::Instant::now();
+    let mut write_backoff = Duration::from_millis(1500);
     let mut backoff = Duration::from_millis(1500);
     loop {
         job.pull = tokio::time::Instant::now() >= next_pull;
+        job.push = tokio::time::Instant::now() >= next_push;
         let cycle = async {
-            if !job.pull && db.outbox_len()? == 0 {
+            if !job.pull && (!job.push || db.outbox_len()? == 0) {
                 return Ok(());
             }
             let input = serde_json::to_string(&job).map_err(|e| e.to_string())?;
@@ -57,6 +63,13 @@ pub async fn run(
             let parsed: Result<Reply, String> =
                 serde_json::from_str(&stdout).map_err(|_| "invalid reply from sync worker")?;
             let reply = parsed?;
+            if let Some(error) = reply.write_error {
+                eprintln!("vapord sync push: {error}");
+                write_backoff = (write_backoff * 2).min(Duration::from_secs(120));
+                next_push = tokio::time::Instant::now() + write_backoff;
+            } else if job.push {
+                write_backoff = Duration::from_millis(1500);
+            }
             job.device = Some(reply.device);
             if !reply.changes.is_empty() {
                 let state = state.clone();

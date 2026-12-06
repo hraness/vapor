@@ -1,4 +1,6 @@
 //! Single-request desktop host for approved TypeScript workspace presenters.
+#[path = "workspace/relay_stream.rs"]
+mod relay_stream;
 #[path = "workspace/sync.rs"]
 mod sync_worker;
 use std::io::{self, Read};
@@ -7,6 +9,9 @@ use vapord::plugin_host::{RenderAction, RenderRequest};
 
 fn main() -> Result<(), String> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args == ["--relay-stream"] {
+        return relay_stream::run();
+    }
     if !args.is_empty() && args != ["--sync-exchange"] {
         return manage_bundle(&args);
     }
@@ -140,13 +145,9 @@ fn manage_bundle(args: &[String]) -> Result<(), String> {
         serde_json::json!({"id":b.id,"version":b.version,"publisher":public_key,"added_permissions":diff})
     );
     if action == "install" {
-        db.install_signed_plugin(
-            &b.id,
-            &b.version,
+        db.install_signed_package(
+            &data,
             public_key,
-            &b.signature,
-            &b.source,
-            &b.permissions,
             !rest.is_empty(),
             vapord::DaemonState::now_secs(),
         )?;

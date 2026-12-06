@@ -146,51 +146,97 @@ fn icon_digest(value: &serde_json::Value) -> Option<&str> {
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
         })
 }
+const MAX_PUSH: usize = 1024 * 1024;
+
+fn make_push(db: &VaporStore, device: &str, cursor: i64) -> Result<SyncPushRequest, String> {
+    let mut request = SyncPushRequest {
+        device_id: device.into(),
+        watermark_seq: cursor,
+        ops: vec![],
+    };
+    let mut bytes = serde_json::to_vec(&request)
+        .map_err(|e| e.to_string())?
+        .len();
+    for mut op in db.pending_outbox_ops(40)? {
+        if !vapor_store::sync_blobs::externalize(db, &mut op, DaemonState::now_secs())? {
+            db.defer_oversize_op(op.local_seq)?;
+            continue;
+        }
+        let delta = serde_json::to_vec(&op).map_err(|e| e.to_string())?.len()
+            + usize::from(!request.ops.is_empty());
+        if bytes + delta > MAX_PUSH {
+            if request.ops.is_empty() {
+                db.defer_oversize_op(op.local_seq)?;
+                continue;
+            }
+            break;
+        }
+        bytes += delta;
+        request.ops.push(op);
+    }
+    Ok(request)
+}
+
+async fn push(
+    client: &Transport,
+    db: &VaporStore,
+    device: &str,
+    cursor: i64,
+) -> Result<(), String> {
+    let request = make_push(db, device, cursor)?;
+    let Some(last) = request.ops.last().map(|op| op.local_seq) else {
+        return Ok(());
+    };
+    let mut uploads = std::collections::BTreeSet::new();
+    for op in &request.ops {
+        if let Some(sha) = icon_digest(&op.envelope) {
+            uploads.insert(sha.to_owned());
+        }
+        for reference in vapor_store::sync_blobs::column_refs(&op.envelope)? {
+            uploads.insert(reference.sha256);
+        }
+    }
+    for sha in uploads {
+        let blob = db.get_blob(&sha)?.ok_or("missing outgoing blob")?;
+        client
+            .call(
+                "PUT",
+                &format!("/api/relay/v1/blobs/{sha}"),
+                blob.data.into(),
+                &blob.mime,
+            )
+            .await?;
+    }
+    let raw = serde_json::to_vec(&request).map_err(|e| e.to_string())?;
+    let ack = client
+        .call(
+            "POST",
+            "/api/relay/v1/sync/push",
+            raw.into(),
+            "application/json",
+        )
+        .await?;
+    let ack: SyncPushResponse = serde_json::from_slice(&ack).map_err(|e| e.to_string())?;
+    if ack.rejected_quota {
+        return Err("relay sync quota reached".into());
+    }
+    db.ack_pushed_ops(last)?;
+    Ok(())
+}
+
 async fn cycle(
     client: &Transport,
     db: &VaporStore,
     device: &str,
     pull: bool,
+    send: bool,
 ) -> Result<Reply, String> {
-    let ops = db.pending_outbox_ops(40)?;
     let cursor = db.sync_watermark_seq()?;
-    if let Some(last) = ops.last().map(|o| o.local_seq) {
-        for sha in ops
-            .iter()
-            .filter_map(|o| icon_digest(&o.envelope))
-            .collect::<std::collections::BTreeSet<_>>()
-        {
-            if let Some(blob) = db.get_blob(sha)? {
-                client
-                    .call(
-                        "PUT",
-                        &format!("/api/relay/v1/blobs/{sha}"),
-                        Bytes::from(blob.data),
-                        &blob.mime,
-                    )
-                    .await?;
-            }
-        }
-        let req = SyncPushRequest {
-            device_id: device.into(),
-            watermark_seq: cursor,
-            ops,
-        };
-        let raw = serde_json::to_vec(&req).map_err(|e| e.to_string())?;
-        let data = client
-            .call(
-                "POST",
-                "/api/relay/v1/sync/push",
-                Bytes::from(raw),
-                "application/json",
-            )
-            .await?;
-        let ack: SyncPushResponse = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
-        if ack.rejected_quota {
-            return Err("relay sync quota reached".into());
-        }
-        db.ack_pushed_ops(last)?;
-    }
+    let write_error = if send {
+        push(client, db, device, cursor).await.err()
+    } else {
+        None
+    };
     if pull {
         let mut limit = 40usize;
         let page: SyncPullResponse = loop {
@@ -219,10 +265,18 @@ async fn cycle(
                 return Err("invalid ordered sync page".into());
             }
             seq = ch.server_seq;
-            if let Some(sha) = icon_digest(&ch.envelope)
-                && db.get_blob(sha)?.is_none()
-            {
-                let blob = client
+            let mut refs = vapor_store::sync_blobs::column_refs(&ch.envelope)?
+                .into_iter()
+                .map(|r| (r.sha256, r.mime, Some(r.bytes)))
+                .collect::<Vec<_>>();
+            if let Some(icon) = icon_digest(&ch.envelope) {
+                refs.push((icon.into(), "image/png".into(), None));
+            }
+            for (sha, mime, len) in refs {
+                if db.get_blob(&sha)?.is_some() {
+                    continue;
+                }
+                let bytes = client
                     .call(
                         "GET",
                         &format!("/api/relay/v1/blobs/{sha}"),
@@ -231,10 +285,12 @@ async fn cycle(
                     )
                     .await?;
                 use sha2::{Digest, Sha256};
-                if vapor_store::hex_encode(&Sha256::digest(&blob)) != sha {
-                    return Err("relay blob failed digest verification".into());
+                if len.is_some_and(|len| len != bytes.len())
+                    || vapor_store::hex_encode(&Sha256::digest(&bytes)) != sha
+                {
+                    return Err("relay blob failed integrity check".into());
                 }
-                db.put_blob("image/png", &blob, DaemonState::now_secs())?;
+                db.put_blob(&mime, &bytes, DaemonState::now_secs())?;
             }
         }
         if !page.changes.is_empty() {
@@ -242,6 +298,7 @@ async fn cycle(
                 device: device.to_owned(),
                 more: seq < page.head_seq,
                 changes: page.changes,
+                write_error,
             });
         }
     }
@@ -249,6 +306,7 @@ async fn cycle(
         device: device.to_owned(),
         more: false,
         changes: vec![],
+        write_error,
     })
 }
 pub fn execute(input: &[u8]) -> Result<(), String> {
@@ -279,7 +337,7 @@ pub fn execute(input: &[u8]) -> Result<(), String> {
                 identity.device.id
             }
         };
-        cycle(&client, &db, &device, job.pull).await
+        cycle(&client, &db, &device, job.pull, job.push).await
     });
     serde_json::to_writer(std::io::stdout().lock(), &result).map_err(|e| e.to_string())
 }
@@ -301,6 +359,34 @@ mod tests {
             host_id: "fixture".into(),
             host_name: "fixture".into(),
         }
+    }
+
+    #[test]
+    fn pack_actual_bytes_and_externalize_large_fields() {
+        let db = VaporStore::open_in_memory("pack").unwrap();
+        let part = "x".repeat(7800);
+        for i in 0..40 {
+            db.forum_post(&part, None, &part, &part, &format!("{part}{i}"), 1)
+                .unwrap();
+        }
+        let req = make_push(&db, "test", 0).unwrap();
+        assert!(serde_json::to_vec(&req).unwrap().len() <= MAX_PUSH);
+        assert!(!req.ops.is_empty() && req.ops.len() < 40);
+        db.ack_pushed_ops(req.ops.last().unwrap().local_seq)
+            .unwrap();
+        assert!(db.outbox_len().unwrap() > 0);
+        let tiny = VaporStore::open_in_memory("blob").unwrap();
+        let body = "large JSON ".repeat(2000);
+        tiny.forum_post("p", None, "topic", "author", &body, 1)
+            .unwrap();
+        let req = make_push(&tiny, "device", 0).unwrap();
+        let post = req.ops.iter().find(|op| op.table == "posts").unwrap();
+        let reference = vapor_store::sync_blobs::JsonBlob::from_value(&post.envelope["body"])
+            .unwrap()
+            .unwrap();
+        let blob = tiny.get_blob(&reference.sha256).unwrap().unwrap();
+        assert_eq!(serde_json::from_slice::<String>(&blob.data).unwrap(), body);
+        assert_eq!(post.changed_cols["body"], post.envelope["body"]);
     }
 
     #[tokio::test]
@@ -340,16 +426,13 @@ mod tests {
             1,
         )
         .unwrap();
-        assert!(
-            cycle(&client, &db, "device-1", true)
-                .await
-                .unwrap_err()
-                .contains("quota")
-        );
+        let page = cycle(&client, &db, "device-1", true, true).await.unwrap();
+        assert!(page.write_error.as_deref().unwrap().contains("quota"));
         assert_eq!(db.outbox_len().unwrap(), 2);
-        assert_eq!(db.sync_watermark_seq().unwrap(), 0);
-        let page = cycle(&client, &db, "device-1", true).await.unwrap();
         state.merge_remote_tasks(&db, &page.changes).unwrap();
+        assert_eq!(db.sync_watermark_seq().unwrap(), 4);
+        let retried = cycle(&client, &db, "device-1", false, true).await.unwrap();
+        assert!(retried.write_error.is_none());
         assert_eq!(db.outbox_len().unwrap(), 0);
         assert_eq!(db.sync_watermark_seq().unwrap(), 4);
         let task = state.get_task("foreign").unwrap();

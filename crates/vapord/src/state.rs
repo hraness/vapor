@@ -1034,6 +1034,7 @@ impl DaemonState {
                     current.title = title;
                     current.updated_at_secs = Self::now_secs();
                     store.upsert(current.clone());
+                    self.publish(PoolEvent::TaskUpdated(current.clone()));
                     Some(current)
                 }
                 _ => None,
@@ -1057,12 +1058,11 @@ impl DaemonState {
             eprintln!("vapord: failed to persist vapor.db after a rename: {err}");
         }
         self.relabel_rex_block(&task);
-        let for_art = task.clone();
+        let for_art = task;
         let state = self.clone();
         tokio::spawn(async move {
             state.update_art(for_art).await;
         });
-        self.emit_event(PoolEvent::TaskUpdated(task));
     }
 
     async fn update_art(&self, task: TaskRecord) {
@@ -1080,7 +1080,7 @@ impl DaemonState {
             };
             art
         };
-        let changed = {
+        {
             let Ok(mut tasks) = self.inner.tasks.write() else {
                 return;
             };
@@ -1092,10 +1092,10 @@ impl DaemonState {
             }
             current.facets.insert("session-art".into(), art);
             tasks.upsert(current.clone());
-            current
-        };
-        if self.persist_tasks().await.is_ok() {
-            self.publish(PoolEvent::TaskUpdated(changed))
+            self.publish(PoolEvent::TaskUpdated(current));
+        }
+        if let Err(error) = self.persist_tasks().await {
+            eprintln!("vapord: session art persistence failed: {error}");
         }
     }
 
@@ -1205,6 +1205,7 @@ impl DaemonState {
             current.title_pinned = pinned.is_some();
             current.updated_at_secs = Self::now_secs();
             store.upsert(current.clone());
+            self.publish(PoolEvent::TaskUpdated(current.clone()));
             current
         };
         self.after_rename(renamed.clone()).await;

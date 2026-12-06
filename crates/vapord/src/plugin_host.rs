@@ -119,12 +119,7 @@ fn invoke(db: &VaporStore, action: RenderAction) -> Result<Value, String> {
     serde_json::from_str(&stdout).map_err(|e| e.to_string())
 }
 
-pub(crate) async fn run_helper(
-    mode: Option<&str>,
-    input: &str,
-    timeout: Duration,
-    local_sources: Option<&std::path::PathBuf>,
-) -> Result<String, String> {
+pub(crate) fn helper_command() -> Result<tokio::process::Command, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut dir = exe.parent().ok_or("unknown installation directory")?;
     if cfg!(debug_assertions) && dir.ends_with("deps") {
@@ -137,6 +132,16 @@ pub(crate) async fn run_helper(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    Ok(cmd)
+}
+
+pub(crate) async fn run_helper(
+    mode: Option<&str>,
+    input: &str,
+    timeout: Duration,
+    local_sources: Option<&std::path::PathBuf>,
+) -> Result<String, String> {
+    let mut cmd = helper_command()?;
     if let Some(dir) = local_sources {
         cmd.env("VAPOR_LOCAL_PLUGIN_DIR", dir);
     }

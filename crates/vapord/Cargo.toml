@@ -18,7 +18,7 @@ axum = { workspace = true, features = ["query"] }
 hyper = { version = "1", features = ["client","http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 vapor-app-core.workspace = true
-tokio = { workspace = true }
+tokio = { workspace = true,features=["io-std"] }
 tokio-tungstenite = { workspace = true }
 rustls = { workspace = true }
 futures-util = { workspace = true }

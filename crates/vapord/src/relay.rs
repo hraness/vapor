@@ -15,9 +15,10 @@ use futures_util::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::watch;
-use tokio_tungstenite::connect_async;
+use tokio_tungstenite::client_async;
 use tokio_tungstenite::tungstenite::Error as WsError;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -215,8 +216,6 @@ pub async fn run_relay_agent(
     state: DaemonState,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    install_tls_provider();
-
     let mut backoff_secs = INITIAL_BACKOFF_SECS;
     let mut logged_payment_required = false;
 
@@ -263,6 +262,44 @@ pub async fn run_relay_agent(
     }
 }
 
+trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
+
+async fn relay_transport(
+    origin: &str,
+) -> Result<(Box<dyn Stream>, Option<tokio::process::Child>), String> {
+    let validated = http_to_ws_origin(origin)?;
+    let uri: axum::http::Uri = validated.parse().map_err(|_| "invalid relay origin")?;
+    let host = uri
+        .host()
+        .ok_or("missing relay host")?
+        .trim_matches(['[', ']']);
+    if uri.scheme_str() == Some("ws") {
+        let socket = tokio::net::TcpStream::connect((host, uri.port_u16().unwrap_or(80)))
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok((Box::new(socket), None));
+    }
+    let mut child = crate::plugin_host::helper_command()?
+        .arg("--relay-stream")
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut tx = child.stdin.take().ok_or("missing TLS writer")?;
+    let mut rx = child.stdout.take().ok_or("missing TLS reader")?;
+    tx.write_all(format!("{validated}\n").as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
+    let ready = rx
+        .read_u8()
+        .await
+        .map_err(|_| "relay TLS handshake failed")?;
+    if ready != 1 {
+        return Err("invalid relay TLS transport".into());
+    }
+    Ok((Box::new(tokio::io::join(rx, tx)), Some(child)))
+}
+
 /// Connects once to the Cloud Relay and pumps `host_hello`, `pool_event`, and `rpc_request`
 /// frames until disconnected or shutdown.
 pub async fn run_relay_session(
@@ -270,8 +307,6 @@ pub async fn run_relay_session(
     state: &DaemonState,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> RelaySessionOutcome {
-    install_tls_provider();
-
     let ws_url = match cfg.agent_ws_url() {
         Ok(u) => u,
         Err(err) => return RelaySessionOutcome::Disconnected(err),
@@ -294,15 +329,21 @@ pub async fn run_relay_session(
         .headers_mut()
         .insert(header::AUTHORIZATION, auth_value);
 
-    let ws_stream = tokio::select! {
-        res = connect_async(request) => match res {
-            Ok((stream, _resp)) => stream,
-            Err(WsError::Http(resp)) if resp.status().as_u16() == 402 => {
+    let connect = async {
+        let (io, worker) = relay_transport(&cfg.relay_url)
+            .await
+            .map_err(|s| WsError::Io(std::io::Error::other(s)))?;
+        let (ws, _) = client_async(request, io).await?;
+        Ok((ws, worker))
+    };
+    let (ws_stream, _transport_worker) = tokio::select! {
+        res = tokio::time::timeout(Duration::from_secs(30),connect) => match res {
+            Err(_)=>return RelaySessionOutcome::Disconnected("relay handshake timed out".into()),
+            Ok(Ok(connected))=>connected,
+            Ok(Err(WsError::Http(resp))) if resp.status().as_u16() == 402 => {
                 return RelaySessionOutcome::PaymentRequired;
             }
-            Err(err) => {
-                return RelaySessionOutcome::Disconnected(format!("connect failed: {err}"));
-            }
+            Ok(Err(err))=>return RelaySessionOutcome::Disconnected(format!("connect failed: {err}")),
         },
         _ = shutdown_rx.changed() => {
             if *shutdown_rx.borrow() {
@@ -522,6 +563,7 @@ pub async fn execute_rpc(
     let allowed = match (parsed_method.as_str(), segments.as_slice()) {
         ("GET", ["", "v1", "health" | "snapshot" | "tasks" | "projects"]) => true,
         ("GET", ["", "v1", "forum"] | ["", "v1", "forum", "snapshot" | "threads"]) => true,
+        ("POST", ["", "v1", "ui", "session-visuals" | "session-slots"]) => true,
         ("POST", ["", "v1", "forum", "posts"]) => true,
         ("POST", ["", "v1", "forum", "questions", id, "answer"]) => {
             !id.is_empty()

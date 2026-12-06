@@ -7,10 +7,14 @@
 //! - First-party `@vapor/forum` (`plugin_forum__*`) engine & `prime(project, max_tokens)`,
 //! - `_vapor_plugins` registry with Ed25519 verification & permission-diff gating.
 
+mod forum_merge;
 pub mod hlc;
+mod offers;
+pub use offers::{MAX_PACKAGE_BYTES, SignedPackage, SignedPluginOffer};
 pub mod plugins;
 pub mod scrub;
 pub mod sqlite_ffi;
+pub mod sync_blobs;
 pub mod vectors;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -171,6 +175,20 @@ CREATE TABLE IF NOT EXISTS _vapor_sync_suppress (
 );
 INSERT OR IGNORE INTO _vapor_sync_suppress (id, suppress) VALUES (1, 0);
 
+-- Last server state for extensions absent on this client, plus durable delete clocks.
+CREATE TABLE IF NOT EXISTS _vapor_sync_envelopes (
+    namespace TEXT NOT NULL,
+    table_name TEXT NOT NULL,
+    pk TEXT NOT NULL,
+    server_seq INTEGER NOT NULL,
+    hlc TEXT NOT NULL,
+    fence INTEGER NOT NULL,
+    op TEXT NOT NULL,
+    col_hlcs TEXT NOT NULL,
+    envelope_json TEXT NOT NULL,
+    PRIMARY KEY(namespace,table_name,pk)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS _vapor_outbox (
     local_seq INTEGER PRIMARY KEY AUTOINCREMENT,
     namespace TEXT NOT NULL,
@@ -183,6 +201,15 @@ CREATE TABLE IF NOT EXISTS _vapor_outbox (
     envelope_json TEXT NOT NULL DEFAULT '{}',
     UNIQUE(namespace, table_name, pk)
 );
+
+CREATE TABLE IF NOT EXISTS _vapor_sync_deferred (
+    local_seq INTEGER PRIMARY KEY REFERENCES _vapor_outbox(local_seq) ON DELETE CASCADE,
+    reason TEXT NOT NULL
+);
+CREATE TRIGGER IF NOT EXISTS trg_sync_clear_deferred AFTER DELETE ON _vapor_outbox
+BEGIN
+    DELETE FROM _vapor_sync_deferred WHERE local_seq=OLD.local_seq;
+END;
 
 CREATE TABLE IF NOT EXISTS core_tasks (
     id TEXT PRIMARY KEY,
@@ -258,6 +285,10 @@ CREATE TABLE IF NOT EXISTS _vapor_vec_index (
 );
 CREATE INDEX IF NOT EXISTS idx_vec_project ON _vapor_vec_index(project);
 
+CREATE TABLE IF NOT EXISTS _vapor_plugin_offers (
+    id TEXT PRIMARY KEY, hlc TEXT NOT NULL, publisher TEXT NOT NULL, sha256 TEXT NOT NULL,
+    signature TEXT NOT NULL, bundle BLOB
+);
 CREATE TABLE IF NOT EXISTS _vapor_plugins (
     plugin_id TEXT PRIMARY KEY,
     version TEXT NOT NULL,
@@ -472,6 +503,7 @@ impl VaporStore {
 
     fn from_conn(conn: SqliteConn, device_id: &str) -> Result<Self, String> {
         conn.exec_batch(SCHEMA_SQL)?;
+        conn.exec_batch(include_str!("forum_clocks.sql"))?;
         let fts5_enabled = conn.exec_batch(FTS5_SQL).is_ok();
         Ok(Self {
             inner: Arc::new(Mutex::new(StoreInner {
@@ -689,7 +721,7 @@ impl VaporStore {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let rows = guard.conn.query(
             "SELECT local_seq, namespace, table_name, pk, op, hlc, fence, changed_cols_json, envelope_json
-             FROM _vapor_outbox
+             FROM _vapor_outbox WHERE local_seq NOT IN (SELECT local_seq FROM _vapor_sync_deferred)
              ORDER BY local_seq ASC
              LIMIT ?1",
             &[SqlVal::from(limit as i64)],
@@ -721,6 +753,14 @@ impl VaporStore {
             });
         }
         Ok(ops)
+    }
+
+    /// Preserve a mutation that exceeds the upstream wire limits. Editing the row
+    /// replaces its sequence and makes it eligible to sync again.
+    pub fn defer_oversize_op(&self, seq: i64) -> Result<(), String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.conn.execute("INSERT OR IGNORE INTO _vapor_sync_deferred SELECT local_seq,'exceeds relay limit' FROM _vapor_outbox WHERE local_seq=?1",&[SqlVal::from(seq)])?;
+        Ok(())
     }
 
     /// Returns the total number of rows currently buffered in `_vapor_outbox`.
@@ -773,7 +813,7 @@ impl VaporStore {
     pub fn ack_pushed_ops(&self, max_local_seq: i64) -> Result<usize, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.execute(
-            "DELETE FROM _vapor_outbox WHERE local_seq <= ?1",
+            "DELETE FROM _vapor_outbox WHERE local_seq <= ?1 AND local_seq NOT IN (SELECT local_seq FROM _vapor_sync_deferred)",
             &[SqlVal::from(max_local_seq)],
         )
     }
@@ -786,22 +826,7 @@ impl VaporStore {
         now_ms: u64,
     ) -> Result<ApplySyncReport, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let mut report = ApplySyncReport {
-            head_watermark_seq: guard
-                .conn
-                .query(
-                    "SELECT value FROM _vapor_meta WHERE key = 'sync_watermark_seq'",
-                    &[],
-                )?
-                .first()
-                .and_then(|r| r.get_string(0).parse::<i64>().ok())
-                .unwrap_or(0),
-            ..Default::default()
-        };
-        if changes.is_empty() {
-            return Ok(report);
-        }
-
+        let mut report = ApplySyncReport::default();
         for ch in changes {
             let (ms, c, _) = ch.hlc.parse_parts().ok_or("invalid HLC")?;
             reserve_stamp(
@@ -814,30 +839,12 @@ impl VaporStore {
         let fts5_enabled = guard.fts5_enabled;
         guard.conn.with_tx(|conn| {
             conn.execute("UPDATE _vapor_sync_suppress SET suppress = 1 WHERE id = 1", &[])?;
+            report.head_watermark_seq=conn.query("SELECT value FROM _vapor_meta WHERE key='sync_watermark_seq'",&[])?.first().and_then(|r|r.get_string(0).parse().ok()).unwrap_or(0);
             let apply_res = (|| -> Result<(), String> {
                 for ch in changes {
-                    report.head_watermark_seq = report.head_watermark_seq.max(ch.server_seq);
-                    match (ch.namespace.as_str(), ch.table.as_str()) {
-                        ("core", "core_tasks") => {
-                            apply_remote_core_task(conn, fts5_enabled, ch, &mut report)?;
-                        }
-                        ("plugin:forum", "threads") => {
-                            apply_remote_forum_thread(conn, fts5_enabled, ch, &mut report)?;
-                        }
-                        ("plugin:forum", "posts") => {
-                            apply_remote_forum_post(conn, fts5_enabled, ch, &mut report)?;
-                        }
-                        ("plugin:forum", "tasks") => {
-                            apply_remote_forum_task(conn, ch, &mut report)?;
-                        }
-                        ("plugin:forum", "questions") => {
-                            apply_remote_forum_question(conn, fts5_enabled, ch, &mut report)?;
-                        }
-                        ("plugin:forum", "decisions") => {
-                            apply_remote_forum_decision(conn, fts5_enabled, ch, &mut report)?;
-                        }
-                        _ => {}
-                    }
+                    if ch.server_seq<=report.head_watermark_seq {continue;}
+                    report.head_watermark_seq=ch.server_seq;
+                    apply_change(conn,fts5_enabled,ch,&mut report)?;
                 }
                 conn.execute(
                     "INSERT OR REPLACE INTO _vapor_meta (key, value) VALUES ('sync_watermark_seq', ?1)",
@@ -868,7 +875,7 @@ impl VaporStore {
         loop {
             let n = guard.conn.execute(
                 "DELETE FROM _vapor_outbox WHERE local_seq IN (
-                    SELECT local_seq FROM _vapor_outbox WHERE local_seq <= ?1 LIMIT 128
+                    SELECT local_seq FROM _vapor_outbox WHERE local_seq <= ?1 AND local_seq NOT IN (SELECT local_seq FROM _vapor_sync_deferred) LIMIT 128
                  )",
                 &[SqlVal::from(acked_local_seq)],
             )?;
@@ -1814,14 +1821,30 @@ impl VaporStore {
         approve_new_permissions: bool,
         now_secs: u64,
     ) -> Result<(RegisteredPluginRecord, PermissionDiff), String> {
-        verify_plugin_bundle_ed25519(
-            signer_pubkey_hex,
-            signature_hex,
-            plugin_id,
-            version,
-            source_ts.as_bytes(),
-            requested_permissions,
-        )?;
+        let package = SignedPackage {
+            id: plugin_id.into(),
+            version: version.into(),
+            permissions: requested_permissions.clone(),
+            source: source_ts.into(),
+            signature: signature_hex.into(),
+        };
+        let bytes = serde_json::to_vec(&package).map_err(|e| e.to_string())?;
+        self.install_signed_package(&bytes, signer_pubkey_hex, approve_new_permissions, now_secs)
+    }
+
+    fn install_verified_package(
+        &self,
+        package: &SignedPackage,
+        signer_pubkey_hex: &str,
+        raw: &[u8],
+        approve_new_permissions: bool,
+        now_secs: u64,
+    ) -> Result<(RegisteredPluginRecord, PermissionDiff), String> {
+        let plugin_id = package.id.as_str();
+        let version = package.version.as_str();
+        let source_ts = package.source.as_str();
+        let signature_hex = package.signature.as_str();
+        let requested_permissions = &package.permissions;
 
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.conn.with_tx(|conn| {
@@ -1870,6 +1893,8 @@ impl VaporStore {
             ],
         )?;
 
+        let stamp=guard.stamp(now_secs.saturating_mul(1000).max(now_ms_system()))?;
+        offers::queue(conn,package,signer_pubkey_hex,raw,stamp.as_str())?;
         Ok((
             RegisteredPluginRecord {
                 plugin_id: plugin_id.to_string(),
@@ -2088,6 +2113,147 @@ fn write_task(
     Ok(())
 }
 
+fn apply_change(
+    conn: &SqliteConn,
+    fts5_enabled: bool,
+    ch: &SyncChange,
+    report: &mut ApplySyncReport,
+) -> Result<(), String> {
+    let mut hydrated;
+    let ch = if ch
+        .envelope
+        .as_object()
+        .is_some_and(|fields| fields.values().any(|v| v.get("_vapor_blob").is_some()))
+    {
+        hydrated = ch.clone();
+        for field in hydrated
+            .envelope
+            .as_object_mut()
+            .into_iter()
+            .flat_map(|fields| fields.values_mut())
+        {
+            if let Some(reference) = sync_blobs::JsonBlob::from_value(field)? {
+                let blob = conn.query(
+                    "SELECT data FROM _vapor_blobs WHERE sha256=?1 AND bytes=?2",
+                    &[
+                        SqlVal::from(reference.sha256.as_str()),
+                        SqlVal::from(reference.bytes as i64),
+                    ],
+                )?;
+                let bytes = blob
+                    .first()
+                    .ok_or("missing verified JSON blob")?
+                    .get_blob(0);
+                *field = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            }
+        }
+        &hydrated
+    } else {
+        ch
+    };
+    let known_forum = ch.namespace == "plugin:forum"
+        && matches!(
+            ch.table.as_str(),
+            "threads" | "posts" | "tasks" | "questions" | "decisions"
+        );
+    if ch.namespace == "core" && ch.table == "core_plugins" {
+        return offers::apply(conn, ch);
+    }
+    let core_task = ch.namespace == "core" && ch.table == "core_tasks";
+    if ch.op == "delete" || (!known_forum && !core_task) {
+        conn.execute(
+                            "INSERT INTO _vapor_sync_envelopes(namespace,table_name,pk,server_seq,hlc,fence,op,envelope_json,col_hlcs)
+                             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)
+                             ON CONFLICT(namespace,table_name,pk) DO UPDATE SET
+                                 server_seq=excluded.server_seq,hlc=excluded.hlc,fence=excluded.fence,
+                                 op=excluded.op,envelope_json=excluded.envelope_json,col_hlcs=excluded.col_hlcs
+                             WHERE excluded.server_seq > _vapor_sync_envelopes.server_seq",
+                            &[SqlVal::from(ch.namespace.as_str()),SqlVal::from(ch.table.as_str()),SqlVal::from(ch.pk.as_str()),
+                                SqlVal::from(ch.server_seq),SqlVal::from(ch.hlc.as_str()),SqlVal::from(ch.fence),
+                                SqlVal::from(ch.op.as_str()),SqlVal::from(ch.envelope.to_string()),SqlVal::from(serde_json::to_string(&ch.col_hlcs).map_err(|e|e.to_string())?)],
+                        )?;
+    }
+    if ch.op == "upsert" && (known_forum || core_task) {
+        let deleted = conn.query(
+            "SELECT 1 FROM _vapor_sync_envelopes WHERE namespace=?1 AND table_name=?2 AND pk=?3
+                             AND op='delete' AND (fence>?4 OR (fence=?4 AND hlc>=?5))",
+            &[
+                SqlVal::from(ch.namespace.as_str()),
+                SqlVal::from(ch.table.as_str()),
+                SqlVal::from(ch.pk.as_str()),
+                SqlVal::from(ch.fence),
+                SqlVal::from(ch.hlc.as_str()),
+            ],
+        )?;
+        if !deleted.is_empty() {
+            return Ok(());
+        }
+    }
+    if known_forum && ch.op == "delete" {
+        // The table name is from the strict five-value match above.
+        let eligible = if ch.table == "tasks" {
+            "(fence < ?3 OR (fence=?3 AND hlc<=?2))"
+        } else {
+            "hlc<=?2"
+        };
+        let mut parameters = vec![SqlVal::from(ch.pk.as_str()), SqlVal::from(ch.hlc.as_str())];
+        if ch.table == "tasks" {
+            parameters.push(SqlVal::from(ch.fence));
+        }
+        let count = conn.execute(
+            &format!(
+                "DELETE FROM plugin_forum__{} WHERE id=?1 AND {eligible}",
+                ch.table
+            ),
+            &parameters,
+        )?;
+        if count > 0 {
+            if let Some(kind) = ch.table.strip_suffix('s') {
+                remove_doc_index_locked(conn, fts5_enabled, &format!("forum_{kind}:{}", ch.pk))?;
+            }
+            conn.execute(
+                "DELETE FROM _vapor_forum_fields WHERE table_name=?1 AND pk=?2",
+                &[
+                    SqlVal::from(ch.table.as_str()),
+                    SqlVal::from(ch.pk.as_str()),
+                ],
+            )?;
+            report.applied_rows += 1;
+        }
+        return Ok(());
+    }
+    let merged;
+    let ch = if known_forum && ch.op == "upsert" && ch.table != "posts" {
+        merged = forum_merge::merge(conn, ch)?;
+        &merged
+    } else {
+        ch
+    };
+    match (ch.namespace.as_str(), ch.table.as_str()) {
+        ("core", "core_tasks") => {
+            apply_remote_core_task(conn, fts5_enabled, ch, report)?;
+        }
+        ("plugin:forum", "threads") => {
+            apply_remote_forum_thread(conn, fts5_enabled, ch, report)?;
+        }
+        ("plugin:forum", "posts") => {
+            apply_remote_forum_post(conn, fts5_enabled, ch, report)?;
+        }
+        ("plugin:forum", "tasks") => {
+            apply_remote_forum_task(conn, ch, report)?;
+        }
+        ("plugin:forum", "questions") => {
+            apply_remote_forum_question(conn, fts5_enabled, ch, report)?;
+        }
+        ("plugin:forum", "decisions") => {
+            apply_remote_forum_decision(conn, fts5_enabled, ch, report)?;
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
 fn apply_remote_core_task(
     conn: &SqliteConn,
     fts5_enabled: bool,
@@ -2123,9 +2289,10 @@ fn apply_remote_core_task(
         return Ok(());
     }
 
-    let Some(remote_obj) = ch.envelope.as_object() else {
-        return Ok(());
-    };
+    let remote_obj = ch.envelope.as_object().ok_or("invalid remote task")?;
+    if remote_obj.get("id").and_then(Value::as_str) != Some(&ch.pk) {
+        return Err("remote task key mismatch".into());
+    }
 
     if let Some(row) = existing.first()
         && row.get_i64(4) == 0
@@ -2288,9 +2455,11 @@ fn apply_remote_forum_thread(
     ch: &SyncChange,
     report: &mut ApplySyncReport,
 ) -> Result<(), String> {
-    let Ok(t) = serde_json::from_value::<ForumThread>(ch.envelope.clone()) else {
-        return Ok(());
-    };
+    let t = serde_json::from_value::<ForumThread>(ch.envelope.clone())
+        .map_err(|e| format!("invalid Forum change: {e}"))?;
+    if t.id != ch.pk {
+        return Err("Forum key mismatch".into());
+    }
     if let Some(row) = conn
         .query(
             "SELECT hlc FROM plugin_forum__threads WHERE id = ?1",
@@ -2334,9 +2503,11 @@ fn apply_remote_forum_post(
     ch: &SyncChange,
     report: &mut ApplySyncReport,
 ) -> Result<(), String> {
-    let Ok(p) = serde_json::from_value::<ForumPost>(ch.envelope.clone()) else {
-        return Ok(());
-    };
+    let p = serde_json::from_value::<ForumPost>(ch.envelope.clone())
+        .map_err(|e| format!("invalid Forum change: {e}"))?;
+    if p.id != ch.pk {
+        return Err("Forum key mismatch".into());
+    }
     conn.execute(
         "INSERT OR IGNORE INTO plugin_forum__posts (id, thread_id, project, author, body, hlc, envelope_json, created_at_secs)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -2370,9 +2541,11 @@ fn apply_remote_forum_task(
     ch: &SyncChange,
     report: &mut ApplySyncReport,
 ) -> Result<(), String> {
-    let Ok(t) = serde_json::from_value::<ForumTask>(ch.envelope.clone()) else {
-        return Ok(());
-    };
+    let t = serde_json::from_value::<ForumTask>(ch.envelope.clone())
+        .map_err(|e| format!("invalid Forum change: {e}"))?;
+    if t.id != ch.pk {
+        return Err("Forum key mismatch".into());
+    }
     let remote_fence = ch.fence.max(t.fence);
     if let Some(row) = conn
         .query(
@@ -2425,9 +2598,11 @@ fn apply_remote_forum_question(
     ch: &SyncChange,
     report: &mut ApplySyncReport,
 ) -> Result<(), String> {
-    let Ok(q) = serde_json::from_value::<ForumQuestion>(ch.envelope.clone()) else {
-        return Ok(());
-    };
+    let q = serde_json::from_value::<ForumQuestion>(ch.envelope.clone())
+        .map_err(|e| format!("invalid Forum change: {e}"))?;
+    if q.id != ch.pk {
+        return Err("Forum key mismatch".into());
+    }
     if let Some(row) = conn
         .query(
             "SELECT hlc FROM plugin_forum__questions WHERE id = ?1",
@@ -2493,9 +2668,11 @@ fn apply_remote_forum_decision(
     ch: &SyncChange,
     report: &mut ApplySyncReport,
 ) -> Result<(), String> {
-    let Ok(d) = serde_json::from_value::<ForumDecision>(ch.envelope.clone()) else {
-        return Ok(());
-    };
+    let d = serde_json::from_value::<ForumDecision>(ch.envelope.clone())
+        .map_err(|e| format!("invalid Forum change: {e}"))?;
+    if d.id != ch.pk {
+        return Err("Forum key mismatch".into());
+    }
     if let Some(row) = conn
         .query(
             "SELECT hlc FROM plugin_forum__decisions WHERE id = ?1",
@@ -2753,6 +2930,78 @@ mod tests {
             title_pinned: false,
             facets: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn opaque_rows_survive_reopen_and_forum_edits_merge_by_field() {
+        let temp = std::env::temp_dir().join(format!(
+            "vapor-opaque-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let foreign: HlcStamp = HlcStamp("20000000000000001-0000000000000002".into());
+        let mut incoming = SyncChange {
+            server_seq: 1,
+            namespace: "plugin:future".into(),
+            table: "records".into(),
+            pk: "p".into(),
+            op: "upsert".into(),
+            hlc: HlcStamp("10000000000000001-0000000000000002".into()),
+            fence: 0,
+            changed_cols: vec![],
+            col_hlcs: BTreeMap::from([("body".into(), foreign.clone())]),
+            envelope: serde_json::json!({"body":"retained"}),
+            device_id: None,
+        };
+        {
+            let db = VaporStore::open(&temp, "demo").unwrap();
+            db.apply_remote_changes(std::slice::from_ref(&incoming), 1)
+                .unwrap();
+        }
+        let db = VaporStore::open(&temp, "demo").unwrap();
+        {
+            let g = db.inner.lock().unwrap();
+            let rows = g
+                .conn
+                .query(
+                    "SELECT envelope_json,col_hlcs FROM _vapor_sync_envelopes WHERE pk='p'",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(rows[0].get_string(0), r#"{"body":"retained"}"#);
+            assert!(rows[0].get_string(1).contains(foreign.as_str()));
+        }
+        let (thread, _) = db
+            .forum_post("project", None, "Original", "author", "body", 1)
+            .unwrap();
+        let before = db
+            .pending_outbox_ops(2)
+            .unwrap()
+            .into_iter()
+            .find(|o| o.table == "threads")
+            .unwrap();
+        incoming.namespace = "plugin:forum".into();
+        incoming.table = "threads".into();
+        incoming.pk = thread.id;
+        incoming.server_seq = 2;
+        incoming.envelope = before.envelope.clone();
+        incoming.envelope["title"] = "Renamed remotely".into();
+        incoming.envelope["status"] = "obsolete".into();
+        incoming.col_hlcs = serde_json::from_value(before.envelope["_col_hlcs"].clone()).unwrap();
+        incoming.col_hlcs.insert("title".into(), foreign);
+        incoming.col_hlcs.insert(
+            "status".into(),
+            HlcStamp("00000000000000000-0000000000000001".into()),
+        );
+        db.apply_remote_changes(&[incoming], 2).unwrap();
+        let row = &db.forum_snapshot("project").unwrap().threads[0];
+        assert_eq!(row.title, "Renamed remotely");
+        assert_eq!(row.status, before.envelope["status"]);
+        drop(db);
+        std::fs::remove_file(temp).unwrap();
     }
 
     #[test]

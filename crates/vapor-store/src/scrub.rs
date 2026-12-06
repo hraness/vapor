@@ -52,6 +52,8 @@ const TOKEN_PREFIXES: &[&str] = &[
     "xoxr-",
     "xoxs-",
     "cfut_",
+    "cfat_",
+    "cfk_",
     "AKIA",
     "sk-ant-",
     "sk-proj-",
