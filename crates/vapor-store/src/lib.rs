@@ -763,6 +763,19 @@ impl VaporStore {
         Ok(())
     }
 
+    /// Cheap scheduling predicate, excluding rows held for a smaller replacement.
+    pub fn has_sendable_ops(&self) -> Result<bool, String> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(!guard
+            .conn
+            .query(
+                "SELECT 1 FROM _vapor_outbox q WHERE NOT EXISTS
+            (SELECT 1 FROM _vapor_sync_deferred d WHERE d.local_seq=q.local_seq) LIMIT 1",
+                &[],
+            )?
+            .is_empty())
+    }
+
     /// Returns the total number of rows currently buffered in `_vapor_outbox`.
     pub fn outbox_len(&self) -> Result<usize, String> {
         let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2930,6 +2943,35 @@ mod tests {
             title_pinned: false,
             facets: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn deferring_a_row_suspends_sync_until_a_replacement_is_available() {
+        let db = VaporStore::open_in_memory("hold").unwrap();
+        let (thread, _) = db
+            .forum_post("project", None, "thread", "author", "body", 1)
+            .unwrap();
+        for op in db.pending_outbox_ops(2).unwrap() {
+            db.defer_oversize_op(op.local_seq).unwrap();
+        }
+        assert_eq!(db.outbox_len().unwrap(), 2);
+        assert!(!db.has_sendable_ops().unwrap());
+        db.forum_post(
+            "project",
+            Some(&thread.id),
+            "thread",
+            "author",
+            "another post",
+            2,
+        )
+        .unwrap();
+        assert!(db.has_sendable_ops().unwrap());
+        assert!(
+            db.pending_outbox_ops(2)
+                .unwrap()
+                .iter()
+                .all(|op| op.local_seq > 2)
+        );
     }
 
     #[test]

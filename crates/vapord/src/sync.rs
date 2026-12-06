@@ -49,7 +49,7 @@ pub async fn run(
         job.pull = tokio::time::Instant::now() >= next_pull;
         job.push = tokio::time::Instant::now() >= next_push;
         let cycle = async {
-            if !job.pull && (!job.push || db.outbox_len()? == 0) {
+            if !job.pull && (!job.push || !db.has_sendable_ops()?) {
                 return Ok(());
             }
             let input = serde_json::to_string(&job).map_err(|e| e.to_string())?;

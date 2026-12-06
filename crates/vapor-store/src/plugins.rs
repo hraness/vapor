@@ -158,7 +158,7 @@ pub fn hex_decode(raw: &str) -> Result<Vec<u8>, String> {
     }
     let mut out = Vec::with_capacity(trimmed.len() / 2);
     let bytes = trimmed.as_bytes();
-    for chunk in bytes.chunks_exact(2) {
+    for chunk in bytes.as_chunks::<2>().0 {
         let hi = hex_nibble(chunk[0]).ok_or_else(|| "invalid hex digit".to_string())?;
         let lo = hex_nibble(chunk[1]).ok_or_else(|| "invalid hex digit".to_string())?;
         out.push((hi << 4) | lo);
