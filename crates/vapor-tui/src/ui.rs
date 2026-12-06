@@ -100,9 +100,10 @@ pub fn render_kitty_overlay(state: &TuiState, area: Rect) -> Option<String> {
 fn draw_header(frame: &mut Frame, area: Rect, state: &TuiState) {
     if state.workspace != vapor_app_core::WorkspaceTab::Pool {
         let text = format!(
-            " VAPOR   {}    {} sessions",
+            " VAPOR   {}    {} session{}",
             state.workspace.label(),
-            state.tasks.len()
+            state.tasks.len(),
+            if state.tasks.len() == 1 { "" } else { "s" }
         );
         frame.render_widget(
             Paragraph::new(text)

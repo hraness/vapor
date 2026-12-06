@@ -166,7 +166,7 @@ impl TuiState {
         let Ok(image) = tiny_skia::Pixmap::decode_png(png) else {
             return;
         };
-        let id = u32::from_str_radix(&sha[..8], 16).unwrap_or(2).max(2);
+        let id = u32::from_str_radix(&sha[..8], 16).unwrap_or(3).max(3);
         if let Ok(encoded) = crate::graphics::encode_kitty_png(id, &image, 2, 1) {
             if self.icons.len() >= 128 {
                 self.icons.clear();

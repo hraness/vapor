@@ -41,6 +41,9 @@ pub fn compose_slot_advice(
     lens_node: ViewNode,
     default_node: ViewNode,
 ) -> ViewNode {
+    if !crate::presentation_limits::composition_fits(mode, &lens_node, &default_node) {
+        return default_node;
+    }
     match mode {
         SlotAdviceMode::Replace => lens_node,
         SlotAdviceMode::Before => ViewNode::Stack {
@@ -136,7 +139,7 @@ impl Plugin {
                 html,
                 height_pt,
             } => {
-                if self.permissions.as_ref().is_some_and(|permissions| {
+                if self.permissions.as_ref().is_none_or(|permissions| {
                     !permissions
                         .ui_slots
                         .iter()
@@ -444,7 +447,9 @@ impl TsPluginEngine {
             };
             if !value.is_null() {
                 let mut node = serde_json::from_value(value).map_err(|e| e.to_string())?;
-                if !p.prepare_view(&mut node, &mut 256, 0) {
+                if !p.prepare_view(&mut node, &mut 256, 0)
+                    || !crate::presentation_limits::fits(&node)
+                {
                     return Err("Page exceeds its presentation limits or grants".into());
                 }
                 return Ok(node);
@@ -479,6 +484,8 @@ mod web_surface_tests {
             kind:'stack',axis:'vertical',children:[{kind:'isolated_web_surface',plugin_id:'another/id',
             title:'Weather',html:'<p>Clear</p>',height_pt:160}]}}}}})"#;
         let mut engine = TsPluginEngine::new();
+        engine.register_ts_plugin("example/page", source).unwrap();
+        assert!(engine.evaluate_page("demo", &Value::Null).is_err());
         let mut grant = PluginPermissions {
             ui_slots: vec!["workspace.pages".into()],
             ..Default::default()

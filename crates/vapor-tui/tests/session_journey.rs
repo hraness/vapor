@@ -233,9 +233,43 @@ fn plugin_canvas_raster_is_visible_and_cleared_when_leaving_detail() {
         ViewNode::Canvas2D {
             width: 120,
             height: 48,
-            commands: vec![DrawCmd::Clear {
-                color_hex: "#ff0000".into(),
-            }],
+            commands: vec![
+                DrawCmd::Clear {
+                    color_hex: "#1c1c1c".into(),
+                },
+                DrawCmd::FillRect {
+                    x: 8.0,
+                    y: 29.0,
+                    w: 20.0,
+                    h: 15.0,
+                    radius: 1.0,
+                    color_hex: "#38bdf8".into(),
+                },
+                DrawCmd::FillRect {
+                    x: 36.0,
+                    y: 20.0,
+                    w: 20.0,
+                    h: 24.0,
+                    radius: 1.0,
+                    color_hex: "#38bdf8".into(),
+                },
+                DrawCmd::FillRect {
+                    x: 64.0,
+                    y: 11.0,
+                    w: 20.0,
+                    h: 33.0,
+                    radius: 1.0,
+                    color_hex: "#38bdf8".into(),
+                },
+                DrawCmd::FillRect {
+                    x: 92.0,
+                    y: 6.0,
+                    w: 20.0,
+                    h: 38.0,
+                    radius: 1.0,
+                    color_hex: "#38bdf8".into(),
+                },
+            ],
         },
     );
     assert!(checkpoint(&state, 72, "lens-chart.svg").contains('▀'));
