@@ -74,6 +74,12 @@ opt-level = 2
 [profile.dev.package.vapor-tui]
 opt-level = 2
 
+[profile.dev.package.vapor-store]
+opt-level = 2
+
+[profile.dev.package.vapor-sim]
+opt-level = 2
+
 [profile.release]
 # Keep the TLS/HTTP I/O shells small; retain speed optimization for the
 # budgeted routing and terminal parsing hot paths below.

@@ -48,8 +48,12 @@ with tempfile.TemporaryDirectory(prefix="vapor-install-test-") as temporary:
     installed, tools, payload = (root / name for name in ("installed", "tools", "payload"))
     for directory in (installed, tools, payload):
         directory.mkdir()
-    shutil.copy2(daemon_binary, installed / "vapord")
-    shutil.copy2(daemon_binary, payload / "vapord")
+    # Release archives ship stripped binaries. Exercise the real executable and
+    # its leases while avoiding repeated packaging of test-only symbol tables.
+    shipped_daemon = payload / "vapord"
+    shutil.copy2(daemon_binary, shipped_daemon)
+    subprocess.run(["strip", "-S", str(shipped_daemon)], check=True)
+    shutil.copy2(shipped_daemon, installed / "vapord")
     executable(installed / "vapor", "#!/bin/sh\nprintf 'previous CLI\\n'\n")
     if cli_binary:
         shutil.copy2(cli_binary, payload / "vapor")
