@@ -7,6 +7,24 @@ fn probe(args: &[String]) {
     };
     // The fixture parent deliberately leaves one unrelated descriptor open across exec.
     assert_eq!(unsafe { nix::libc::fcntl(42, nix::libc::F_GETFD) }, -1);
+    #[cfg(target_os = "linux")]
+    {
+        // A query with no result buffer has no effect. It must still be rejected for a peer.
+        let denied = unsafe {
+            libc::syscall(
+                libc::SYS_prlimit64,
+                libc::getppid(),
+                libc::RLIMIT_NOFILE,
+                0usize,
+                0usize,
+            )
+        };
+        assert_eq!(denied, -1);
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EPERM)
+        );
+    }
     let mut input = String::new();
     std::io::stdin().read_to_string(&mut input).unwrap();
     assert_eq!(input, "fixture");

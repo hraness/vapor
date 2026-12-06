@@ -191,7 +191,10 @@ fn platform(
 ))]
 fn restrict_syscalls() -> Result<(), String> {
     use libc::*;
-    use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, SeccompRule};
+    use seccompiler::{
+        BpfProgram, SeccompAction, SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompFilter,
+        SeccompRule,
+    };
     use std::collections::BTreeMap;
     // Positive list for ordinary dynamically linked compute/file helpers. Network, process tracing,
     // signal delivery to peers, session escape and new kernel interfaces stay closed.
@@ -265,7 +268,6 @@ fn restrict_syscalls() -> Result<(), String> {
         SYS_getgroups,
         SYS_getpgid,
         SYS_wait4,
-        SYS_prlimit64,
         SYS_getrlimit,
         SYS_umask,
         SYS_times,
@@ -300,7 +302,16 @@ fn restrict_syscalls() -> Result<(), String> {
         #[cfg(target_arch = "x86_64")]
         SYS_rename,
     ];
-    let allowed: BTreeMap<i64, Vec<SeccompRule>> = calls.into_iter().map(|n| (n, vec![])).collect();
+    let mut allowed: BTreeMap<i64, Vec<SeccompRule>> =
+        calls.into_iter().map(|n| (n, vec![])).collect();
+    // libc uses prlimit64 to read its own process limits. Restrict both the target PID
+    // and the optional update pointer so a helper cannot change any process's limits.
+    let null = |index| {
+        SeccompCondition::new(index, SeccompCmpArgLen::Qword, SeccompCmpOp::Eq, 0)
+            .map_err(|e| e.to_string())
+    };
+    let own_limits = SeccompRule::new(vec![null(0)?, null(2)?]).map_err(|e| e.to_string())?;
+    allowed.insert(SYS_prlimit64, vec![own_limits]);
     let target = std::env::consts::ARCH
         .try_into()
         .map_err(|_| "unsupported seccomp ABI")?;
