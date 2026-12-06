@@ -446,7 +446,7 @@ impl TsPluginEngine {
         }
         Ok(node)
     }
-    pub fn workspace_pages(&self) -> Vec<WorkspacePage> {
+    fn workspace_page_owners(&self) -> BTreeMap<&str, (&Plugin, &str)> {
         let mut pages = BTreeMap::new();
         for plugin in self
             .plugins
@@ -456,39 +456,37 @@ impl TsPluginEngine {
         {
             for (id, title) in &plugin.pages {
                 if pages.len() == 256 {
-                    break;
+                    return pages;
                 }
-                pages.entry(id.clone()).or_insert_with(|| WorkspacePage {
-                    id: id.clone(),
-                    title: title.clone(),
-                    plugin_id: plugin.id.clone(),
-                });
+                pages.entry(id.as_str()).or_insert((plugin, title.as_str()));
             }
         }
-        pages.into_values().collect()
+        pages
     }
-
+    pub fn workspace_pages(&self) -> Vec<WorkspacePage> {
+        self.workspace_page_owners()
+            .into_iter()
+            .map(|(id, (plugin, title))| WorkspacePage {
+                id: id.into(),
+                title: title.into(),
+                plugin_id: plugin.id.clone(),
+            })
+            .collect()
+    }
     pub fn evaluate_page(&self, id: &str, arg: &Value) -> Result<ViewNode, String> {
-        for p in self
-            .plugins
-            .iter()
-            .rev()
-            .filter(|p| p.permits("workspace.pages"))
-        {
-            let Ok(value) = run(
-                p.limits,
-                Some(&p.js),
-                "__plugin.pages?.[__key]?.render(__arg)",
-                &p.input(arg),
-                id,
-            ) else {
-                continue;
-            };
-            if !value.is_null() {
-                return serde_json::from_value(value).map_err(|e| e.to_string());
-            }
-        }
-        Err(format!("unknown plugin page {id}"))
+        let (plugin, _) = self
+            .workspace_page_owners()
+            .get(id)
+            .copied()
+            .ok_or_else(|| format!("unknown plugin page {id}"))?;
+        let value = run(
+            plugin.limits,
+            Some(&plugin.js),
+            "__plugin.pages?.[__key]?.render(__arg)",
+            &plugin.input(arg),
+            id,
+        )?;
+        serde_json::from_value(value).map_err(|e| format!("invalid page from {}: {e}", plugin.id))
     }
     pub fn evaluate_badge_count(&self, id: &str, arg: &Value) -> Result<u64, String> {
         let Some(p) = self
@@ -513,6 +511,32 @@ impl TsPluginEngine {
 #[cfg(test)]
 mod page_directory_tests {
     use super::*;
+    #[test]
+    fn pages_render_only_from_the_advertised_owner() {
+        let mut engine = TsPluginEngine::new();
+        engine
+            .register_ts_plugin("@vapor/forum", crate::FORUM_PLUGIN_TS)
+            .unwrap();
+        let broken = r#"export default definePlugin({id:"local/broken",pages:{forum:{title:"My Forum",render(){throw Error("page unavailable")}}}})"#;
+        engine.register_ts_plugin("local/broken", broken).unwrap();
+        assert_eq!(engine.workspace_pages()[0].plugin_id, "local/broken");
+        assert!(engine.evaluate_page("forum", &json!({})).is_err());
+        let overflow = r#"const pages={}; for(let i=0;i<64;i++){pages["page"+i]={render(){return {kind:"default_slot"}}}} pages.forum={render(){return {kind:"default_slot"}}}; export default definePlugin({id:"local/overflow",pages})"#;
+        engine
+            .register_ts_plugin("local/overflow", overflow)
+            .unwrap();
+        assert_eq!(
+            engine
+                .workspace_pages()
+                .iter()
+                .find(|p| p.id == "forum")
+                .unwrap()
+                .plugin_id,
+            "local/broken"
+        );
+        assert!(engine.evaluate_page("forum", &json!({})).is_err());
+    }
+
     #[test]
     fn discovers_granted_renderers_with_the_same_precedence_as_evaluation() {
         let mut engine = TsPluginEngine::new();
