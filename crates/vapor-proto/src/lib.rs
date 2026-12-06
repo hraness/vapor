@@ -666,6 +666,23 @@ pub struct AcquireLeaseRequest {
     pub ttl_secs: u64,
 }
 
+/// A discoverable page from an active, locally granted workspace plugin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspacePage {
+    pub id: String,
+    pub title: String,
+    pub plugin_id: String,
+}
+
+/// True when a page identifier is one portable HTTP path component on all clients.
+pub fn valid_workspace_page_id(id: &str) -> bool {
+    (1..=128).contains(&id.len())
+        && !matches!(id, "." | "..")
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 /// Structured output accepted from a `name_task` capability plugin or embedded TS plugin.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct NameTaskOutput {

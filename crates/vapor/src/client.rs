@@ -1200,6 +1200,44 @@ impl VaporClient {
         }
         serde_json::from_slice(&response.body).map_err(|e| e.to_string())
     }
+    pub async fn registry(
+        &self,
+        action: &str,
+        selector: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, String> {
+        let ep = self
+            .endpoint
+            .as_ref()
+            .ok_or("vapord daemon not configured")?;
+        let (verb, path) = match action {
+            "list" => ("GET", "/v1/registry"),
+            "preview" => ("POST", "/v1/registry/preview"),
+            "install" => ("POST", "/v1/registry/install"),
+            _ => return Err("Unknown registry action".into()),
+        };
+        let body = selector
+            .map(serde_json::to_vec)
+            .transpose()
+            .map_err(|e| e.to_string())?;
+        let resp = http_request_async_with_auth(
+            ep,
+            verb,
+            path,
+            body.as_deref(),
+            self.bearer_token.as_deref(),
+            CONNECT_TIMEOUT,
+            Duration::from_secs(50),
+        )
+        .await?;
+        if resp.status != 200 {
+            return Err(format!(
+                "Registry HTTP {}: {}",
+                resp.status,
+                String::from_utf8_lossy(&resp.body)
+            ));
+        }
+        serde_json::from_slice(&resp.body).map_err(|e| e.to_string())
+    }
     pub async fn forum_page(
         &self,
         project: &str,

@@ -10,11 +10,34 @@ fn a_batch_preserves_row_identity_and_enforces_each_slot_grant() {
         "session.row.title":{mode:"replace",render(){return {kind:"badge_pill",label:"hidden",accent_hex:"#ffffff"}}},
         "composer.chips":{mode:"replace",render(task){return {kind:"badge_pill",label:task.new_draft?"New":"Existing",accent_hex:"#ffffff"}}}
     }})"##;
-    let permissions = json!({"ui_slots":["session.row.badges","composer.chips"]});
+    let permissions = vapor_proto::PluginPermissions {
+        ui_slots: vec!["session.row.badges".into(), "composer.chips".into()],
+        ..Default::default()
+    };
+    let (private, publisher) = vapor_store::generate_ed25519_keypair().unwrap();
+    let signature = vapor_store::sign_plugin_bundle(
+        &private,
+        "demo/lens",
+        "1",
+        source.as_bytes(),
+        &permissions,
+    )
+    .unwrap();
+    let store = vapor_store::VaporStore::open_in_memory("fixture").unwrap();
+    let bytes = serde_json::to_vec(&vapor_store::SignedPackage {
+        id: "demo/lens".into(),
+        version: "1".into(),
+        source: source.into(),
+        permissions,
+        signature,
+    })
+    .unwrap();
+    let (installed, _) = store
+        .install_signed_package(&bytes, &publisher, true, 0)
+        .unwrap();
     let input = json!({"action":{"kind":"session_slots", "slots":["session.row.badges","session.row.title","composer.chips"],
         "rows":[["a",{"id":"a"}],["b",{"id":"b"}],["",{"new_draft":true}]]},
-        "plugins":[{"plugin_id":"demo/lens","version":"1","signer_pubkey_hex":"","signature_hex":"",
-            "permissions":permissions,"approved_permissions":permissions,"source_ts":source,"enabled":true,"installed_at_secs":0}]});
+        "plugins":[installed]});
     let mut child = Command::new(env!("CARGO_BIN_EXE_vapor-plugin-host"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())

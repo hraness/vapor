@@ -1,0 +1,19 @@
+{
+  "schema": 1,
+  "packages": [
+    {
+      "id": "@vapor/bonsai-namer",
+      "version": "0.6.0",
+      "publisher": "d8b47631f9c92db4dd6e2e67386e7ed83e6d9819e5ff6592ea66cb60388604e7",
+      "sha256": "11cbbfe7e13cba7d1a2c0d9f3e4fe63bd447cff9626a04d6e96f194495f068bc",
+      "bytes": 4342
+    },
+    {
+      "id": "@vapor/forum",
+      "version": "0.6.0",
+      "publisher": "d8b47631f9c92db4dd6e2e67386e7ed83e6d9819e5ff6592ea66cb60388604e7",
+      "sha256": "27501c4b5d565c3b980d01c0371e899794c27f5b89daa654754abc1641ba7210",
+      "bytes": 4146
+    }
+  ]
+}

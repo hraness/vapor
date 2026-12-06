@@ -38,6 +38,18 @@ enabled = true
 
 Only `name` and `command` are required.
 
+### Confining a native helper
+
+Set `sandbox = "read-only"` for a single-process helper that reads its package, system executables
+and runtime libraries. Set `sandbox = "private-data"` to also allow writes inside the package's
+`data/` directory. Vapor passes the event over stdin and exposes the documented request variables
+and a system PATH. Both policies block network access and spawning child processes. The daemon
+continues to enforce the configured timeout and output limit.
+
+macOS applies a Seatbelt profile. Linux x86-64 and arm64 require Landlock ABI 3 or newer and
+seccomp filters. An unavailable policy fails the invocation before executing the plugin.
+Existing manifests can opt in by adding the field.
+
 ## How a plugin runs
 
 - Its working directory is its own folder, so it can keep files next to itself.
@@ -149,3 +161,16 @@ Each namespace has a separate durable last-write clock and outbox entry. Forum p
 append-only. A facet update transports its entity key, namespace and value only. Provider profiles,
 account configuration and project paths stay on the host. The sync worker binds the SQLite database
 to its verified relay account before uploading or applying any changes.
+
+### Install a signed workspace package
+
+List published packages with `vapor plugin registry list`. The version, publisher and SHA-256 identify an immutable package. Preview it before installing.
+
+```sh
+vapor plugin registry preview <id> <version> <sha256>
+vapor plugin registry install <id> <version> <sha256> <approval-token> --approve
+```
+
+The preview shows the requested capabilities and the permissions the package would gain on this device. An installation uses the token from that preview. A changed local grant or installed revision requires a fresh preview. The official index is published at `https://registry.vapor.town/index.json`. Clients verify the digest, signed source, declared permissions and pinned first-party publisher before installation.
+
+When account sync is enabled, other devices can discover a signed package as an offer. Each device approves its own copy. A paired client can obtain the original verified bytes from its selected host at `GET /v1/registry/blobs/<sha256>.vpkg`. That endpoint returns the publisher, SHA-256, byte count and Base64-encoded package data. The public registry serves immutable package files directly.
