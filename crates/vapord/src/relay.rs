@@ -562,7 +562,11 @@ pub async fn execute_rpc(
     let endpoint = path.split('?').next().unwrap_or(path);
     let segments: Vec<&str> = endpoint.split('/').collect();
     let allowed = match (parsed_method.as_str(), segments.as_slice()) {
-        ("GET", ["", "v1", "health" | "snapshot" | "tasks" | "projects"]) => true,
+        (
+            "GET",
+            ["", "v1", "health" | "snapshot" | "tasks" | "projects"]
+            | ["", "v1", "history", "tasks"],
+        ) => true,
         ("GET", ["", "v1", "forum"] | ["", "v1", "forum", "snapshot" | "threads"]) => true,
         ("GET", ["", "v1", "ui", "pages"]) => true,
         ("GET", ["", "v1", "ui", "pages", id]) => vapor_proto::valid_workspace_page_id(id),

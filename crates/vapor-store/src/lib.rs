@@ -34,6 +34,9 @@ use vapor_proto::{
     PluginPermissions, SyncChange, SyncOp, TaskRecord,
 };
 
+mod history;
+pub use history::{HistoryCursor, HistoryPage};
+
 pub use hlc::{HlcClock, normalize_device_hex16};
 pub use plugins::{
     PermissionDiff, RegisteredPluginRecord, diff_plugin_permissions, generate_ed25519_keypair,
@@ -237,6 +240,18 @@ CREATE TABLE IF NOT EXISTS core_tasks (
     deleted INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_core_tasks_updated ON core_tasks(deleted, updated_at_secs DESC);
+-- A legacy row without host_id belongs only to the daemon that originally wrote its id.
+-- The id field clock is immutable across remote merges and newer edits to the row.
+CREATE VIEW IF NOT EXISTS task_history_origins AS
+SELECT rowid AS task_rowid,id,updated_at_secs,
+       coalesce('h:' || json_extract(record_json,'$.host_id'),
+                'd:' || substr(json_extract(field_hlcs_json,'$.id'),-16)) AS origin
+FROM core_tasks WHERE deleted=0;
+CREATE INDEX IF NOT EXISTS idx_core_tasks_history_origin ON core_tasks(
+    coalesce('h:' || json_extract(record_json,'$.host_id'),
+             'd:' || substr(json_extract(field_hlcs_json,'$.id'),-16)),
+    updated_at_secs DESC,id DESC
+) WHERE deleted=0;
 
 -- Trigger-deduplicated outbox on core_tasks: 50 rapid local updates to one task collapse into 1 outbox row!
 CREATE TRIGGER IF NOT EXISTS trg_core_tasks_outbox_ins
@@ -3008,6 +3023,189 @@ mod tests {
             title_pinned: false,
             facets: BTreeMap::new(),
         }
+    }
+
+    #[test]
+    fn history_filters_full_rows_previews_and_continuations_by_durable_host_origin() {
+        let db = VaporStore::open_in_memory("mac-a").unwrap();
+        let mut owned = sample_task("a-new", "owned", 10);
+        owned.host_id = Some(vapor_proto::HostId("mac-a".into()));
+        db.upsert_task(&owned).unwrap();
+        db.upsert_task(&sample_task("legacy-a", "old local", 8))
+            .unwrap();
+        let mut foreign = sample_task("b-large", "foreign", 11);
+        foreign.host_id = Some(vapor_proto::HostId("mac-b".into()));
+        db.upsert_task(&foreign).unwrap();
+        // Opaque facets trigger the bounded preview without changing the real index.
+        {
+            let db = db.inner.lock().unwrap();
+            db.conn.execute("UPDATE core_tasks SET facets_json=json_object('opaque',?1) WHERE id IN ('a-new','b-large')", &[SqlVal::from("x".repeat(100_000))]).unwrap();
+        }
+        let legacy_b = sample_task("legacy-b", "foreign legacy", 12);
+        let stamp = HlcStamp::format(1000, 0, &hlc::normalize_device_hex16("mac-b"));
+        let change: SyncChange = serde_json::from_value(serde_json::json!({
+            "serverSeq":1,"namespace":"core","table":"core_tasks","pk":legacy_b.id,"op":"upsert",
+            "hlc":stamp,"envelope":legacy_b
+        }))
+        .unwrap();
+        db.apply_remote_changes(&[change], 1).unwrap();
+        let own = db
+            .task_history("mac-a", true, None, 1, &[], |_| true)
+            .unwrap();
+        assert_eq!(own.preview_ids, ["a-new"]);
+        assert_eq!(own.tasks[0]["host_id"], "mac-a");
+        assert_eq!(own.next_cursor.as_ref().unwrap().id, "a-new");
+        let end = db
+            .task_history("mac-a", true, own.next_cursor.as_ref(), 1, &[], |_| true)
+            .unwrap();
+        assert_eq!(end.tasks[0]["id"], "legacy-a");
+        assert!(end.next_cursor.is_none());
+        let mobile = db
+            .task_history("mac-a", false, None, 10, &[], |_| true)
+            .unwrap();
+        assert_eq!(mobile.tasks.len(), 1);
+        let other = db
+            .task_history("mac-b", true, None, 10, &[], |_| true)
+            .unwrap();
+        assert_eq!(other.preview_ids, ["b-large"]);
+        assert_eq!(other.tasks.len(), 1);
+        assert!(other.next_cursor.is_none());
+    }
+
+    #[test]
+    fn older_unicode_identifiers_survive_history_continuations() {
+        let db = VaporStore::open_in_memory("historical-id").unwrap();
+        let long = "界".repeat(500);
+        db.upsert_task(&sample_task(&long, "old host session", 200))
+            .unwrap();
+        db.upsert_task(&sample_task("other", "older", 100)).unwrap();
+        let first = db
+            .task_history("historical-id", true, None, 1, &[], |_| true)
+            .unwrap();
+        let cursor = first.next_cursor.unwrap();
+        assert_eq!(cursor.id, long);
+        let next = db
+            .task_history("historical-id", true, Some(&cursor), 1, &[], |_| true)
+            .unwrap();
+        assert_eq!(next.tasks[0]["id"], "other");
+    }
+
+    #[test]
+    fn history_admits_bounded_source_bytes_across_large_nonmatching_rows() {
+        let db = VaporStore::open_in_memory("history-source").unwrap();
+        for n in 0..20 {
+            let row = sample_task(
+                &format!("session-{n:02}"),
+                if n == 1 { "needle" } else { "ordinary" },
+                n,
+            );
+            db.upsert_task(&row).unwrap();
+            // Model existing opaque plugin facets without paying to sync/index a multi-MiB test
+            // fixture. Ordinary tasks and their actual search-document projections are created above.
+            let facet = if n % 3 == 0 { 192 * 1024 } else { 80 * 1024 };
+            db.inner
+                .lock()
+                .unwrap()
+                .conn
+                .execute(
+                    "UPDATE core_tasks SET facets_json=json_object('payload',?2) WHERE id=?1",
+                    &[SqlVal::from(row.id), SqlVal::from("x".repeat(facet))],
+                )
+                .unwrap();
+        }
+        let terms = vec!["needle".into()];
+        let first = db
+            .task_history("history-source", true, None, 25, &terms, |t| {
+                t.title == "needle"
+            })
+            .unwrap();
+        assert!(first.tasks.is_empty());
+        let cursor = first
+            .next_cursor
+            .expect("source cap reached before exhausting all rows");
+        let second = db
+            .task_history("history-source", true, Some(&cursor), 25, &terms, |t| {
+                t.title == "needle"
+            })
+            .unwrap();
+        assert_eq!(second.tasks[0]["id"], "session-01");
+        assert!(second.next_cursor.is_none());
+    }
+
+    #[test]
+    fn large_history_preview_preserves_durable_prompt_and_next_page() {
+        let db = VaporStore::open_in_memory("large-history").unwrap();
+        let mut huge = sample_task("long", "long", 200);
+        huge.prompt = "界".repeat(200_000);
+        db.upsert_task(&huge).unwrap();
+        db.upsert_task(&sample_task("ordinary", "old", 100))
+            .unwrap();
+        let page = db
+            .task_history("large-history", true, None, 1, &[], |_| true)
+            .unwrap();
+        assert_eq!(page.preview_ids, ["long"]);
+        assert!(serde_json::to_vec(&page).unwrap().len() <= 512 * 1024);
+        assert_eq!(db.get_task("long").unwrap().unwrap().prompt, huge.prompt);
+        let next = db
+            .task_history(
+                "large-history",
+                true,
+                page.next_cursor.as_ref(),
+                1,
+                &[],
+                |_| true,
+            )
+            .unwrap();
+        assert_eq!(next.tasks[0]["id"], "ordinary");
+    }
+
+    #[test]
+    fn history_pages_past_live_cap_with_ties_removals_search_and_resume() {
+        let db = VaporStore::open_in_memory("history").unwrap();
+        for n in 0..141 {
+            db.upsert_task(&sample_task(
+                &format!("session-{n:03}"),
+                if n == 2 { "needle" } else { "ordinary" },
+                100 + n / 100,
+            ))
+            .unwrap();
+        }
+        db.remove_task("session-128", 105).unwrap();
+        let mut ids = Vec::new();
+        let mut cursor = None;
+        loop {
+            let page = db
+                .task_history("history", true, cursor.as_ref(), 19, &[], |_| true)
+                .unwrap();
+            ids.extend(
+                page.tasks
+                    .into_iter()
+                    .map(|t| t["id"].as_str().unwrap().to_owned()),
+            );
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        assert_eq!(ids.len(), 140);
+        assert_eq!(ids.first().unwrap(), "session-140");
+        assert_eq!(ids.last().unwrap(), "session-000");
+        assert_eq!(
+            ids.iter().collect::<std::collections::HashSet<_>>().len(),
+            140
+        );
+        assert!(!ids.iter().any(|id| id == "session-128"));
+        let first = db
+            .task_history("history", true, None, 2, &[], |t| t.title == "needle")
+            .unwrap();
+        assert!(first.tasks.is_empty());
+        let next = db
+            .task_history("history", true, first.next_cursor.as_ref(), 2, &[], |t| {
+                t.title == "needle"
+            })
+            .unwrap();
+        assert_eq!(next.tasks[0]["id"], "session-002");
+        assert!(next.next_cursor.is_none());
     }
 
     #[test]

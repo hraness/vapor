@@ -11,7 +11,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 base64 = { workspace = true }
 ring = { workspace = true }
-rusqlite = "0.41"
+rusqlite = { version = "0.41", features = ["blob"] }
 
 # The static Linux release carries its own SQLite. GNU/Linux and Apple use the system library.
 [target.'cfg(target_env = "musl")'.dependencies]

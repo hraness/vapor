@@ -20,6 +20,7 @@ pub(crate) fn routes() -> Router<DaemonState> {
         .route("/v1/ui/session-slots", post(session_slots))
         .route("/v1/facets/{kind}/{id}", get(get_facet).patch(patch_facet))
         .route("/v1/ui/session-visuals", post(session_visuals))
+        .route("/v1/history/tasks", get(task_history))
         .route("/v1/forum", get(page))
         .route("/v1/forum/snapshot", get(snapshot))
         .route("/v1/forum/threads", get(threads))
@@ -46,39 +47,69 @@ struct Scope {
     host_id: Option<String>,
 }
 
-// Keep Tokio's blocking task and join/error machinery shared across the workspace routes.
-// Each caller supplies and recovers the same concrete result type at this private boundary.
-type StoredResult = Box<dyn std::any::Any + Send>;
-type StoredOperation = Box<dyn FnOnce(VaporStore) -> Result<StoredResult, String> + Send>;
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HistoryRequest {
+    host_id: Option<String>,
+    before_id: Option<String>,
+    before_updated_at: Option<u64>,
+    limit: Option<usize>,
+    q: Option<String>,
+}
+
+async fn task_history(
+    State(state): State<DaemonState>,
+    Query(input): Query<HistoryRequest>,
+) -> Result<Json<vapor_store::HistoryPage>, Error> {
+    let invalid = || (StatusCode::BAD_REQUEST, "Invalid history query".into());
+    let limit = input.limit.unwrap_or(25);
+    let query = input.q.unwrap_or_default();
+    if !(1..=50).contains(&limit) || query.len() > 256 {
+        return Err(invalid());
+    }
+    let before = match (input.before_updated_at, input.before_id) {
+        (None, None) => None,
+        (Some(at), Some(id))
+            if at <= i64::MAX as u64
+                && !id.is_empty()
+                && id.len() <= 2048
+                && !id.chars().any(char::is_control) =>
+        {
+            Some(vapor_store::HistoryCursor {
+                updated_at_secs: at.to_string(),
+                id,
+            })
+        }
+        _ => return Err(invalid()),
+    };
+    let scope = Scope {
+        host_id: input.host_id,
+        ..Scope::default()
+    };
+    let host = state.host_id().0.clone();
+    let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
+    stored(state, &scope, move |db| {
+        db.task_history(&host, true, before.as_ref(), limit, &terms, |row| {
+            vapor_app_core::presenter::matches_query(row, &terms)
+        })
+    })
+    .await
+    .map(Json)
+}
 
 async fn stored<T: Send + 'static>(
     state: DaemonState,
     scope: &Scope,
     f: impl FnOnce(VaporStore) -> Result<T, String> + Send + 'static,
 ) -> Result<T, Error> {
-    let value = stored_work(
-        state,
-        scope.host_id.as_deref(),
-        Box::new(move |db| f(db).map(|value| Box::new(value) as StoredResult)),
-    )
-    .await?;
-    value.downcast::<T>().map(|value| *value).map_err(|_| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Workspace worker failed".into(),
-        )
-    })
-}
-
-async fn stored_work(
-    state: DaemonState,
-    host_id: Option<&str>,
-    f: StoredOperation,
-) -> Result<StoredResult, Error> {
-    if host_id.is_some_and(|id| id != state.host_id().0) {
+    if scope
+        .host_id
+        .as_deref()
+        .is_some_and(|id| id != state.host_id().0)
+    {
         return Err((StatusCode::NOT_FOUND, "Unknown host".into()));
     }
-    tokio::task::spawn_blocking(move || {
+    crate::blocking::run(move || {
         let store = state.vapor_store().map_err(|error| error.to_string())?;
         f(store)
     })
