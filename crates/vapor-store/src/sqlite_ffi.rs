@@ -131,6 +131,21 @@ impl ToSql for SqlVal {
 }
 pub struct SqliteConn(Connection);
 impl SqliteConn {
+    pub fn read_snapshot(&self) -> Result<rusqlite::Transaction<'_>, String> {
+        self.0.unchecked_transaction().map_err(|e| e.to_string())
+    }
+
+    pub fn read_column(
+        &self,
+        table: &str,
+        column: &str,
+        rowid: i64,
+    ) -> Result<rusqlite::blob::Blob<'_>, String> {
+        self.0
+            .blob_open(rusqlite::MAIN_DB, table, column, rowid, true)
+            .map_err(|e| e.to_string())
+    }
+
     pub fn open_file(path: &Path) -> Result<Self, String> {
         let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
         if let Some(parent) = parent {

@@ -1,6 +1,7 @@
-//! Read-only keyset paging over durable session history. Live pool retention is independent.
-use super::{SqlVal, VaporStore, get_task_locked};
+//! Read-only keyset paging over durable session history, independent of live pool retention.
+use super::{SqlVal, SqliteConn, VaporStore, get_task_locked};
 use serde::Serialize;
+use serde_json::Value;
 use vapor_proto::TaskRecord;
 
 #[derive(Debug, Clone, Serialize)]
@@ -12,75 +13,109 @@ pub struct HistoryCursor {
 
 #[derive(Debug, Default, Serialize)]
 pub struct HistoryPage {
-    pub tasks: Vec<TaskRecord>,
+    pub tasks: Vec<Value>,
     pub next_cursor: Option<HistoryCursor>,
-    /// Full records still live on the host. A very large row is returned as a labeled preview.
+    /// These rows contain the stored ID, timestamp, title, project and prompt excerpt only.
     pub preview_ids: Vec<String>,
 }
 
 const WINDOW: usize = 128;
+const SOURCE_BUDGET: usize = 1024 * 1024;
+const FULL_ROW: usize = 96 * 1024;
+const PREVIEW_BYTES: usize = 8192;
 const WIRE_BUDGET: usize = 480 * 1024;
+
+fn preview(conn: &SqliteConn, id: &str, updated: u64) -> Result<Value, String> {
+    let mut result =
+        serde_json::json!({"id":id, "updated_at_secs":updated,"title":"","project":"","prompt":""});
+    let index = conn.query(
+        "SELECT rowid FROM _vapor_vec_index WHERE doc_id=?1",
+        &[SqlVal::from(format!("task:{id}"))],
+    )?;
+    if let Some(row) = index.first() {
+        for (field, column, cap) in [
+            ("title", "title", 1024),
+            ("project", "project", 1024),
+            ("prompt", "body", PREVIEW_BYTES - 2048),
+        ] {
+            let blob = conn.read_column("_vapor_vec_index", column, row.get_i64(0))?;
+            let mut bytes = vec![0u8; cap.min(blob.len())];
+            blob.read_at_exact(&mut bytes, 0)
+                .map_err(|e| e.to_string())?;
+            result[field] = Value::String(String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+    Ok(result)
+}
 
 impl VaporStore {
     pub fn task_history(
         &self,
         before: Option<&HistoryCursor>,
         limit: usize,
+        terms: &[String],
         matches: impl Fn(&TaskRecord) -> bool,
     ) -> Result<HistoryPage, String> {
         if !(1..=50).contains(&limit) {
             return Err("invalid history limit".into());
         }
         let db = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        let _snapshot = db.conn.read_snapshot()?;
         let rows = match before {
-            Some(cursor) => db.conn.query("SELECT updated_at_secs,id FROM core_tasks WHERE deleted=0 AND (updated_at_secs,id)<(?1,?2) ORDER BY updated_at_secs DESC,id DESC LIMIT ?3", &[
+            Some(cursor) => db.conn.query("SELECT updated_at_secs,id,rowid FROM core_tasks WHERE deleted=0 AND (updated_at_secs,id)<(?1,?2) ORDER BY updated_at_secs DESC,id DESC LIMIT ?3", &[
                 SqlVal::from(cursor.updated_at_secs.parse::<i64>().map_err(|_| "invalid cursor")?), SqlVal::from(cursor.id.as_str()), SqlVal::from((WINDOW+1) as i64)])?,
-            None => db.conn.query("SELECT updated_at_secs,id FROM core_tasks WHERE deleted=0 ORDER BY updated_at_secs DESC,id DESC LIMIT ?1", &[SqlVal::from((WINDOW+1) as i64)])?,
+            None => db.conn.query("SELECT updated_at_secs,id,rowid FROM core_tasks WHERE deleted=0 ORDER BY updated_at_secs DESC,id DESC LIMIT ?1", &[SqlVal::from((WINDOW+1) as i64)])?,
         };
         let mut page = HistoryPage::default();
-        let mut bytes = 0;
-        for (index, row) in rows.iter().enumerate() {
-            if index == WINDOW || page.tasks.len() == limit {
+        let mut source = 0;
+        let mut wire = 0;
+        for (index, row) in rows.iter().take(WINDOW).enumerate() {
+            let id = row.get_string(1);
+            let rowid = row.get_i64(2);
+            // sqlite3_blob_bytes reads the size from the B-tree payload header. Never decode a large historical record or facet on the browsing path.
+            let raw = db
+                .conn
+                .read_column("core_tasks", "record_json", rowid)?
+                .len()
+                + db.conn
+                    .read_column("core_tasks", "facets_json", rowid)?
+                    .len();
+            let abbreviated = raw > FULL_ROW;
+            let charge = if abbreviated { PREVIEW_BYTES } else { raw };
+            if source + charge > SOURCE_BUDGET {
                 break;
             }
-            let id = row.get_string(1);
-            if let Some(mut task) = get_task_locked(&db.conn, &id)?
-                && matches(&task)
-            {
-                let mut size = serde_json::to_vec(&task).map_err(|e| e.to_string())?.len();
-                if size > WIRE_BUDGET {
-                    // Only the presentation is shortened. The SQLite record and direct task read stay intact.
-                    task.facets.clear();
-                    for field in [
-                        &mut task.title,
-                        &mut task.prompt,
-                        &mut task.headline,
-                        &mut task.project,
-                        &mut task.cwd,
-                        &mut task.rex_session,
-                    ] {
-                        let end = field.floor_char_boundary(8192.min(field.len()));
-                        field.truncate(end);
-                    }
-                    task.account_id = None;
-                    task.session_id = None;
-                    task.rex_window = None;
-                    task.rex_block = None;
-                    task.model = None;
-                    task.attention = None;
-                    size = serde_json::to_vec(&task).map_err(|e| e.to_string())?.len();
-                    if size > WIRE_BUDGET {
-                        return Err("session identity exceeds history transport budget".into());
-                    }
-                    if bytes + size > WIRE_BUDGET {
-                        break;
-                    }
-                    page.preview_ids.push(id.clone());
-                } else if bytes + size > WIRE_BUDGET {
+            source += charge;
+            let item = if abbreviated {
+                let abbreviated = preview(&db.conn, &id, row.get_u64(0))?;
+                let content = ["title", "prompt", "project", "id"]
+                    .map(|k| abbreviated[k].as_str().unwrap_or(""))
+                    .join("\n")
+                    .to_lowercase();
+                terms
+                    .iter()
+                    .all(|term| content.contains(term))
+                    .then_some(abbreviated)
+            } else {
+                get_task_locked(&db.conn, &id)?
+                    .filter(&matches)
+                    .map(serde_json::to_value)
+                    .transpose()
+                    .map_err(|e| e.to_string())?
+            };
+            if let Some(item) = item {
+                let mut size = serde_json::to_vec(&item).map_err(|e| e.to_string())?.len();
+                if abbreviated {
+                    size += serde_json::to_vec(&id).map_err(|e| e.to_string())?.len();
+                }
+                if wire + size > WIRE_BUDGET {
                     break;
                 }
-                bytes += size;
-                page.tasks.push(task);
+                wire += size;
+                page.tasks.push(item);
+                if abbreviated {
+                    page.preview_ids.push(id.clone());
+                }
             }
             page.next_cursor = if index + 1 == rows.len() {
                 None
@@ -90,6 +125,9 @@ impl VaporStore {
                     id,
                 })
             };
+            if page.tasks.len() == limit {
+                break;
+            }
         }
         Ok(page)
     }

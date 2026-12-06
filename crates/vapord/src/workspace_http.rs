@@ -65,7 +65,7 @@ async fn task_history(
         (Some(at), Some(id))
             if at <= i64::MAX as u64
                 && !id.is_empty()
-                && id.len() <= 256
+                && id.len() <= 2048
                 && !id.chars().any(char::is_control) =>
         {
             Some(vapor_store::HistoryCursor {
@@ -81,7 +81,7 @@ async fn task_history(
     };
     let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
     stored(state, &scope, move |db| {
-        db.task_history(before.as_ref(), limit, |row| {
+        db.task_history(before.as_ref(), limit, &terms, |row| {
             vapor_app_core::presenter::matches_query(row, &terms)
         })
     })

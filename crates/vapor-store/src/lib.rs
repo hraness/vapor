@@ -2962,6 +2962,51 @@ mod tests {
     }
 
     #[test]
+    fn older_unicode_identifiers_survive_history_continuations() {
+        let db = VaporStore::open_in_memory("historical-id").unwrap();
+        let long = "界".repeat(500);
+        db.upsert_task(&sample_task(&long, "old host session", 200))
+            .unwrap();
+        db.upsert_task(&sample_task("other", "older", 100)).unwrap();
+        let first = db.task_history(None, 1, &[], |_| true).unwrap();
+        let cursor = first.next_cursor.unwrap();
+        assert_eq!(cursor.id, long);
+        let next = db.task_history(Some(&cursor), 1, &[], |_| true).unwrap();
+        assert_eq!(next.tasks[0]["id"], "other");
+    }
+
+    #[test]
+    fn history_admits_bounded_source_bytes_across_large_nonmatching_rows() {
+        let db = VaporStore::open_in_memory("history-source").unwrap();
+        for n in 0..20 {
+            let mut row = sample_task(
+                &format!("session-{n:02}"),
+                if n == 1 { "needle" } else { "ordinary" },
+                n,
+            );
+            row.prompt = if n % 3 == 0 {
+                "x".repeat(512 * 1024)
+            } else {
+                "x".repeat(80 * 1024)
+            };
+            db.upsert_task(&row).unwrap();
+        }
+        let terms = vec!["needle".into()];
+        let first = db
+            .task_history(None, 25, &terms, |t| t.title == "needle")
+            .unwrap();
+        assert!(first.tasks.is_empty());
+        let cursor = first
+            .next_cursor
+            .expect("source cap reached before exhausting all rows");
+        let second = db
+            .task_history(Some(&cursor), 25, &terms, |t| t.title == "needle")
+            .unwrap();
+        assert_eq!(second.tasks[0]["id"], "session-01");
+        assert!(second.next_cursor.is_none());
+    }
+
+    #[test]
     fn large_history_preview_preserves_durable_prompt_and_next_page() {
         let db = VaporStore::open_in_memory("large-history").unwrap();
         let mut huge = sample_task("long", "long", 200);
@@ -2969,14 +3014,14 @@ mod tests {
         db.upsert_task(&huge).unwrap();
         db.upsert_task(&sample_task("ordinary", "old", 100))
             .unwrap();
-        let page = db.task_history(None, 1, |_| true).unwrap();
+        let page = db.task_history(None, 1, &[], |_| true).unwrap();
         assert_eq!(page.preview_ids, ["long"]);
         assert!(serde_json::to_vec(&page).unwrap().len() <= 512 * 1024);
         assert_eq!(db.get_task("long").unwrap().unwrap().prompt, huge.prompt);
         let next = db
-            .task_history(page.next_cursor.as_ref(), 1, |_| true)
+            .task_history(page.next_cursor.as_ref(), 1, &[], |_| true)
             .unwrap();
-        assert_eq!(next.tasks[0].id, "ordinary");
+        assert_eq!(next.tasks[0]["id"], "ordinary");
     }
 
     #[test]
@@ -2994,8 +3039,12 @@ mod tests {
         let mut ids = Vec::new();
         let mut cursor = None;
         loop {
-            let page = db.task_history(cursor.as_ref(), 19, |_| true).unwrap();
-            ids.extend(page.tasks.into_iter().map(|t| t.id));
+            let page = db.task_history(cursor.as_ref(), 19, &[], |_| true).unwrap();
+            ids.extend(
+                page.tasks
+                    .into_iter()
+                    .map(|t| t["id"].as_str().unwrap().to_owned()),
+            );
             cursor = page.next_cursor;
             if cursor.is_none() {
                 break;
@@ -3009,12 +3058,14 @@ mod tests {
             140
         );
         assert!(!ids.iter().any(|id| id == "session-128"));
-        let first = db.task_history(None, 2, |t| t.title == "needle").unwrap();
+        let first = db
+            .task_history(None, 2, &[], |t| t.title == "needle")
+            .unwrap();
         assert!(first.tasks.is_empty());
         let next = db
-            .task_history(first.next_cursor.as_ref(), 2, |t| t.title == "needle")
+            .task_history(first.next_cursor.as_ref(), 2, &[], |t| t.title == "needle")
             .unwrap();
-        assert_eq!(next.tasks[0].id, "session-002");
+        assert_eq!(next.tasks[0]["id"], "session-002");
         assert!(next.next_cursor.is_none());
     }
 
