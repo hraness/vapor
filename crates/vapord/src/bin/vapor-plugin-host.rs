@@ -2,6 +2,8 @@
 #[cfg(unix)]
 #[path = "workspace/ejected.rs"]
 mod ejected;
+#[path = "workspace/native_helper.rs"]
+mod native_helper;
 #[path = "workspace/relay_stream.rs"]
 mod relay_stream;
 #[path = "workspace/sync.rs"]
@@ -12,6 +14,9 @@ use vapord::plugin_host::{RenderAction, RenderRequest};
 
 fn main() -> Result<(), String> {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if args.first().is_some_and(|a| a == "--native-helper") {
+        return native_helper::run(&args[1..]);
+    }
     if args == ["--relay-stream"] {
         return relay_stream::run();
     }
