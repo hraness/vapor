@@ -139,6 +139,7 @@ fn publish_one(
     engine.register_ts_plugin(&parent, &source)?;
     let mut permissions = match name {
         "forum" => PluginPermissions {
+            facets_read: vec!["@vapor/forum".into()],
             ui_slots: vec!["workspace.pages".into()],
             ..Default::default()
         },
@@ -283,6 +284,33 @@ mod tests {
         fs::write(&file, builtin).unwrap();
         publish_one(&left, &database, &root, "bonsai-namer", builtin).unwrap();
         assert_eq!(left.outbox_len().unwrap(), 1);
+        let forum = root.join("forum");
+        fs::create_dir(&forum).unwrap();
+        fs::write(
+            forum.join("plugin.ts"),
+            concat!(
+                "export default definePlugin({id:'@vapor/forum',",
+                "pages:{forum:{render(){return {kind:'default_slot'}}}}})"
+            ),
+        )
+        .unwrap();
+        publish_one(
+            &left,
+            &database,
+            &root,
+            "forum",
+            vapor_app_core::FORUM_PLUGIN_TS,
+        )
+        .unwrap();
+        let rows = left.pending_outbox_ops(8).unwrap();
+        let forum_package = rows
+            .iter()
+            .filter_map(|r| r.envelope["package"]["json"].as_str())
+            .map(|raw| serde_json::from_str::<SignedPackage>(raw).unwrap())
+            .find(|p| p.id.ends_with("-forum"))
+            .expect("signed Forum offer");
+        assert_eq!(forum_package.permissions.facets_read, ["@vapor/forum"]);
+        assert!(forum_package.permissions.ml.is_empty());
         drop(left);
         fs::remove_dir_all(&root).unwrap();
     }
