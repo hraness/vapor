@@ -1,4 +1,4 @@
-<!-- synced from vaportown/.github STYLE.md sha256:d4213f579def439513fa72f57b049a48ec98925a1c84be6143461bf4ee6e1710 -->
+<!-- synced from vaportown/.github STYLE.md sha256:3adcf919cb4e6b950af4db7e6c41b102c927d19004515accf6b7e214a110d5de -->
 
 # Public writing style
 
@@ -22,9 +22,20 @@ Public Vapor and studio prose pairs deep backstage engineering with direct, conc
 3. **Show a real artifact immediately:** an executable command, a rendered native view on real sample state, a protocol trace, or a denominated measurement.
 4. **Place formal proofs and boundaries where they answer skepticism** (in `## Verification & architecture`, reference tables, and engineering essays), never crammed into hero headlines.
 
+## Step down the three-altitude ladder
+
+Every public page, essay, major `h2` section, and README serves two readers at once: builders shipping daily with AI and systems engineers auditing the internals. Step down three progressive-disclosure altitudes in order:
+
+1. **Altitude 1: Felt problem and outcome (zero systems jargon).** Open with the everyday workflow problem and observable result any AI builder recognizes in five seconds. Keep protocol acronyms, struct names, localhost ports, and proof tools out of this first beat.
+2. **Altitude 2: Everyday cause-and-effect model.** State how the software solves that problem using concrete actors, actions, and visible state transitions before naming wire protocols, data structures, or specifications.
+3. **Altitude 3: Verifiable systems depth with margin notes.** Present shipped code, wire frames, `TLA+` invariants, `Lean 4` theorems, and denominated benchmarks. Move first-mention term glosses and design asides out of inline parentheses into [Tufte margin notes](ENGINEERING_ESSAYS.md#offload-dense-definitions-into-tufte-margin-notes).
+
+- **Dual-audience rule.** Write so a builder who has never heard of `PTY`, `OSC 7501`, `TLA+`, `UUIDv5`, or `D1` learns something concrete and feels invited to use the tool. Give systems engineers exact mechanisms and proof artifacts below without hand-waving.
+- Never jump straight from Altitude 1 into Altitude 3, and never stack multiple parenthetical definitions inside one Altitude 3 paragraph.
+
 ## Leave the reader with a clearer model
 
-- Write for a technical reader who understands software systems in general but has not read your repository, internal plans, or source files.
+- Write for an AI builder who has not read your repository, internal plans, or source files, stepping down from everyday workflow outcomes to systems depth.
 - State the page's central claim and why it matters before introducing secondary detail.
 - Introduce every person, organization, specification, and unfamiliar technical term at first use. Never make a hyperlink carry context that the sentence omits.
 - Make every page stand on its own. Links deepen an explanation; they are never prerequisites for understanding the current page.
