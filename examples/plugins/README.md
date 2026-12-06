@@ -7,7 +7,7 @@ cp -R examples/plugins/notify-needs-you ~/.config/vapor/plugins/
 vapor plugin ls
 ```
 
-Vapor notices the new folder by itself within a couple of seconds. Edit the script in place; the next run uses it.
+`vapord` watches the plugins directory and loads the copied manifest within 1 to 2 seconds. Edit the script in place; the next invocation runs the updated file.
 
 | Example | Kind | What it does |
 | --- | --- | --- |
@@ -15,4 +15,4 @@ Vapor notices the new folder by itself within a couple of seconds. Edit the scri
 | [`project-prefix-namer`](project-prefix-namer) | `name_task` capability | Names sessions `project · topic`. Replaces the built-in namer while it is installed. |
 | [`session-journal`](session-journal) | `task_lifecycle` event | Keeps a dated log of what each session did and when. |
 
-[docs/extensions.md](../../docs/extensions.md) describes events, capabilities and the environment a plugin runs in.
+[docs/extensions.md](../../docs/extensions.md) describes events, capabilities, and the environment a plugin runs in.
