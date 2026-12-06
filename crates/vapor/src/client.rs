@@ -1535,11 +1535,29 @@ impl VaporClient {
     /// Pins `title` as a task's name, or with `None` returns it to its automatic name
     /// (`POST /v1/tasks/{id}/rename`).
     pub async fn rename_task(&self, id: &str, title: Option<&str>) -> Result<TaskRecord, String> {
+        self.rename_task_on_host(id, title, None).await
+    }
+
+    pub async fn rename_task_on_host(
+        &self,
+        id: &str,
+        title: Option<&str>,
+        host: Option<&str>,
+    ) -> Result<TaskRecord, String> {
         let ep = self
             .endpoint
             .as_ref()
             .ok_or_else(|| "vapord daemon not configured".to_string())?;
-        let path = format!("/v1/tasks/{}/rename", encode_path_segment(id));
+        let mut path = format!("/v1/tasks/{}/rename", encode_path_segment(id));
+        if let Some(host) = host.filter(
+            |_| matches!(ep, DaemonEndpoint::Tcp { base_path, .. } if base_path == "/api/relay"),
+        ) {
+            if host.is_empty() || host.len() > 256 || host.chars().any(char::is_control) {
+                return Err("Invalid host ID".into());
+            }
+            path.push_str("?host_id=");
+            path.push_str(&encode_path_segment(host));
+        }
         let body = serde_json::to_vec(&vapor_proto::RenameTaskRequest {
             title: title.map(ToString::to_string),
         })
@@ -1547,6 +1565,9 @@ impl VaporClient {
         let resp = self.req_async(ep, "POST", &path, Some(&body)).await?;
         if resp.status == 404 {
             return Err(format!("task `{id}` not found"));
+        }
+        if resp.status == 409 {
+            return Err("More than one host advertises this task. Set VAPOR_HOST_ID and run vapor tasks rename.".into());
         }
         if !(200..300).contains(&resp.status) {
             return Err(format!("vapord {path} returned HTTP {}", resp.status));

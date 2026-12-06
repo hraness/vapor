@@ -107,6 +107,35 @@ fn find_session_then_recover_from_empty_search() {
 }
 
 #[test]
+fn rename_stays_pinned_to_the_host_selected_before_another_snapshot() {
+    let mut state = TuiState::new(
+        Default::default(),
+        GraphicsMode::UnicodeTruecolor,
+        "rex",
+        "relay",
+    );
+    let mut first = task("shared", "From studio", "working");
+    first.host_id = Some(vapor_proto::HostId("studio".into()));
+    let mut second = first.clone();
+    second.host_id = Some(vapor_proto::HostId("laptop".into()));
+    state.update_tasks(vec![first.clone()]);
+    state.handle_key(KeyCode::Char('1'));
+    state.handle_key(KeyCode::Char('r'));
+    state.update_tasks(vec![second.clone(), first.clone()]);
+    assert!(
+        matches!(state.handle_key(KeyCode::Enter), Some(TuiAction::Rename { host: Some(host), id, .. }) if id == "shared" && host == "studio")
+    );
+    state.handle_key(KeyCode::Esc);
+    state.handle_key(KeyCode::Char('r'));
+    assert!(
+        state
+            .status_message
+            .as_deref()
+            .is_some_and(|s| s.contains("Multiple hosts"))
+    );
+}
+
+#[test]
 fn dictate_then_review() {
     use vapor_tui::SpeechEvent;
     let mut state = TuiState::new(

@@ -864,6 +864,7 @@ USAGE:
   vapor tasks
   vapor tasks rename <id> <title...>      Pin a name; automatic renaming leaves it alone
   vapor tasks rename <id> --auto          Unpin: the name follows the work again
+      Set VAPOR_HOST_ID to select a paired host when two hosts advertise the same task ID.
   vapor pool ls
   vapor pool add --id <id> --provider <claude|codex|agy> --label <label> [--config-dir <dir>] [--host <host>]
   vapor pool import
@@ -1096,8 +1097,12 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
                                 Err(err) => state.status_message = Some(err),
                             }
                         }
-                        Some(TuiAction::Rename { id, title }) => {
-                            match handle.block_on(client.rename_task(&id, Some(&title))) {
+                        Some(TuiAction::Rename { id, title, host }) => {
+                            match handle.block_on(client.rename_task_on_host(
+                                &id,
+                                Some(&title),
+                                host.as_deref(),
+                            )) {
                                 Ok(task) => {
                                     state.accept_task(task);
                                     if let Some(session) = &mut *feed.borrow_mut() {
@@ -1471,7 +1476,10 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         }
         Command::TaskRename { id, title } => {
             let client = VaporClient::from_env()?;
-            let task = client.rename_task(&id, title.as_deref()).await?;
+            let host = env::var("VAPOR_HOST_ID").ok();
+            let task = client
+                .rename_task_on_host(&id, title.as_deref(), host.as_deref())
+                .await?;
             if task.title_pinned {
                 println!("{}: named \"{}\" (pinned)", task.id, task.title);
             } else {
