@@ -398,10 +398,11 @@ pub async fn run_relay_session(
             }
             ev = event_rx.recv() => {
                 match ev {
-                    Ok(event) => {
+                    Ok(mut event) => {
                         if event.is_host_local() {
                             continue;
                         }
+                        state.populate_event_facets(&mut event).await;
                         let msg = PoolEventMessage {
                             kind: "pool_event",
                             host_id: &cfg.host_id,
@@ -812,6 +813,7 @@ mod tests {
             .with_host_id(HostId("mac-relay-test".to_string()));
         state
             .upsert_account(AccountRecord {
+                facets: Default::default(),
                 id: AccountId("claude:work".to_string()),
                 label: "work@example.com".to_string(),
                 provider: ProviderKind::Claude,

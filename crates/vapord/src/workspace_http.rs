@@ -16,6 +16,7 @@ use vapor_store::VaporStore;
 pub(crate) fn routes() -> Router<DaemonState> {
     Router::new()
         .route("/v1/ui/session-slots", post(session_slots))
+        .route("/v1/facets/{kind}/{id}", get(get_facet).patch(patch_facet))
         .route("/v1/ui/session-visuals", post(session_visuals))
         .route("/v1/forum", get(page))
         .route("/v1/forum/snapshot", get(snapshot))
@@ -69,6 +70,66 @@ async fn stored<T: Send + 'static>(
             "Workspace storage unavailable".into(),
         ),
     })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FacetScope {
+    namespace: String,
+    host_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FacetUpdate {
+    value: serde_json::Value,
+}
+
+async fn get_facet(
+    State(state): State<DaemonState>,
+    Path((kind, id)): Path<(String, String)>,
+    Query(query): Query<FacetScope>,
+) -> Result<Json<serde_json::Value>, Error> {
+    vapor_store::facets::validate_key(&kind, &id, &query.namespace)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let scope = Scope {
+        host_id: query.host_id,
+        ..Default::default()
+    };
+    let value = stored(state, &scope, move |db| {
+        db.record_facet(&kind, &id, &query.namespace)
+    })
+    .await?;
+    value
+        .map(Json)
+        .ok_or_else(|| (StatusCode::NOT_FOUND, "No such facet".into()))
+}
+
+async fn patch_facet(
+    State(state): State<DaemonState>,
+    Path((kind, id)): Path<(String, String)>,
+    Query(query): Query<FacetScope>,
+    Json(update): Json<FacetUpdate>,
+) -> Result<StatusCode, Error> {
+    vapor_store::facets::validate_key(&kind, &id, &query.namespace)
+        .and_then(|()| vapor_store::facets::validate_value(&update.value))
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    let scope = Scope {
+        host_id: query.host_id,
+        ..Default::default()
+    };
+    stored(state.clone(), &scope, move |db| {
+        db.patch_record_facet(
+            &kind,
+            &id,
+            &query.namespace,
+            &update.value,
+            DaemonState::now_secs().saturating_mul(1000),
+        )
+    })
+    .await?;
+    state.sync_wake().notify_one();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn snapshot(

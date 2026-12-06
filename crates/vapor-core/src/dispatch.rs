@@ -867,6 +867,8 @@ mod tests {
 
     fn proj(name: &str, path: &str, active: bool) -> ProjectInfo {
         ProjectInfo {
+            facets: Default::default(),
+            facet_id: String::new(),
             name: name.to_string(),
             path: path.to_string(),
             active_rex_session: active,

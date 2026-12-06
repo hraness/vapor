@@ -22,6 +22,7 @@ const WEEK_SECS: u64 = 604_800;
 
 fn sample_snapshot() -> PoolSnapshot {
     let claude_ready = AccountRecord {
+        facets: Default::default(),
         id: AccountId("claude-alpha".into()),
         label: "claude-alpha".into(),
         provider: ProviderKind::Claude,
@@ -49,6 +50,7 @@ fn sample_snapshot() -> PoolSnapshot {
     };
 
     let codex_limited = AccountRecord {
+        facets: Default::default(),
         id: AccountId("codex-beta".into()),
         label: "codex-beta".into(),
         provider: ProviderKind::Codex,

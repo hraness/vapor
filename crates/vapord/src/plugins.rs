@@ -1569,6 +1569,7 @@ mod tests {
 
     fn sample_account() -> AccountRecord {
         AccountRecord {
+            facets: Default::default(),
             id: AccountId("claude-1".to_string()),
             label: "Claude One".to_string(),
             provider: ProviderKind::Claude,

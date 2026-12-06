@@ -561,7 +561,8 @@ async fn handle_ws(mut socket: WebSocket, state: DaemonState) {
         tokio::select! {
             recv = rx.recv() => {
                 match recv {
-                    Ok(event) => {
+                    Ok(mut event) => {
+                        state.populate_event_facets(&mut event).await;
                         if send_event(&mut socket, &event).await.is_err() {
                             break;
                         }

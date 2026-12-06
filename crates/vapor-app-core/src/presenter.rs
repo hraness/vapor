@@ -366,6 +366,8 @@ pub fn fold_project_worktrees(projects: &[ProjectInfo]) -> Vec<FoldedProjectGrou
             primaries.insert(
                 repo.clone(),
                 ProjectInfo {
+                    facets: Default::default(),
+                    facet_id: String::new(),
                     name: repo.clone(),
                     path: first.path.clone(),
                     active_rex_session: wts.iter().any(|w| w.active_rex_session),

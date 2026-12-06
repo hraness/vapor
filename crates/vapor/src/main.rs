@@ -1069,6 +1069,7 @@ async fn run_command(cmd: Command) -> Result<i32, String> {
         } => {
             let client = VaporClient::from_env()?;
             let record = AccountRecord {
+                facets: Default::default(),
                 id: AccountId(id),
                 label,
                 provider,
