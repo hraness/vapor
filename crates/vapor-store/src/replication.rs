@@ -274,15 +274,48 @@ impl VaporStore {
         Ok((confirmed, row.get_i64(1) as usize))
     }
 
-    pub fn confirm_paired_sync(&self, time: u64) -> Result<(), String> {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.conn.execute(
-            "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('paired_last_sync', ?1)",
-            &[crate::SqlVal::from(time.to_string())],
-        )?;
-        Ok(())
+    pub fn paired_generation(&self) -> Result<i64, String> {
+        let db = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        read_generation(&db.conn)
     }
+
+    pub fn suspend_paired_sync(&self) -> Result<(), String> {
+        let db = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        db.conn.with_tx(|conn| {
+            let next = read_generation(conn)?.checked_add(1).ok_or("paired generation exhausted")?;
+            conn.execute("INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('paired_generation',?1),('paired_last_sync','0')",
+                &[crate::SqlVal::from(next.to_string())])?;
+            Ok(())
+        })
+    }
+
+    /// Setting the receipt is conditional across every connection to this SQLite file.
+    pub fn confirm_paired_sync(&self, generation: i64, time: u64) -> Result<(), String> {
+        let db = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        db.conn.with_tx(|conn| {
+            if read_generation(conn)? != generation {
+                return Err("Paired access changed during sync".into());
+            }
+            conn.execute(
+                "INSERT OR REPLACE INTO _vapor_meta(key,value) VALUES('paired_last_sync',?1)",
+                &[crate::SqlVal::from(time.to_string())],
+            )?;
+            Ok(())
+        })
+    }
+}
+
+fn read_generation(conn: &crate::SqliteConn) -> Result<i64, String> {
+    conn.query(
+        "SELECT value FROM _vapor_meta WHERE key='paired_generation'",
+        &[],
+    )?
+    .first()
+    .map(|row| {
+        row.get_string(0)
+            .parse()
+            .map_err(|_| "invalid paired generation".to_string())
+    })
+    .transpose()
+    .map(|value| value.unwrap_or(0))
 }

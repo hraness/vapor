@@ -26,7 +26,6 @@ pub struct ReplicaStatus {
 #[derive(uniffi::Object)]
 pub struct SurfaceReplica {
     db: VaporStore,
-    access_generation: std::sync::Mutex<u64>,
     #[cfg(any(test, feature = "native-session"))]
     syncing: std::sync::atomic::AtomicBool,
 }
@@ -44,7 +43,6 @@ impl SurfaceReplica {
         Ok(Arc::new(Self {
             #[cfg(any(test, feature = "native-session"))]
             syncing: false.into(),
-            access_generation: Default::default(),
             db: VaporStore::open(Path::new(&path), &device_id).map_err(invalid)?,
         }))
     }
@@ -174,12 +172,7 @@ impl SurfaceReplica {
     }
 
     pub fn suspend_access(&self) -> Result<(), SurfaceError> {
-        let mut generation = self
-            .access_generation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        *generation = generation.wrapping_add(1);
-        self.db.confirm_paired_sync(0).map_err(invalid)
+        self.db.suspend_paired_sync().map_err(invalid)
     }
 
     pub fn icon(&self, sha256: String) -> Result<Option<Vec<u8>>, SurfaceError> {
@@ -233,10 +226,7 @@ impl SurfaceReplica {
             });
         }
         let _reset = Reset(&self.syncing);
-        let start = *self
-            .access_generation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let start = self.db.paired_generation().map_err(invalid)?;
         #[derive(serde::Deserialize)]
         struct Identity {
             device: Id,
@@ -258,9 +248,10 @@ impl SurfaceReplica {
         {
             return Err(invalid("Invalid paired identity"));
         }
-        self.db
-            .bind_sync_account(origin, &identity.user.id)
-            .map_err(invalid)?;
+        if let Err(error) = self.db.bind_sync_account(origin, &identity.user.id) {
+            self.suspend_access()?;
+            return Err(invalid(error));
+        }
         // Keep the first activation read-only until the live subscription has admitted a pull.
         let can_send = self.status()?.last_sync_secs != 0;
         let page = vapor_store::replication::exchange(
@@ -272,17 +263,15 @@ impl SurfaceReplica {
         )
         .await
         .map_err(invalid)?;
-        let generation = self
-            .access_generation
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if *generation != start {
+        if self.db.paired_generation().map_err(invalid)? != start {
             return Err(invalid("Paired access changed during sync"));
         }
         self.db
             .apply_remote_changes(&page.changes, now_secs().saturating_mul(1000))
             .map_err(invalid)?;
-        self.db.confirm_paired_sync(now_secs()).map_err(invalid)?;
+        self.db
+            .confirm_paired_sync(start, now_secs())
+            .map_err(invalid)?;
         let more = page.more
             || (page.write_error.is_none() && self.db.has_sendable_ops().map_err(invalid)?);
         Ok(ReplicaSyncResult {
@@ -400,14 +389,14 @@ mod tests {
             .db
             .bind_sync_account("https://vapor.town", "owner")
             .unwrap();
-        replica.db.confirm_paired_sync(1).unwrap();
+        replica.db.confirm_paired_sync(0, 1).unwrap();
         let id = replica
             .post("p".into(), None, "Discussion".into(), "first".into())
             .unwrap();
         let first = replica.db.pending_outbox_ops(40).unwrap();
         assert_eq!(first.len(), 2);
         drop(replica);
-        let reopened = SurfaceReplica::open("phone".into(), path).unwrap();
+        let reopened = SurfaceReplica::open("phone".into(), path.clone()).unwrap();
         assert_eq!(first, reopened.db.pending_outbox_ops(40).unwrap());
         let forum: vapor_proto::ForumSnapshot =
             serde_json::from_str(&reopened.forum("p".into()).unwrap()).unwrap();
@@ -429,6 +418,13 @@ mod tests {
                 .is_err()
         );
         assert_eq!(reopened.status().unwrap().pending, 2);
+        let other = SurfaceReplica::open("phone".into(), path).unwrap();
+        let generation = reopened.db.paired_generation().unwrap();
+        other.suspend_access().unwrap();
+        assert!(reopened.db.confirm_paired_sync(generation, 2).is_err());
+        assert!(reopened.forum("p".into()).is_err());
+        assert_eq!(reopened.status().unwrap().pending, 2);
+        drop(other);
         drop(reopened);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -480,7 +476,6 @@ mod tests {
         };
         let replica = SurfaceReplica {
             db: VaporStore::open_in_memory("phone").unwrap(),
-            access_generation: Default::default(),
             syncing: false.into(),
         };
         let origin = "https://vapor.town";
@@ -523,5 +518,54 @@ mod tests {
         };
         assert!(replica.sync_with(origin, &unauthorized).await.is_err());
         assert!(unauthorized.sent.lock().unwrap().is_empty());
+        assert!(replica.forum("p".into()).is_err());
+        assert!(
+            replica
+                .history("host".into(), String::new(), None, None, 10)
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delayed_pull_cannot_reopen_a_scope_suspended_by_another_handle() {
+        use vapor_store::replication::ReplicaTransport;
+        struct Slow {
+            started: tokio::sync::Notify,
+            resume: tokio::sync::Notify,
+        }
+        impl ReplicaTransport for Slow {
+            async fn call(
+                &self,
+                _: &str,
+                path: &str,
+                _: Vec<u8>,
+                _: &str,
+            ) -> Result<Vec<u8>, String> {
+                if path == "/api/device/current" {
+                    return Ok(br#"{"user":{"id":"owner"},"device":{"id":"phone"}}"#.to_vec());
+                }
+                assert!(path.starts_with("/api/relay/v1/sync/pull?"));
+                self.started.notify_one();
+                self.resume.notified().await;
+                Ok(br#"{"headSeq":0,"watermarkSeq":0,"changes":[]}"#.to_vec())
+            }
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("paired.db").to_str().unwrap().to_owned();
+        let running = SurfaceReplica::open("phone".into(), path.clone()).unwrap();
+        let second = SurfaceReplica::open("phone".into(), path).unwrap();
+        let transport = Arc::new(Slow {
+            started: Default::default(),
+            resume: Default::default(),
+        });
+        let job = tokio::spawn({
+            let transport = transport.clone();
+            async move { running.sync_with("https://vapor.town", &*transport).await }
+        });
+        transport.started.notified().await;
+        second.suspend_access().unwrap();
+        transport.resume.notify_one();
+        assert!(job.await.unwrap().is_err());
+        assert_eq!(second.status().unwrap().last_sync_secs, 0);
     }
 }
