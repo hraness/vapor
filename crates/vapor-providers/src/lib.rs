@@ -2,6 +2,7 @@
 
 pub mod antigravity;
 pub mod claude;
+pub mod claude_reset;
 pub mod claude_usage;
 pub mod codex;
 pub mod codex_rpc;
