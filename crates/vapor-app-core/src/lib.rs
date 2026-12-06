@@ -14,6 +14,7 @@ pub use network_session::{
     SurfaceHttpReply, SurfaceRequestOptions, SurfaceSession, surface_request,
     surface_request_with_options,
 };
+pub mod mobile_replica;
 mod pool_projection;
 mod presentation_limits;
 pub mod presenter;

@@ -3,7 +3,7 @@
 use crate::{DaemonState, relay::RelayConfig};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
-use vapor_proto::SyncChange;
+pub use vapor_store::replication::ExchangePage as Reply;
 
 #[derive(Serialize, Deserialize)]
 pub struct Job {
@@ -15,14 +15,6 @@ pub struct Job {
     pub pull: bool,
     pub push: bool,
 }
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Reply {
-    pub device: String,
-    pub changes: Vec<SyncChange>,
-    pub more: bool,
-    pub write_error: Option<String>,
-}
-
 pub async fn run(
     config: RelayConfig,
     state: DaemonState,
