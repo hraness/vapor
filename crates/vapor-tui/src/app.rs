@@ -166,7 +166,7 @@ impl TuiState {
         self.present();
     }
 
-    fn present(&mut self) {
+    pub(crate) fn present(&mut self) {
         self.sessions = self.browser.present(&self.tasks, ViewportClass::Regular);
     }
 
@@ -250,7 +250,8 @@ impl TuiState {
 
     pub fn accept_task(&mut self, task: TaskRecord) {
         self.browser.select_task_id(Some(task.id.clone()));
-        self.tasks.retain(|row| row.id != task.id);
+        self.tasks
+            .retain(|row| row.id != task.id || row.host_id != task.host_id);
         self.tasks.push(task);
         self.editor = InputMode::Normal;
         self.draft.clear();

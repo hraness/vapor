@@ -5,6 +5,7 @@ pub(crate) mod canvas;
 mod dictation;
 pub mod graphics;
 mod pointer;
+pub mod surface_feed;
 pub mod ui;
 mod workspace;
 
@@ -113,9 +114,22 @@ impl Drop for TerminalGuard {
 ///
 /// `on_tick_or_action` is invoked with `Some(action)` when the user triggers an action
 /// (`ProbeNow`, `OpenResetUrl`), and with `None` on each auto-refresh interval.
-pub fn run_tui<F>(config: TuiConfig, mut on_tick_or_action: F) -> io::Result<()>
+pub fn run_tui<F>(config: TuiConfig, on_tick_or_action: F) -> io::Result<()>
 where
     F: FnMut(Option<TuiAction>, &mut TuiState),
+{
+    run_tui_with_updates(config, on_tick_or_action, |_| {})
+}
+
+/// Paints already-received session events on each input tick; network I/O stays off the terminal thread.
+pub fn run_tui_with_updates<F, U>(
+    config: TuiConfig,
+    mut on_tick_or_action: F,
+    mut apply_updates: U,
+) -> io::Result<()>
+where
+    F: FnMut(Option<TuiAction>, &mut TuiState),
+    U: FnMut(&mut TuiState),
 {
     let reaper = dictation::RecorderReaper::new();
     let _guard = TerminalGuard::enter()?;
@@ -148,6 +162,7 @@ where
     let mut dictation: Option<dictation::Dictation> = None;
 
     while !state.should_quit {
+        apply_updates(&mut state);
         if dictation
             .as_mut()
             .is_some_and(|capture| capture.update(&mut state))
