@@ -58,6 +58,7 @@ pub struct TuiState {
     pub active_pane: ActivePane,
     pub selected_account: usize,
     pub selected_session: usize,
+    pub(crate) canvas: std::cell::RefCell<crate::canvas::CanvasCache>,
     pub graphics_mode: GraphicsMode,
     pub rex_summary: String,
     pub daemon_label: String,
@@ -93,6 +94,7 @@ impl TuiState {
             active_pane: ActivePane::Pool,
             selected_account: 0,
             selected_session: 0,
+            canvas: Default::default(),
             graphics_mode,
             rex_summary: rex_summary.into(),
             daemon_label: daemon_label.into(),
@@ -164,7 +166,7 @@ impl TuiState {
         let Ok(image) = tiny_skia::Pixmap::decode_png(png) else {
             return;
         };
-        let id = u32::from_str_radix(&sha[..8], 16).unwrap_or(2).max(2);
+        let id = u32::from_str_radix(&sha[..8], 16).unwrap_or(3).max(3);
         if let Ok(encoded) = crate::graphics::encode_kitty_png(id, &image, 2, 1) {
             if self.icons.len() >= 128 {
                 self.icons.clear();
@@ -215,11 +217,47 @@ impl TuiState {
         &[]
     }
 
+    fn prefix_draft_lines(&mut self, prefix: &str) {
+        let lines = self.draft.split('\n').count();
+        if self
+            .draft
+            .len()
+            .saturating_add(lines.saturating_mul(prefix.len()))
+            > 256 * 1024
+        {
+            self.status_message = Some("Draft is too large for this transform".into());
+            return;
+        }
+        self.draft = self
+            .draft
+            .split('\n')
+            .map(|line| format!("{prefix}{line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+
     pub fn handle_modified_key(
         &mut self,
         key: KeyCode,
         modifiers: KeyModifiers,
     ) -> Option<TuiAction> {
+        if self.editor == InputMode::Composer
+            && let KeyCode::F(key) = key
+        {
+            if let Some((_, action)) = crate::workspace::DRAFT_ACTIONS
+                .iter()
+                .find(|(n, _)| *n == key)
+                && crate::workspace::draft_action_label(self, action).is_some()
+            {
+                match *action {
+                    "composer.trim" => self.draft = self.draft.trim().to_owned(),
+                    "composer.quote" => self.prefix_draft_lines("> "),
+                    "composer.bullets" => self.prefix_draft_lines("- "),
+                    _ => {}
+                }
+            }
+            return None;
+        }
         let name = match key {
             KeyCode::Char(c) => c.to_string(),
             KeyCode::Backspace => "Backspace".into(),

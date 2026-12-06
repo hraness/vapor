@@ -43,6 +43,9 @@ pub fn compose_slot_advice(
     lens_node: ViewNode,
     default_node: ViewNode,
 ) -> ViewNode {
+    if !crate::presentation_limits::composition_fits(mode, &lens_node, &default_node) {
+        return default_node;
+    }
     match mode {
         SlotAdviceMode::Replace => lens_node,
         SlotAdviceMode::Before => ViewNode::Stack {
@@ -128,6 +131,51 @@ impl Plugin {
             .as_ref()
             .is_none_or(|p| p.ui_slots.iter().any(|s| s == "*" || s == slot))
     }
+    /// Bind isolated documents to the reviewed package, even inside nested advice.
+    fn prepare_view(&self, node: &mut ViewNode, remaining: &mut usize, depth: usize) -> bool {
+        if depth > 24 || *remaining == 0 {
+            return false;
+        }
+        *remaining -= 1;
+        match node {
+            ViewNode::IsolatedWebSurface {
+                plugin_id,
+                title,
+                html,
+                height_pt,
+            } => {
+                if self.permissions.as_ref().is_none_or(|permissions| {
+                    !permissions
+                        .ui_slots
+                        .iter()
+                        .any(|scope| scope == "web.surface")
+                }) || title.is_empty()
+                    || title.len() > 160
+                    || html.len() > 32 * 1024
+                    || !(64..=600).contains(height_pt)
+                {
+                    return false;
+                }
+                plugin_id.clone_from(&self.id);
+                true
+            }
+            ViewNode::Stack { children, .. } => children
+                .iter_mut()
+                .all(|child| self.prepare_view(child, remaining, depth + 1)),
+            ViewNode::IconTile {
+                child: Some(child), ..
+            } => self.prepare_view(child, remaining, depth + 1),
+            ViewNode::Canvas2D {
+                width,
+                height,
+                commands,
+            } => {
+                (1..=1024).contains(width) && (1..=1024).contains(height) && commands.len() <= 2048
+            }
+            _ => true,
+        }
+    }
+
     fn input<'a>(&self, raw: &'a Value) -> std::borrow::Cow<'a, Value> {
         let Some(scopes) = &self.permissions else {
             return std::borrow::Cow::Borrowed(raw);
@@ -436,7 +484,9 @@ impl TsPluginEngine {
             ) else {
                 continue;
             };
-            if let Ok((mode, next)) = serde_json::from_value::<(SlotAdviceMode, ViewNode)>(out) {
+            if let Ok((mode, mut next)) = serde_json::from_value::<(SlotAdviceMode, ViewNode)>(out)
+                && p.prepare_view(&mut next, &mut 256, 0)
+            {
                 node = compose_slot_advice(mode, next, node)
             }
         }
@@ -493,7 +543,13 @@ impl TsPluginEngine {
             &plugin.input(arg),
             id,
         )?;
-        serde_json::from_value(value).map_err(|e| format!("invalid page from {}: {e}", plugin.id))
+        let mut node = serde_json::from_value(value)
+            .map_err(|e| format!("invalid page from {}: {e}", plugin.id))?;
+        if !plugin.prepare_view(&mut node, &mut 256, 0) || !crate::presentation_limits::fits(&node)
+        {
+            return Err("Page exceeds its presentation limits or grants".into());
+        }
+        Ok(node)
     }
     pub fn evaluate_badge_count(&self, id: &str, arg: &Value) -> Result<u64, String> {
         let Some(p) = self
@@ -512,6 +568,61 @@ impl TsPluginEngine {
         )?
         .as_u64()
         .unwrap_or(0))
+    }
+}
+
+#[cfg(test)]
+mod web_surface_tests {
+    use super::*;
+    use vapor_proto::PluginPermissions;
+
+    #[test]
+    fn web_pages_require_device_scope_and_bind_the_actual_plugin_identity() {
+        let source = r#"export default definePlugin({id:'example/page',pages:{demo:{render(){return {
+            kind:'stack',axis:'vertical',children:[{kind:'isolated_web_surface',plugin_id:'another/id',
+            title:'Weather',html:'<p>Clear</p>',height_pt:160}]}}}}})"#;
+        let mut engine = TsPluginEngine::new();
+        engine.register_ts_plugin("example/page", source).unwrap();
+        assert!(engine.evaluate_page("demo", &Value::Null).is_err());
+        let mut grant = PluginPermissions {
+            ui_slots: vec!["workspace.pages".into()],
+            ..Default::default()
+        };
+        let store = vapor_store::VaporStore::open_in_memory("web-fixture").unwrap();
+        let (key, publisher) = vapor_store::generate_ed25519_keypair().unwrap();
+        let install = |version: &str, permissions: &PluginPermissions| {
+            let id = "example/page";
+            let signature =
+                vapor_store::sign_plugin_bundle(&key, id, version, source.as_bytes(), permissions)
+                    .unwrap();
+            let package = vapor_store::SignedPackage {
+                id: id.into(),
+                version: version.into(),
+                permissions: permissions.clone(),
+                source: source.into(),
+                signature,
+            };
+            let bytes = serde_json::to_vec(&package).unwrap();
+            store
+                .install_signed_package(&bytes, &publisher, true, 1)
+                .unwrap()
+                .0
+        };
+        engine
+            .register_installed_plugin(&install("1.0.0", &grant))
+            .unwrap();
+        assert!(engine.evaluate_page("demo", &Value::Null).is_err());
+        grant.ui_slots.push("web.surface".into());
+        engine
+            .register_installed_plugin(&install("1.1.0", &grant))
+            .unwrap();
+        let ViewNode::Stack { children, .. } = engine.evaluate_page("demo", &Value::Null).unwrap()
+        else {
+            panic!("expected page content")
+        };
+        assert!(
+            matches!(&children[0], ViewNode::IsolatedWebSurface {plugin_id, ..} if plugin_id == "example/page")
+        );
     }
 }
 

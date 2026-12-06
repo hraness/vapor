@@ -192,6 +192,8 @@ jobs:
           path: |
             dist/VaporAppCore.xcframework.zip
             dist/vapor_app_core.swift
+            dist/VaporSurfaceTokens.swift
+            dist/VaporAppCore-NOTICES.txt
           if-no-files-found: error
 
   publish:
@@ -226,7 +228,7 @@ jobs:
         shell: bash
         run: |
           cd dist
-          sha256sum -- *.tar.gz *.xcframework.zip *.swift > SHA256SUMS
+          sha256sum -- *.tar.gz *.xcframework.zip *.swift VaporAppCore-NOTICES.txt > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create GitHub Release
@@ -238,4 +240,5 @@ jobs:
             dist/*.tar.gz
             dist/*.xcframework.zip
             dist/*.swift
+            dist/VaporAppCore-NOTICES.txt
             dist/SHA256SUMS

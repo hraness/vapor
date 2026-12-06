@@ -159,6 +159,26 @@ pub fn generate_procedural_icon_png(
 pub fn render_canvas2d_pixmap(width: u32, height: u32, commands: &[DrawCmd]) -> Option<Pixmap> {
     let w = width.clamp(1, 1024);
     let h = height.clamp(1, 1024);
+    render_canvas_preview(w, h, w, h, commands)
+}
+
+/// Rasterize in logical canvas coordinates directly into a bounded target.
+pub fn render_canvas_preview(
+    width: u32,
+    height: u32,
+    w: u32,
+    h: u32,
+    commands: &[DrawCmd],
+) -> Option<Pixmap> {
+    if !(1..=1024).contains(&width)
+        || !(1..=1024).contains(&height)
+        || !(1..=1024).contains(&w)
+        || !(1..=1024).contains(&h)
+        || commands.len() > 2048
+    {
+        return None;
+    }
+    let transform = Transform::from_scale(w as f32 / width as f32, h as f32 / height as f32);
     let mut pixmap = Pixmap::new(w, h)?;
 
     for cmd in commands {
@@ -182,13 +202,7 @@ pub fn render_canvas2d_pixmap(width: u32, height: u32, commands: &[DrawCmd]) -> 
                         ..Paint::default()
                     };
                     paint.set_color_rgba8(r, g, b, a);
-                    pixmap.fill_path(
-                        &path,
-                        &paint,
-                        FillRule::Winding,
-                        Transform::identity(),
-                        None,
-                    );
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, transform, None);
                 }
             }
             DrawCmd::StrokeRect {
@@ -211,7 +225,7 @@ pub fn render_canvas2d_pixmap(width: u32, height: u32, commands: &[DrawCmd]) -> 
                         width: width.max(0.5),
                         ..Stroke::default()
                     };
-                    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+                    pixmap.stroke_path(&path, &paint, &stroke, transform, None);
                 }
             }
             DrawCmd::Circle {
@@ -227,13 +241,7 @@ pub fn render_canvas2d_pixmap(width: u32, height: u32, commands: &[DrawCmd]) -> 
                         ..Paint::default()
                     };
                     paint.set_color_rgba8(cr, cg, cb, ca);
-                    pixmap.fill_path(
-                        &path,
-                        &paint,
-                        FillRule::Winding,
-                        Transform::identity(),
-                        None,
-                    );
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, transform, None);
                 }
             }
             DrawCmd::Line {
@@ -258,7 +266,7 @@ pub fn render_canvas2d_pixmap(width: u32, height: u32, commands: &[DrawCmd]) -> 
                         width: width.max(0.5),
                         ..Stroke::default()
                     };
-                    pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
+                    pixmap.stroke_path(&path, &paint, &stroke, transform, None);
                 }
             }
         }

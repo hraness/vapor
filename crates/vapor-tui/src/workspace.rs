@@ -1,5 +1,5 @@
 //! Native renderers for the shared session presentation and Forum page.
-use crate::app::TuiState;
+use crate::{app::TuiState, ui::color};
 use ratatui::{
     Frame,
     layout::{Constraint, Layout, Rect},
@@ -8,11 +8,12 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 use vapor_app_core::{InputMode, WorkspaceTab};
+use vapor_proto::surface;
 use vapor_proto::{UiSlotId as S, ViewNode, ViewportClass};
 
-const PANEL: Color = Color::Rgb(20, 20, 20);
-const INK: Color = Color::Rgb(242, 242, 240);
-const ACCENT: Color = Color::Rgb(232, 93, 42);
+const PANEL: Color = color(surface::PANEL);
+const INK: Color = color(surface::PAPER);
+const ACCENT: Color = color(surface::ACCENT);
 
 fn block(title: &str) -> Block<'_> {
     Block::default()
@@ -75,11 +76,44 @@ fn caption(node: &ViewNode, default: &str) -> String {
             })
             .collect::<Vec<_>>()
             .join(" · "),
+        ViewNode::IsolatedWebSurface { title, .. } => {
+            format!("{title} · Open this page in Vapor on Mac or iOS")
+        }
         ViewNode::Canvas2D { width, height, .. } => format!("▧ {width}×{height}"),
     }
 }
 fn projected(state: &TuiState, id: &str, name: &str, default: &str) -> String {
     slot(state, id, name).map_or_else(|| default.to_owned(), |n| caption(n, default))
+}
+
+/// A lens may offer one of these draft-only edits. Its JavaScript never receives the draft.
+pub(crate) const DRAFT_ACTIONS: [(u8, &str); 3] = [
+    (3, "composer.trim"),
+    (4, "composer.quote"),
+    (5, "composer.bullets"),
+];
+
+pub(crate) fn draft_action_label<'a>(state: &'a TuiState, action: &str) -> Option<&'a str> {
+    fn find<'a>(node: &'a ViewNode, action: &str) -> Option<&'a str> {
+        match node {
+            ViewNode::ActionButton { id, label, .. } if id == action => Some(label),
+            ViewNode::Stack { children, .. } => {
+                children.iter().find_map(|child| find(child, action))
+            }
+            _ => None,
+        }
+    }
+    find(slot(state, "", S::COMPOSER_TEXT_TRANSFORMS)?, action)
+}
+
+fn draft_action_hints(state: &TuiState) -> String {
+    DRAFT_ACTIONS
+        .iter()
+        .filter_map(|(key, action)| {
+            draft_action_label(state, action).map(|label| format!("F{key} {label}"))
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 pub(crate) fn menu_items(state: &TuiState) -> Vec<(String, String)> {
@@ -163,6 +197,7 @@ pub fn draw(frame: &mut Frame, area: Rect, state: &TuiState) {
                 InputMode::Composer => [
                     projected(state, "", S::COMPOSER_CHIPS, ""),
                     state.draft.clone(),
+                    draft_action_hints(state),
                     projected(state, "", S::COMPOSER_TOOLS, ""),
                 ]
                 .into_iter()
@@ -346,7 +381,7 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
         };
         let list = List::new(lines)
             .block(block(&title))
-            .highlight_style(Style::default().bg(Color::Rgb(48, 48, 48)).fg(INK));
+            .highlight_style(Style::default().bg(color(surface::SELECTION)).fg(INK));
         let mut cursor = ListState::default()
             .with_selected(selected)
             .with_offset(offset(selected, rect.height));
@@ -360,7 +395,7 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
     let Some(t) = state.selected_task() else {
         return;
     };
-    let body = format!(
+    let mut body = format!(
         "{}
 {} · {}
 
@@ -373,12 +408,35 @@ fn sessions(frame: &mut Frame, area: Rect, state: &TuiState) {
         projected(state, &t.id, S::SESSION_DETAIL_ATTENTION_CARD, &t.headline),
         projected(state, &t.id, S::SESSION_DETAIL_BODY_CARDS, &t.prompt)
     );
-    frame.render_widget(
-        Paragraph::new(body)
-            .wrap(Wrap { trim: false })
-            .block(block("Session detail")),
-        detail_area,
-    );
+    let canvas = slot(state, &t.id, S::SESSION_DETAIL_BODY_CARDS).and_then(crate::canvas::find);
+    let graphic_height = if canvas.is_some() {
+        detail_area.height.saturating_sub(6).min(7)
+    } else {
+        0
+    };
+    let footer = projected(state, &t.id, S::SESSION_DETAIL_FOOTER, "");
+    if !footer.is_empty() {
+        body.push('\n');
+        body.push_str(&footer);
+    }
+    let border = block("Session detail");
+    let inner = border.inner(detail_area);
+    frame.render_widget(border, detail_area);
+    let text = Rect {
+        height: inner.height.saturating_sub(graphic_height),
+        ..inner
+    };
+    frame.render_widget(Paragraph::new(body).wrap(Wrap { trim: false }), text);
+    if state.editor == InputMode::Normal
+        && let Some(node) = canvas
+    {
+        crate::canvas::draw(
+            frame,
+            state,
+            Rect::new(inner.x, text.bottom(), inner.width, graphic_height),
+            node,
+        );
+    }
 }
 
 fn forum(frame: &mut Frame, area: Rect, state: &TuiState) {
