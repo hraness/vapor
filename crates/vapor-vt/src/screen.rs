@@ -735,9 +735,21 @@ impl VtScreen {
         if self.cursor_row + 1 < self.rows {
             self.cursor_row += 1;
         } else {
-            let scrolled = std::mem::replace(&mut self.grid[0], vec![' '; self.cols]);
             self.grid.rotate_left(1);
-            self.push_scrollback(scrolled);
+            let bottom = &mut self.grid[self.rows - 1];
+            if self.max_scrollback == 0 {
+                bottom.fill(' ');
+            } else {
+                let mut blank = if self.scrollback.len() == self.max_scrollback {
+                    self.scrollback.pop_front().expect("full scrollback")
+                } else {
+                    Vec::new()
+                };
+                // Scrollback rows may still have the width that preceded a resize.
+                blank.clear();
+                blank.resize(self.cols, ' ');
+                self.scrollback.push_back(std::mem::replace(bottom, blank));
+            }
             self.bump_epoch();
         }
     }
@@ -1010,6 +1022,25 @@ mod tests {
             s.feed(b"\x1b]7501;state=idle:app=x\x07");
         }
         assert_eq!(s.take_status_frames().len(), MAX_PENDING_STATUS_FRAMES);
+    }
+
+    #[test]
+    fn recycled_rows_are_blank_at_the_current_width_after_wrap_and_resize() {
+        for limit in [0, 1, 3] {
+            let mut screen = VtScreen::new(1, 3, limit);
+            screen.feed(b"abcdefghi");
+            screen.resize(1, 7);
+            screen.feed(b"\r\nX");
+            assert_eq!(screen.grid()[0], ['X', ' ', ' ', ' ', ' ', ' ', ' ']);
+            let epoch = screen.screen_epoch;
+            screen.feed(b"\r\n");
+            assert_eq!(screen.grid()[0], [' '; 7]);
+            assert!(screen.screen_epoch > epoch);
+            assert_eq!(screen.scrollback_len(), limit);
+            if limit != 0 {
+                assert_eq!(screen.scrollback.back().unwrap()[0], 'X');
+            }
+        }
     }
 
     #[test]
