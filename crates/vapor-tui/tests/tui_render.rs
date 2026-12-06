@@ -366,3 +366,23 @@ fn dec_2026_osc8_and_kitty_overlay() {
     state.graphics_mode = GraphicsMode::UnicodeTruecolor;
     assert!(render_kitty_overlay(&state, area).is_none());
 }
+
+#[test]
+fn trail_runway_tracks_selected_account_meter_evidence() {
+    let mut snapshot = sample_snapshot();
+    let account = &mut snapshot.accounts[0];
+    assert_eq!(vapor_tui::ui::account_runway(account), "runway unknown");
+    account.facets.insert(
+        "vapor-trail-runway".into(),
+        serde_json::json!({"bucket":"weekly","hours":[1.5,3.7],"reset_first":false}),
+    );
+    assert_eq!(
+        vapor_tui::ui::account_runway(account),
+        "weekly meter · 1.5–3.7h at recent pace"
+    );
+    account.facets.get_mut("vapor-trail-runway").unwrap()["reset_first"] = true.into();
+    assert_eq!(
+        vapor_tui::ui::account_runway(account),
+        "weekly meter resets before projected exhaustion"
+    );
+}

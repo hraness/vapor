@@ -76,17 +76,30 @@ pub fn router(state: DaemonState) -> Router {
     router_with_auth(state, None)
 }
 
+pub(crate) fn relay_router(state: DaemonState) -> Router {
+    scoped_router(state, None, false)
+}
+
 /// Builds the `axum::Router` exposing all `vapord` v1 HTTP and WebSocket endpoints,
 /// optionally requiring `Authorization: Bearer <token>` on all `/v1/*` routes except
 /// `/v1/health` and `/healthz`.
 pub fn router_with_auth(state: DaemonState, auth_token: Option<String>) -> Router {
+    scoped_router(state, auth_token, true)
+}
+
+fn scoped_router(state: DaemonState, auth_token: Option<String>, local: bool) -> Router {
     let public = Router::new()
         .route("/v1/health", get(health))
         .route("/healthz", get(health));
 
+    let snapshot_route = if local {
+        get(local_snapshot)
+    } else {
+        get(snapshot)
+    };
     let mut protected = Router::new()
-        .route("/v1/snapshot", get(snapshot))
-        .route("/v1/pool/snapshot", get(snapshot))
+        .route("/v1/snapshot", snapshot_route.clone())
+        .route("/v1/pool/snapshot", snapshot_route)
         .route("/v1/accounts", post(upsert_account))
         .route("/v1/accounts/import", post(import_accounts))
         .route("/v1/accounts/{id}", delete(remove_account))
@@ -114,8 +127,14 @@ pub fn router_with_auth(state: DaemonState, auth_token: Option<String>) -> Route
         .route("/v1/projects", get(list_projects))
         .route("/v1/hosts", get(list_hosts))
         .route("/v1/events/emit", post(emit_event))
-        .route("/v1/events", get(events_ws))
-        .with_state(state);
+        .route("/v1/events", get(events_ws));
+
+    if local {
+        protected = protected
+            .route("/v1/trail/advice", get(trail_advice))
+            .route("/v1/trail/leases/{token}", get(trail_lease_binding));
+    }
+    let mut protected = protected.with_state(state);
 
     if let Some(token) = auth_token.filter(|t| !t.trim().is_empty()) {
         let expected = Arc::new(token);
@@ -194,18 +213,18 @@ use std::convert::identity as tcp_listener;
 // at startup, so the TCP and Unix callers also share the graceful-shutdown machinery.
 async fn serve_listener(
     listener: ApiListener,
-    state: DaemonState,
-    auth_token: Option<String>,
+    router: Router,
     shutdown: Pin<Box<dyn Future<Output = ()> + Send>>,
 ) -> io::Result<()> {
-    axum::serve(listener, router_with_auth(state, auth_token))
+    axum::serve(listener, router)
         .with_graceful_shutdown(shutdown)
         .await
 }
 
 /// Serves `vapord` over a bound TCP listener.
 pub async fn serve_tcp(listener: tokio::net::TcpListener, state: DaemonState) -> io::Result<()> {
-    axum::serve(tcp_listener(listener), router(state)).await
+    let local = listener.local_addr()?.ip().is_loopback();
+    axum::serve(tcp_listener(listener), scoped_router(state, None, local)).await
 }
 
 /// Serves `vapord` over a bound TCP listener with graceful shutdown.
@@ -230,10 +249,10 @@ pub async fn serve_tcp_with_auth_and_shutdown<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
+    let local = listener.local_addr()?.ip().is_loopback();
     serve_listener(
         tcp_listener(listener),
-        state,
-        auth_token,
+        scoped_router(state, auth_token, local),
         Box::pin(shutdown),
     )
     .await
@@ -271,8 +290,7 @@ where
 {
     serve_listener(
         ApiListener::Unix(listener),
-        state,
-        auth_token,
+        router_with_auth(state, auth_token),
         Box::pin(shutdown),
     )
     .await
@@ -285,8 +303,49 @@ async fn health() -> Json<HealthResponse> {
     })
 }
 
+async fn trail_lease_binding(
+    State(state): State<DaemonState>,
+    Path(token): Path<u64>,
+) -> Result<Json<vapor_proto::TrailLeaseBinding>, StatusCode> {
+    state
+        .trail_lease_binding(LeaseToken(token))
+        .await
+        .map(Json)
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+#[derive(Deserialize)]
+struct TrailQuestion {
+    model: Option<String>,
+    provider: vapor_proto::ProviderKind,
+    fuel: f64,
+}
+
+async fn trail_advice(
+    State(state): State<DaemonState>,
+    axum::extract::Query(q): axum::extract::Query<TrailQuestion>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    if !q.fuel.is_finite()
+        || q.fuel <= 0.0
+        || q.model
+            .as_ref()
+            .is_some_and(|m| !vapor_providers::trail::model_id(m))
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    Ok(Json(
+        state
+            .trail_advice(q.provider, q.fuel, q.model.as_deref())
+            .await,
+    ))
+}
+
 async fn snapshot(State(state): State<DaemonState>) -> Json<PoolSnapshot> {
     Json(state.snapshot().await)
+}
+
+async fn local_snapshot(State(state): State<DaemonState>) -> Json<PoolSnapshot> {
+    Json(state.local_snapshot().await)
 }
 
 async fn upsert_account(

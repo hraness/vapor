@@ -10,6 +10,7 @@
 //!   [`vapor_providers::codex_rpc::probe_codex_usage_sync`] (10s timeout), falling
 //!   back to `<home_dir>/.config/vapor/usage.json` if the native probe fails.
 
+use crate::trail::Identity;
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -101,98 +102,116 @@ pub async fn probe_local_usage_with_bins(
     claude_bin: &str,
     codex_bin: &str,
 ) -> Vec<AccountRecord> {
+    probe_observations(
+        accounts, home_dir, now_secs, agy_bin, claude_bin, codex_bin, false,
+    )
+    .await
+    .into_iter()
+    .map(|(account, _)| account)
+    .collect()
+}
+
+/// Only native evidence can link a reading to a billing identity. The legacy capacity
+/// file remains useful to the pool but cannot bind Trail meters to a signed-in seat.
+pub(crate) async fn probe_observations(
+    accounts: &[AccountRecord],
+    home_dir: &Path,
+    now_secs: u64,
+    agy_bin: &str,
+    claude_bin: &str,
+    codex_bin: &str,
+    collect_identity: bool,
+) -> Vec<(AccountRecord, Option<Identity>)> {
     if accounts.is_empty() {
         return Vec::new();
     }
-
-    let has_antigravity = accounts
+    let capacity = Arc::new(load_vapor_usage_json(home_dir));
+    let mut jobs = JoinSet::new();
+    let agy_count = accounts
         .iter()
-        .any(|a| a.provider == ProviderKind::Antigravity);
-    let capacity_root = Arc::new(load_vapor_usage_json(home_dir));
-
-    let mut join_set: JoinSet<(usize, Option<UsageSnapshot>)> = JoinSet::new();
-    for (idx, account) in accounts.iter().enumerate() {
-        match account.provider {
-            ProviderKind::Antigravity => {}
-            ProviderKind::Claude => {
-                let account_clone = account.clone();
-                let bin = claude_bin.to_string();
-                let root = Arc::clone(&capacity_root);
-                join_set.spawn(async move {
-                    let native = probe_claude_usage_native(
-                        &bin,
-                        account_clone.config_dir.as_deref(),
-                        now_secs,
-                    )
-                    .await;
-                    let mut usage = native.or_else(|| {
-                        root.as_ref()
-                            .as_ref()
-                            .and_then(|val| extract_capacity_usage(val, &account_clone, now_secs))
-                    });
-                    if let Some(ref mut snap) = usage {
-                        snap.earned_reset_available =
-                            verify_claude_reset_offer(&account_clone, snap, now_secs).await;
-                    }
-                    (idx, usage)
-                });
+        .filter(|a| a.provider == ProviderKind::Antigravity)
+        .count();
+    for (idx, account) in accounts.iter().cloned().enumerate() {
+        let fallback = Arc::clone(&capacity);
+        let bin = match account.provider {
+            ProviderKind::Claude => claude_bin,
+            ProviderKind::Codex => codex_bin,
+            // agy usage has a single process-global login. Another pool entry may
+            // refer to a different user even when both entries name this machine.
+            ProviderKind::Antigravity if agy_count == 1 && account.id.0 == "antigravity:local" => {
+                agy_bin
             }
-            ProviderKind::Codex => {
-                let account_clone = account.clone();
-                let bin = codex_bin.to_string();
-                let root = Arc::clone(&capacity_root);
-                join_set.spawn(async move {
-                    let native = probe_codex_usage_native(
-                        &bin,
-                        account_clone.config_dir.as_deref(),
-                        now_secs,
-                    )
-                    .await;
-                    let usage = native.or_else(|| {
-                        root.as_ref()
-                            .as_ref()
-                            .and_then(|val| extract_capacity_usage(val, &account_clone, now_secs))
+            ProviderKind::Antigravity => continue,
+        }
+        .to_owned();
+        let unique_profile = account.config_dir.as_ref().is_some_and(|dir| {
+            accounts
+                .iter()
+                .filter(|a| a.provider == account.provider && a.config_dir.as_ref() == Some(dir))
+                .count()
+                == 1
+        });
+        jobs.spawn(async move {
+            let profile = account.config_dir.as_deref().map(Path::new);
+            let observed = match account.provider {
+                ProviderKind::Claude => {
+                    let bound = profile.filter(|p| {
+                        collect_identity && unique_profile && p.is_absolute() && p.is_dir()
                     });
-                    (idx, usage)
-                });
+                    let before = match bound {
+                        Some(dir) => crate::trail::claude_identity(&bin, dir).await,
+                        None => None,
+                    };
+                    let usage =
+                        probe_claude_usage_native(&bin, account.config_dir.as_deref(), now_secs)
+                            .await;
+                    let after = match (bound, before.as_ref(), usage.as_ref()) {
+                        (Some(dir), Some(_), Some(_)) => {
+                            crate::trail::claude_identity(&bin, dir).await
+                        }
+                        _ => None,
+                    };
+                    usage.map(|u| (u, before.filter(|b| Some(b) == after.as_ref())))
+                }
+                ProviderKind::Codex => {
+                    probe_codex_usage_native(&bin, account.config_dir.as_deref(), now_secs)
+                        .await
+                        .map(|r| {
+                            let identity = if collect_identity
+                                && unique_profile
+                                && profile.is_some_and(|p| p.is_absolute() && p.is_dir())
+                            {
+                                crate::trail::codex_identity(&r)
+                            } else {
+                                None
+                            };
+                            (r.usage, identity)
+                        })
+                }
+                ProviderKind::Antigravity => probe_antigravity_usage(&bin, now_secs).await,
+            };
+            let result = observed.or_else(|| {
+                extract_capacity_usage(fallback.as_ref().as_ref()?, &account, now_secs)
+                    .map(|u| (u, None))
+            });
+            let (mut usage, identity) = result?;
+            if account.provider == ProviderKind::Claude {
+                usage.earned_reset_available =
+                    verify_claude_reset_offer(&account, &usage, now_secs).await;
             }
+            let mut account = account;
+            account.usage = Some(usage);
+            Some((idx, account, identity))
+        });
+    }
+    let mut observations = Vec::new();
+    while let Some(job) = jobs.join_next().await {
+        if let Ok(Some(item)) = job {
+            observations.push(item);
         }
     }
-
-    let collect_per_account = async {
-        let mut by_idx = vec![None; accounts.len()];
-        while let Some(res) = join_set.join_next().await {
-            if let Ok((idx, usage)) = res {
-                by_idx[idx] = usage;
-            }
-        }
-        by_idx
-    };
-
-    let agy_future = async {
-        if has_antigravity {
-            probe_antigravity_usage(agy_bin, now_secs).await
-        } else {
-            None
-        }
-    };
-
-    let (agy_usage, mut per_account_usage) = tokio::join!(agy_future, collect_per_account);
-
-    let mut updated = Vec::with_capacity(accounts.len());
-    for (idx, account) in accounts.iter().enumerate() {
-        let resolved = match account.provider {
-            ProviderKind::Antigravity => agy_usage.clone(),
-            ProviderKind::Claude | ProviderKind::Codex => per_account_usage[idx].take(),
-        };
-        if let Some(usage) = resolved {
-            let mut next = account.clone();
-            next.usage = Some(usage);
-            updated.push(next);
-        }
-    }
-
-    updated
+    observations.sort_by_key(|(idx, _, _)| *idx);
+    observations.into_iter().map(|(_, a, i)| (a, i)).collect()
 }
 
 pub(crate) fn resolve_agy_bin() -> String {
@@ -240,7 +259,18 @@ async fn probe_claude_usage_native(
     .await
     .ok()?
     .ok()
-    .map(|report| report.snapshot)
+    .map(|report| {
+        let mut usage = report.snapshot;
+        if let Some(weekly) = report.fable_weekly {
+            usage.groups.push(vapor_proto::QuotaGroup {
+                name: "fable".into(),
+                models: Vec::new(),
+                five_hour: None,
+                weekly: Some(weekly),
+            });
+        }
+        usage
+    })
 }
 
 async fn verify_claude_reset_offer(
@@ -311,7 +341,7 @@ async fn probe_codex_usage_native(
     codex_bin: &str,
     config_dir: Option<&str>,
     now_secs: u64,
-) -> Option<UsageSnapshot> {
+) -> Option<vapor_providers::codex_rpc::CodexRateLimitsReading> {
     let bin = codex_bin.to_string();
     let cfg = config_dir.map(PathBuf::from);
     tokio::task::spawn_blocking(move || {
@@ -320,10 +350,12 @@ async fn probe_codex_usage_native(
     .await
     .ok()?
     .ok()
-    .map(|reading| reading.usage)
 }
 
-async fn probe_antigravity_usage(agy_bin: &str, now_secs: u64) -> Option<UsageSnapshot> {
+async fn probe_antigravity_usage(
+    agy_bin: &str,
+    now_secs: u64,
+) -> Option<(UsageSnapshot, Option<Identity>)> {
     let mut cmd = Command::new(agy_bin);
     cmd.args(["usage", "--json"])
         .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
@@ -341,7 +373,8 @@ async fn probe_antigravity_usage(agy_bin: &str, now_secs: u64) -> Option<UsageSn
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_agy_usage_json(stdout.trim(), now_secs).ok()
+    let usage = parse_agy_usage_json(stdout.trim(), now_secs).ok()?;
+    Some((usage, crate::trail::agy_identity(&stdout)))
 }
 
 fn load_vapor_usage_json(home_dir: &Path) -> Option<Value> {
@@ -941,6 +974,33 @@ mod tests {
         assert!(updated.is_empty());
 
         let _ = fs::remove_dir_all(&home);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_global_agy_meter_cannot_be_copied_to_multiple_accounts() {
+        use std::os::unix::fs::PermissionsExt;
+        let home = unique_temp_dir("ambiguous-agy");
+        let script = home.join("agy");
+        fs::write(&script, "#!/bin/sh\necho '{\"buckets\":[{\"id\":\"gemini-weekly\",\"remaining_fraction\":0.5}]}'").unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+        let accounts = [
+            sample_account("antigravity:local", "local", ProviderKind::Antigravity),
+            sample_account("antigravity:other", "other", ProviderKind::Antigravity),
+        ];
+        assert!(
+            probe_local_usage_with_bins(
+                &accounts,
+                &home,
+                7,
+                script.to_str().unwrap(),
+                "missing",
+                "missing"
+            )
+            .await
+            .is_empty()
+        );
+        fs::remove_dir_all(home).unwrap();
     }
 
     #[cfg(unix)]

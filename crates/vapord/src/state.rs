@@ -366,6 +366,8 @@ fn lifecycle_transitions(
 }
 
 struct RuntimeNotes {
+    trail_leases: RwLock<BTreeMap<LeaseToken, (String, String)>>,
+    trail_bindings: RwLock<BTreeMap<AccountId, crate::trail::Binding>>,
     sync_wake: tokio::sync::Notify,
     database: StdMutex<Option<VaporStore>>,
     naming: StdMutex<HashMap<String, NamingNote>>,
@@ -379,6 +381,8 @@ struct RuntimeNotes {
 impl Default for RuntimeNotes {
     fn default() -> Self {
         Self {
+            trail_leases: RwLock::default(),
+            trail_bindings: RwLock::default(),
             database: StdMutex::default(),
             sync_wake: tokio::sync::Notify::new(),
             naming: StdMutex::default(),
@@ -1981,6 +1985,28 @@ impl DaemonState {
         snapshot
     }
 
+    /// Local presentation only; the relay, plugin, persistence and ranking snapshots retain their own scope.
+    pub(crate) async fn local_snapshot(&self) -> PoolSnapshot {
+        let mut snapshot = self.snapshot().await;
+        let bindings = self.inner.runtime.trail_bindings.read().await;
+        for account in &mut snapshot.accounts {
+            account.facets.remove("vapor-trail-runway");
+            if let Some(row) = bindings
+                .get(&account.id)
+                .and_then(|b| b.current(account, snapshot.generated_at_secs))
+                .and_then(|b| b.runway.as_ref())
+                && row["resets_at"]
+                    .as_u64()
+                    .is_some_and(|reset| reset > snapshot.generated_at_secs)
+            {
+                account
+                    .facets
+                    .insert("vapor-trail-runway".into(), row.clone());
+            }
+        }
+        snapshot
+    }
+
     async fn populate_account_facets(&self, account: &mut AccountRecord) {
         let mut facets = self
             .entity_facets("account", vec![account.id.0.clone()])
@@ -2184,26 +2210,63 @@ impl DaemonState {
             ledger.snapshot(now).accounts
         };
 
-        let updated = crate::probe::probe_local_usage_with_bins(
-            &accounts, home_dir, now, agy_bin, claude_bin, codex_bin,
+        // Profile probes run on this machine. Remote pins cannot identify a local login.
+        let accounts: Vec<_> = accounts
+            .into_iter()
+            .filter(|account| crate::trail::local_enrollment(account, self.host_id()))
+            .collect();
+        let archive = crate::trail::archive();
+        let updated = crate::probe::probe_observations(
+            &accounts,
+            home_dir,
+            now,
+            agy_bin,
+            claude_bin,
+            codex_bin,
+            archive.is_some(),
         )
         .await;
+        let mut bindings = BTreeMap::new();
         if !updated.is_empty() {
             let stored_accounts = {
                 let mut ledger = self.inner.ledger.write().await;
                 let mut stored = Vec::with_capacity(updated.len());
-                for account in updated {
-                    if let Some(usage) = account.usage
+                for (account, identity) in updated {
+                    if let Some(current) = ledger.get_account(&account.id)
+                        && current.provider == account.provider
+                        && current.host_id == account.host_id
+                        && current.pinned_host == account.pinned_host
+                        && current.config_dir == account.config_dir
+                        && let Some(usage) = account.usage
                         && let Some(rec) = ledger.update_account_usage(&account.id, usage)
                     {
-                        stored.push(rec);
+                        stored.push((rec, identity));
                     }
                 }
                 stored
             };
 
             self.persist().await?;
-            for stored in stored_accounts {
+            for (stored, identity) in stored_accounts {
+                if let (Some(path), Some(identity)) = (&archive, identity)
+                    && crate::trail::record(path, &stored, &identity).await
+                {
+                    bindings.insert(
+                        stored.id.clone(),
+                        crate::trail::Binding {
+                            key: identity.key,
+                            at: now,
+                            runway: None,
+                            profile_key: stored.config_dir.as_deref().and_then(|dir| {
+                                vapor_providers::trail::profile_key(Path::new(dir))
+                            }),
+                            profile: stored.config_dir.clone(),
+                            provider: stored.provider,
+                            originating_host: stored.host_id.clone(),
+                            pinned_host: stored.pinned_host.clone(),
+                        },
+                    );
+                }
                 self.emit_event(PoolEvent::AccountUpdated(stored.clone()));
                 if let Some(usage) = stored.usage.clone() {
                     self.emit_event(PoolEvent::UsageObserved {
@@ -2222,7 +2285,91 @@ impl DaemonState {
             }
         }
 
+        let pending: Vec<_> = bindings
+            .iter()
+            .map(|(id, b)| (id.clone(), b.key.clone(), b.at))
+            .collect();
+        *self.inner.runtime.trail_bindings.write().await = bindings;
+        if let Some(path) = archive
+            && !pending.is_empty()
+        {
+            use futures_util::{StreamExt, stream};
+            let state = self.clone();
+            tokio::spawn(async move {
+                stream::iter(pending)
+                    .for_each_concurrent(2, |(id, key, at)| {
+                        let state = &state;
+                        let path = &path;
+                        async move {
+                            let summary = crate::trail::forecast(path, &key, None, None)
+                                .await
+                                .as_ref()
+                                .and_then(crate::trail::runway);
+                            if let Some(current) = state
+                                .inner
+                                .runtime
+                                .trail_bindings
+                                .write()
+                                .await
+                                .get_mut(&id)
+                                && current.at == at
+                                && current.key == key
+                            {
+                                current.runway = summary;
+                            }
+                        }
+                    })
+                    .await;
+            });
+        }
         Ok(self.snapshot().await)
+    }
+
+    pub(crate) async fn trail_lease_binding(
+        &self,
+        token: LeaseToken,
+    ) -> Option<vapor_proto::TrailLeaseBinding> {
+        let now = Self::now_secs();
+        let ledger = self.inner.ledger.read().await;
+        let lease = ledger.get_lease(token)?;
+        if lease.expires_at_secs <= now
+            || (&lease.host_id != self.host_id()
+                && lease.host_id.0 != local_hostname()
+                && lease.host_id.0 != "local")
+        {
+            return None;
+        }
+        let account = ledger.get_account(&lease.account_id)?;
+        let bindings = self.inner.runtime.trail_bindings.read().await;
+        let bound = bindings.get(&account.id)?.current(account, now)?;
+        let key = bound.profile_key.as_ref()?;
+        let leases = self.inner.runtime.trail_leases.read().await;
+        let (initial_profile, initial_account) = leases.get(&token)?;
+        if initial_profile != key || initial_account != &bound.key {
+            return None;
+        }
+        Some(vapor_proto::TrailLeaseBinding {
+            daemon_host: self.host_id().clone(),
+            profile_key: key.clone(),
+            account: bound.key.clone(),
+            provider: account.provider,
+            session_id: lease.session_id.clone(),
+            acquired_at: lease.acquired_at_secs,
+            observed_at: bound.at,
+        })
+    }
+
+    /// Read-only task budget comparison for standard-tier, text-only work on this host.
+    pub(crate) async fn trail_advice(
+        &self,
+        kind: ProviderKind,
+        fuel: f64,
+        model: Option<&str>,
+    ) -> serde_json::Value {
+        let now = Self::now_secs();
+        let accounts = self.snapshot().await.accounts;
+        let bindings = self.inner.runtime.trail_bindings.read().await.clone();
+        crate::trail::advise(&accounts, &bindings, self.host_id(), kind, now, fuel, model).await
     }
 
     /// Attempts to claim an earned reset for `account_id` via native Codex RPC or a
@@ -2512,7 +2659,33 @@ impl DaemonState {
         let now = Self::now_secs();
         let lease = {
             let mut ledger = self.inner.ledger.write().await;
-            ledger.acquire_with_preferred(&req, now, &self.inner.policy, preferred_account.as_ref())
+            let acquired = ledger.acquire_with_preferred(
+                &req,
+                now,
+                &self.inner.policy,
+                preferred_account.as_ref(),
+            );
+            // Keep attribution anchored to the profile and native payer at lease acquisition.
+            if let Some(lease) = &acquired
+                && let Some(account) = ledger.get_account(&lease.account_id)
+                && let Some(binding) = self
+                    .inner
+                    .runtime
+                    .trail_bindings
+                    .read()
+                    .await
+                    .get(&account.id)
+                && binding.current(account, now).is_some()
+                && let Some(key) = &binding.profile_key
+            {
+                self.inner
+                    .runtime
+                    .trail_leases
+                    .write()
+                    .await
+                    .insert(lease.token, (key.clone(), binding.key.clone()));
+            }
+            acquired
         };
 
         if let Some(ref lease) = lease {
@@ -2546,6 +2719,7 @@ impl DaemonState {
         };
 
         if let Some(lease) = released {
+            self.inner.runtime.trail_leases.write().await.remove(&token);
             self.persist().await?;
             self.emit_event(PoolEvent::LeaseReleased {
                 token: lease.token,
@@ -2572,6 +2746,12 @@ impl DaemonState {
         };
 
         if !expired.is_empty() {
+            {
+                let mut active = self.inner.runtime.trail_leases.write().await;
+                for lease in &expired {
+                    active.remove(&lease.token);
+                }
+            }
             self.persist().await?;
             for lease in &expired {
                 self.emit_event(PoolEvent::LeaseReleased {
@@ -2977,6 +3157,58 @@ fn cap_listed_projects(mut projects: Vec<ProjectInfo>) -> Vec<ProjectInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn measured_runway_is_visible_only_in_direct_local_snapshots() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::Request,
+        };
+        use tower::ServiceExt;
+        let state = DaemonState::new(Default::default(), None, None);
+        let now = DaemonState::now_secs();
+        let account: AccountRecord = serde_json::from_value(serde_json::json!({
+            "id":"fixture", "provider":"codex", "label":"Test", "readiness":"ready",
+            "active_sessions":0,"active_frontier_sessions":0,"supports_images":true,
+            "usage":{"observed_at_secs":now,"groups":[],"earned_reset_available":false}
+        }))
+        .unwrap();
+        state.upsert_account(account.clone()).await.unwrap();
+        let measured = serde_json::json!({"bucket":"primary","resets_at":now+3600,"samples":4,"status":"reset_first"});
+        state.inner.runtime.trail_bindings.write().await.insert(
+            account.id,
+            crate::trail::Binding {
+                key: "fixture".into(),
+                at: now,
+                profile: None,
+                profile_key: None,
+                provider: account.provider,
+                originating_host: None,
+                pinned_host: None,
+                runway: Some(measured.clone()),
+            },
+        );
+        for (router, local) in [
+            (crate::http::router(state.clone()), true),
+            (crate::http::relay_router(state), false),
+        ] {
+            for path in ["/v1/snapshot", "/v1/pool/snapshot"] {
+                let response = router
+                    .clone()
+                    .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), 200);
+                let snapshot: PoolSnapshot =
+                    serde_json::from_slice(&to_bytes(response.into_body(), 65536).await.unwrap())
+                        .unwrap();
+                assert_eq!(
+                    snapshot.accounts[0].facets.get("vapor-trail-runway"),
+                    local.then_some(&measured)
+                );
+            }
+        }
+    }
 
     #[test]
     fn elapsed_times_from_ps_are_read_in_all_their_shapes() {
